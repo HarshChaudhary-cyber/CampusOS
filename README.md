@@ -10,8 +10,8 @@
 
 | Attribute | Current State |
 | :--- | :--- |
-| **Phase** | Phase 0 — Architecture Validation & Implementation Readiness (`CAMPUSOS-002` complete; builds on `CAMPUSOS-001`) |
-| **Code Status** | Documentation & planning only (no application code, UI, or infrastructure deployed yet) |
+| **Phase** | Phase 0 — Pre-Implementation Gate & Desktop Prototype (`CAMPUSOS-003` complete) |
+| **Code Status** | Isolated clickable Desktop Experience Prototype in `prototype/` (sample data only; production ERP implementation not started) |
 | **Target Market (Initial Hypothesis)** | Higher Educational Institutions (HEIs) in India, with multi-country localization readiness |
 | **Architecture Style** | Modular Monolith (Proposed) with multi-tenant isolation |
 | **Repository** | `https://github.com/HarshChaudhary-cyber/CampusOS.git` (`main`) |
@@ -53,15 +53,39 @@ Universities typically operate across disconnected "module islands"—one tool f
 - [CampusOS Desktop Experience](docs/ui-ux/CAMPUSOS_DESKTOP_EXPERIENCE.md) — Desktop OS shell concept, components, role defaults, theming, and mobile behavior.
 - [Frontend Desktop Architecture](docs/architecture/FRONTEND_DESKTOP_ARCHITECTURE.md) — Separation of Desktop Shell from business micro-apps, intents, accessibility, and prototype-validation plan.
 
-### Project Governance
+### Project Governance & Discovery
 - [Development Roadmap](docs/project/DEVELOPMENT_ROADMAP.md) — Engineering milestones, dependency sequence, and verification gates.
 - [Implementation Readiness](docs/project/IMPLEMENTATION_READINESS.md) — First end-to-end vertical slice, testable release sequence, consistency audit, and pre-coding approvals.
+- [Gate 0 Approval](docs/project/GATE_0_APPROVAL.md) — Architecture decision review, Final Decision Register, and Gate 0 blockers.
+- [Desktop Prototype Evaluation](docs/project/DESKTOP_PROTOTYPE_EVALUATION.md) — Internal UX/task evaluation of the isolated Desktop Shell prototype.
+- [University Discovery Interview Guide](docs/product/UNIVERSITY_DISCOVERY_INTERVIEW_GUIDE.md) — Stakeholder interview questions and recording template.
 - [Open Questions & Assumptions](docs/project/OPEN_QUESTIONS_AND_ASSUMPTIONS.md) — Unresolved product/technical decisions and commercial assumptions awaiting validation.
 
 ---
 
-## Non-Goals for `CAMPUSOS-001` & `CAMPUSOS-002`
+## Desktop Experience Prototype (`prototype/`)
 
-- No application source code, UI scaffolds, database migrations, or container infrastructure are included in these phases.
+An **isolated, clickable UX prototype** lives in `prototype/` to validate the CampusOS desktop interface (Student, Faculty, and University Admin personas, workspaces, windowing, two-pane split snap, Universal Search, Notification/Control Centres, Light/Dark modes, and Mobile Shell) using sample data only.
+
+### Run Locally
+```bash
+cd prototype
+npm install
+npm run dev
+```
+Open `http://localhost:3000` in a browser. Run quality checks with:
+```bash
+cd prototype
+npm run lint
+npm run typecheck
+npm run build
+```
+
+---
+
+## Non-Goals for `CAMPUSOS-001` – `CAMPUSOS-003`
+
+- No production ERP backend, database migrations, authentication servers, or deployment infrastructure are included yet.
+- The `prototype/` app uses local sample data only and is strictly isolated from future production business modules.
 - No prior codebase or assumptions from SyncShift are reused.
-- No claims of legal compliance or market validation are made without authoritative verification, legal review, and stakeholder interviews.
+- No claims of legal compliance, university approval, or market validation are made without authoritative verification, legal review, and stakeholder interviews.
