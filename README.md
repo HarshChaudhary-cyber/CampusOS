@@ -10,8 +10,8 @@
 
 | Attribute | Current State |
 | :--- | :--- |
-| **Phase** | Phase 0 — Pre-Implementation Gate & Desktop Prototype (`CAMPUSOS-003` complete) |
-| **Code Status** | Isolated clickable Desktop Experience Prototype in `prototype/` (sample data only; production ERP implementation not started) |
+| **Phase** | Phase 0/1 Transition — Production Application Foundation (`CAMPUSOS-004` complete) |
+| **Code Status** | Production foundation in `frontend/` (Next.js/TS) & `backend/` (FastAPI/SQLAlchemy/Alembic); isolated UX reference preserved in `prototype/` |
 | **Target Market (Initial Hypothesis)** | Higher Educational Institutions (HEIs) in India, with multi-country localization readiness |
 | **Architecture Style** | Modular Monolith (Proposed) with multi-tenant isolation |
 | **Repository** | `https://github.com/HarshChaudhary-cyber/CampusOS.git` (`main`) |
@@ -40,6 +40,7 @@ Universities typically operate across disconnected "module islands"—one tool f
 - [Market Discovery](docs/product/MARKET_DISCOVERY.md) — Competitor analysis, Indian regulatory landscape, verified findings vs. hypotheses, and customer discovery plan.
 
 ### Architecture, Data & Security
+- [Production Application Structure](docs/architecture/PRODUCTION_APPLICATION_STRUCTURE.md) — Actual `frontend/`, `backend/`, `prototype/`, and `docs/` layout and foundation boundaries.
 - [System Architecture](docs/architecture/SYSTEM_ARCHITECTURE.md) — High-level system architecture, boundaries, and component overview.
 - [Implementation Architecture](docs/architecture/IMPLEMENTATION_ARCHITECTURE.md) — Stack validation, 12-module Modular Monolith design, dependency rules, file/notification pipelines, and Final Decision Register.
 - [Multi-Tenancy & Data Isolation](docs/architecture/MULTI_TENANCY_AND_DATA_ISOLATION.md) — Tenant context lifecycle, PostgreSQL RLS, PgBouncer pooling safety, DB roles, and negative isolation test suite.
@@ -54,6 +55,8 @@ Universities typically operate across disconnected "module islands"—one tool f
 - [Frontend Desktop Architecture](docs/architecture/FRONTEND_DESKTOP_ARCHITECTURE.md) — Separation of Desktop Shell from business micro-apps, intents, accessibility, and prototype-validation plan.
 
 ### Project Governance & Discovery
+- [Implementation Status](docs/project/IMPLEMENTATION_STATUS.md) — Implemented foundation vs. planned modules and security features not yet active.
+- [Local Development Setup](docs/project/LOCAL_DEVELOPMENT_SETUP.md) — Windows PowerShell prerequisites, environment variables, and run/test commands.
 - [Development Roadmap](docs/project/DEVELOPMENT_ROADMAP.md) — Engineering milestones, dependency sequence, and verification gates.
 - [Implementation Readiness](docs/project/IMPLEMENTATION_READINESS.md) — First end-to-end vertical slice, testable release sequence, consistency audit, and pre-coding approvals.
 - [Gate 0 Approval](docs/project/GATE_0_APPROVAL.md) — Architecture decision review, Final Decision Register, and Gate 0 blockers.
@@ -63,29 +66,44 @@ Universities typically operate across disconnected "module islands"—one tool f
 
 ---
 
+## Development Commands (Windows PowerShell)
+
+Full instructions and environment details are in [Local Development Setup](docs/project/LOCAL_DEVELOPMENT_SETUP.md).
+
+### Production Backend (`backend/`)
+- `uv venv .venv --python 3.13; uv pip install --python .venv\Scripts\python.exe -e ".[dev]"` — Creates the Python virtualenv and installs FastAPI, SQLAlchemy 2.0, Alembic, Argon2, pytest, and Ruff.
+- `.\.venv\Scripts\uvicorn.exe app.main:app --reload --host 127.0.0.1 --port 8000` — Starts the FastAPI API server (`/api/v1/health`, `/api/v1/ready`, `/api/v1/docs`).
+- `.\.venv\Scripts\pytest.exe` — Runs backend unit, configuration, tenancy-boundary, auth-boundary, and API health/readiness tests.
+- `.\.venv\Scripts\ruff.exe check app tests` — Lints and checks formatting/imports across backend Python code.
+- `.\.venv\Scripts\alembic.exe upgrade head` — Applies PostgreSQL schema migrations (requires `MIGRATION_DATABASE_URL` or `DATABASE_URL`).
+
+### Production Frontend (`frontend/`)
+- `npm install` — Installs Next.js, React, TypeScript, Tailwind CSS, Vitest, and Playwright dependencies.
+- `npm run dev` — Starts the production frontend foundation at `http://localhost:3000`.
+- `npm run lint` — Runs ESLint checks on the frontend source and tests.
+- `npm run typecheck` — Runs strict TypeScript (`tsc --noEmit`) verification.
+- `npm run test` — Runs Vitest unit/component tests.
+- `npm run build` — Compiles the optimized Next.js production build.
+- `npm run test:e2e` — Runs Playwright headless Chrome & mobile E2E + `axe-core` accessibility tests.
+
+---
+
 ## Desktop Experience Prototype (`prototype/`)
 
-An **isolated, clickable UX prototype** lives in `prototype/` to validate the CampusOS desktop interface (Student, Faculty, and University Admin personas, workspaces, windowing, two-pane split snap, Universal Search, Notification/Control Centres, Light/Dark modes, and Mobile Shell) using sample data only.
+An **isolated, clickable UX prototype** from `CAMPUSOS-003` remains preserved in `prototype/` using sample data only, strictly separate from `frontend/` and `backend/`.
 
-### Run Locally
-```bash
+### Run Prototype Locally
+```powershell
 cd prototype
 npm install
 npm run dev
 ```
-Open `http://localhost:3000` in a browser. Run quality checks with:
-```bash
-cd prototype
-npm run lint
-npm run typecheck
-npm run build
-```
 
 ---
 
-## Non-Goals for `CAMPUSOS-001` – `CAMPUSOS-003`
+## Non-Goals for `CAMPUSOS-001` – `CAMPUSOS-004`
 
-- No production ERP backend, database migrations, authentication servers, or deployment infrastructure are included yet.
-- The `prototype/` app uses local sample data only and is strictly isolated from future production business modules.
+- Business modules (`Admissions`, `SIS`, `Academics`, `Attendance`, `Exams`, `Finance`, etc.), real authentication/MFA, and live PostgreSQL RLS enforcement are not implemented yet.
+- The `frontend/` demo workspaces and `prototype/` app use demonstration/sample data only and do not connect to real university records.
 - No prior codebase or assumptions from SyncShift are reused.
-- No claims of legal compliance, university approval, or market validation are made without authoritative verification, legal review, and stakeholder interviews.
+- No Cloud/DevOps production deployment (Kubernetes, Terraform) is started in this milestone.

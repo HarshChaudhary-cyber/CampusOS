@@ -1,0 +1,101 @@
+import { ModuleKey, ModuleManifest } from "@/types/desktop";
+
+export const MODULE_REGISTRY: ModuleManifest[] = [
+  {
+    id: "overview",
+    title: "CampusOS Workspace Overview",
+    shortTitle: "Overview",
+    routeSlug: "overview",
+    workspace: "General",
+    category: "Workspace",
+    description:
+      "Production shell entry view showing persona demonstration layouts and backend API readiness.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "admissions",
+    title: "Admissions & Enrollment (M1)",
+    shortTitle: "Admissions",
+    routeSlug: "admissions",
+    workspace: "Academics",
+    category: "Academic Core",
+    description: "Planned intake forms, document quarantine verification, and SIS promotion.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["admin"],
+  },
+  {
+    id: "sis",
+    title: "Student Information System (M2)",
+    shortTitle: "SIS",
+    routeSlug: "sis",
+    workspace: "Academics",
+    category: "Academic Core",
+    description: "Planned canonical student master profiles, progression, and status transitions.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["admin", "faculty"],
+  },
+  {
+    id: "academics",
+    title: "Academic Management (M3)",
+    shortTitle: "Academics",
+    routeSlug: "academics",
+    workspace: "Academics",
+    category: "Academic Core",
+    description: "Planned curriculum catalog, course registration, and conflict-checked timetables.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "attendance",
+    title: "Attendance (M4)",
+    shortTitle: "Attendance",
+    routeSlug: "attendance",
+    workspace: "Academics",
+    category: "Academic Core",
+    description: "Planned session attendance marking, maker-checker corrections, and alerts.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "examinations",
+    title: "Examinations & Results (M5)",
+    shortTitle: "Exams",
+    routeSlug: "examinations",
+    workspace: "Examinations",
+    category: "Operations & Finance",
+    description: "Planned eligibility checks, hall tickets, moderation, and audited result publishing.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "finance",
+    title: "Finance & Fee Sub-Ledger (M6)",
+    shortTitle: "Finance",
+    routeSlug: "finance",
+    workspace: "Finance",
+    category: "Operations & Finance",
+    description: "Planned append-only student fee ledger, verified receipts, and accounting exports.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["student", "admin"],
+  },
+  {
+    id: "communications",
+    title: "Communications & Reports (M12)",
+    shortTitle: "Comms",
+    routeSlug: "communications",
+    workspace: "Reports",
+    category: "Operations & Finance",
+    description: "Planned scoped notices, outbox notifications, and authorized exports.",
+    implementedInFoundation: false,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+];
+
+export function getModuleByKey(key: ModuleKey): ModuleManifest | undefined {
+  return MODULE_REGISTRY.find((m) => m.id === key);
+}
+
+export function getModuleBySlug(slug: string): ModuleManifest | undefined {
+  return MODULE_REGISTRY.find((m) => m.routeSlug === slug);
+}

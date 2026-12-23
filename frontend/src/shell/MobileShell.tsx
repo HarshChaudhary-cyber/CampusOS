@@ -1,0 +1,200 @@
+"use client";
+
+import React, { useState } from "react";
+import { Home, LayoutGrid, Search, Sun, Moon, ArrowLeft } from "lucide-react";
+import { ApiProbeState } from "@/types/api";
+import { DemoPersonaConfig, DemoPersonaId, ModuleKey } from "@/types/desktop";
+import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
+import { MODULE_REGISTRY, getModuleByKey } from "@/apps/registry";
+import { useCampusTheme } from "@/components/ui/ThemeProvider";
+import { ModuleIcon } from "@/shell/Dock";
+import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
+import { EmptyState } from "@/components/ui/StatusStates";
+
+interface MobileShellProps {
+  persona: DemoPersonaConfig;
+  onSelectPersona: (id: DemoPersonaId) => void;
+  apiProbe: ApiProbeState;
+  onRefreshApi: () => void;
+}
+
+type MobileTab = "home" | "modules" | "search";
+
+export function MobileShell({
+  persona,
+  onSelectPersona,
+  apiProbe,
+  onRefreshApi,
+}: MobileShellProps) {
+  const { resolvedTheme, toggleLightDark } = useCampusTheme();
+  const [tab, setTab] = useState<MobileTab>("home");
+  const [activeModule, setActiveModule] = useState<ModuleKey | null>(null);
+  const [query, setQuery] = useState("");
+
+  const visibleModules = MODULE_REGISTRY.filter((m) =>
+    m.demoVisibleTo.includes(persona.id)
+  );
+
+  const selectedModDef = activeModule ? getModuleByKey(activeModule) : undefined;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[var(--campus-canvas)] text-[var(--campus-text)]">
+      <header className="h-12 px-3 bg-[#10182B] text-white flex items-center justify-between gap-2 shrink-0 border-b border-white/10">
+        {activeModule ? (
+          <button
+            type="button"
+            onClick={() => setActiveModule(null)}
+            className="flex items-center gap-1.5 text-xs font-semibold text-blue-300 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            Back
+          </button>
+        ) : (
+          <div className="flex items-center gap-2">
+            <span
+              className="w-6 h-6 rounded-md flex items-center justify-center font-bold text-xs text-white"
+              style={{ background: "linear-gradient(135deg, #2864E8 0%, #8264E8 100%)" }}
+              aria-hidden="true"
+            >
+              C
+            </span>
+            <span className="text-xs font-bold">CampusOS Mobile</span>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <label htmlFor="mobile-demo-persona" className="sr-only">
+            Select Demonstration Workspace
+          </label>
+          <select
+            id="mobile-demo-persona"
+            value={persona.id}
+            onChange={(e) => {
+              setActiveModule(null);
+              onSelectPersona(e.target.value as DemoPersonaId);
+            }}
+            className="bg-white/10 text-white text-[11px] rounded-lg px-2 py-1 border border-white/15"
+          >
+            {(Object.keys(DEMO_PERSONAS) as DemoPersonaId[]).map((pid) => (
+              <option key={pid} value={pid} className="bg-[#10182B]">
+                {DEMO_PERSONAS[pid].label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={toggleLightDark}
+            aria-label="Toggle Light or Dark Theme"
+            className="p-1.5 rounded-lg bg-white/10 cursor-pointer"
+          >
+            {resolvedTheme === "dark" ? (
+              <Sun className="w-4 h-4" aria-hidden="true" />
+            ) : (
+              <Moon className="w-4 h-4" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 overflow-auto p-3 pb-20">
+        {activeModule === "overview" || (!activeModule && tab === "home") ? (
+          <div className="space-y-3">
+            <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
+              <h1 className="text-sm font-bold">{persona.displayName}</h1>
+              <p className="text-xs text-[var(--campus-muted)] mt-0.5">{persona.subtitle}</p>
+            </div>
+            <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
+              <WorkspaceOverviewApp
+                persona={persona}
+                apiProbe={apiProbe}
+                onRefreshApi={onRefreshApi}
+                onOpenModule={(m) => setActiveModule(m)}
+              />
+            </div>
+          </div>
+        ) : activeModule && selectedModDef ? (
+          <EmptyState
+            title={selectedModDef.title}
+            description={`${selectedModDef.description} This module route is scaffolded for upcoming CampusOS implementation milestones.`}
+          />
+        ) : tab === "modules" ? (
+          <div className="space-y-2">
+            <h1 className="text-sm font-bold">Module Foundation Catalog</h1>
+            {visibleModules.map((mod) => (
+              <button
+                key={mod.id}
+                type="button"
+                onClick={() => setActiveModule(mod.id)}
+                className="w-full p-3 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-surface)] flex items-center gap-3 text-left cursor-pointer"
+              >
+                <span className="p-2 rounded-lg bg-[#2864E8]/15 text-[#2864E8]">
+                  <ModuleIcon moduleId={mod.id} className="w-4 h-4" />
+                </span>
+                <div>
+                  <div className="text-xs font-bold">{mod.title}</div>
+                  <div className="text-[11px] text-[var(--campus-muted)]">{mod.workspace}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search modules..."
+              aria-label="Search modules on mobile"
+              className="w-full px-3 py-2.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-surface)] text-sm"
+            />
+            <div className="space-y-2">
+              {visibleModules
+                .filter((m) => m.title.toLowerCase().includes(query.toLowerCase()))
+                .map((mod) => (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    onClick={() => setActiveModule(mod.id)}
+                    className="w-full p-3 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-surface)] text-left text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                  >
+                    <ModuleIcon moduleId={mod.id} className="w-4 h-4 text-[#2864E8]" />
+                    {mod.title}
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <nav
+        aria-label="Mobile Navigation"
+        className="fixed bottom-0 inset-x-0 h-14 border-t border-[var(--campus-border)] bg-[var(--campus-surface)] grid grid-cols-3"
+      >
+        {[
+          { id: "home" as MobileTab, label: "Home", icon: Home },
+          { id: "modules" as MobileTab, label: "Modules", icon: LayoutGrid },
+          { id: "search" as MobileTab, label: "Search", icon: Search },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id && !activeModule;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setActiveModule(null);
+                setTab(item.id);
+              }}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+                active ? "text-[#2864E8]" : "text-[var(--campus-muted)]"
+              }`}
+            >
+              <Icon className="w-4 h-4" aria-hidden="true" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
+  );
+}
