@@ -1,24 +1,29 @@
-# CampusOS — Conceptual Data Model
+# CampusOS — Conceptual Data Model (Refined)
 
-This document defines the canonical domain entities, module ownership, relationships, and multi-tenant isolation rules. It is conceptual (technology-agnostic relational design), not a physical SQL migration.
-
----
-
-## 1. Universal Data Invariants
-
-1. **Mandatory Tenant Key**: Every institutional entity carries `tenant_id` (`UUID`, NOT NULL, indexed) referencing `tenants.id`—with PostgreSQL RLS enforcing isolation.
-2. **Audit Metadata**: All core tables include `created_at`, `updated_at`, `created_by`, and `updated_by`.
-3. **No Hard Deletes on Official Records**: Student profiles, enrollment history, attendance logs, marks/results, and fee ledger transactions are **never hard-deleted**. Use status transitions, reversals (credit/debit notes), or versioned records (`version_no`).
-4. **Single Source of Truth**: Downstream modules reference foreign keys (`student_id`, `course_offering_id`, `academic_term_id`) rather than duplicating mutable strings (e.g., student name or CGPA).
+This document defines canonical domain entities, module ownership, **primary/foreign keys, unique constraints, lifecycle state transitions, soft-delete vs. immutability policies**, and multi-tenant isolation rules. It remains conceptual—no SQL migrations or physical DDL are created in this milestone.
 
 ---
 
-## 2. Conceptual Entity-Relationship Diagram (Core MVP Spine)
+## 1. Universal Database & Integrity Invariants
+
+1. **Composite Tenant-Safe Keys**:
+   - Every tenant-owned table carries `tenant_id UUID NOT NULL REFERENCES core.tenants(id)`.
+   - Primary keys or unique constraints follow `(tenant_id, id)` so **every foreign key is a composite `(tenant_id, ref_id)` constraint**. PostgreSQL physically prevents linking a record in Tenant A to a parent record in Tenant B.
+2. **Audit Metadata**: All core tables include `created_at TIMESTAMPTZ NOT NULL`, `updated_at TIMESTAMPTZ NOT NULL`, `created_by UUID`, `updated_by UUID`.
+3. **Soft Deletion vs. Strict Immutability Policy**:
+   - **Never Hard-Delete Official Records**: `students`, `enrollment_terms`, `attendance_records`, `marks_entries`, `result_versions`, `fee_ledger_entries`, `payment_transactions`, and `audit_logs` prohibit `DELETE` at the application and policy level.
+   - **Append-Only Ledgers & Logs**: `fee_ledger_entries`, `result_versions`, and `audit_logs` are strictly append-only; corrections create reversal entries (`Reversal`) or incremented `version_no`.
+   - **Soft Delete (`deleted_at TIMESTAMPTZ NULL`)**: Permitted *only* for mutable non-official drafts (`admission_cycles` drafts, `draft` notices, unsubmitted `draft` applications, `draft` timetable versions).
+4. **Financial Precision**: All monetary amounts use integer minor units (`amount_paise BIGINT`) paired with ISO currency (`CHAR(3)` default `'INR'`)—never floating-point types.
+
+---
+
+## 2. Conceptual Entity-Relationship Diagram (Core Spine)
 
 ```mermaid
 erDiagram
-    TENANT ||--o{ CAMPUS : has
-    TENANT ||--o{ USER_ACCOUNT : has
+    TENANT ||--o{ CAMPUS : owns
+    TENANT ||--o{ USER_ACCOUNT : owns
     USER_ACCOUNT ||--o{ ROLE_ASSIGNMENT : holds
     TENANT ||--o{ DEPARTMENT : owns
     DEPARTMENT ||--o{ PROGRAM : offers
@@ -26,89 +31,112 @@ erDiagram
     ACADEMIC_YEAR ||--o{ ACADEMIC_TERM : contains
 
     APPLICANT ||--o{ APPLICATION : submits
-    APPLICATION }o--|| PROGRAM : applies_to
-    APPLICATION ||--o| STUDENT : promotes_to
+    ADMISSION_CYCLE ||--o{ APPLICATION : collects
+    APPLICATION }o--|| PROGRAM : targets
+    APPLICATION ||--o| STUDENT : promotes_idempotently
 
     STUDENT }o--|| USER_ACCOUNT : authenticates_via
     STUDENT }o--|| PROGRAM : enrolled_in
-    STUDENT ||--o{ ENROLLMENT_TERM : progresses_through
-    ENROLLMENT_TERM ||--o{ COURSE_REGISTRATION : includes
+    STUDENT ||--o{ ENROLLMENT_TERM : progresses
+    ENROLLMENT_TERM ||--o{ COURSE_REGISTRATION : registers
 
-    COURSE ||--o{ COURSE_OFFERING : scheduled_in
+    COURSE ||--o{ COURSE_OFFERING : offered_as
     ACADEMIC_TERM ||--o{ COURSE_OFFERING : hosts
-    COURSE_OFFERING ||--o{ SECTION : splits_into
-    SECTION ||--o{ TIMETABLE_SESSION : scheduled_as
-    ROOM ||--o{ TIMETABLE_SESSION : hosts
+    COURSE_OFFERING ||--o{ SECTION : divided_into
+    SECTION ||--o{ TIMETABLE_SESSION : scheduled_in
+    ROOM ||--o{ TIMETABLE_SESSION : occupies
     FACULTY_PROFILE ||--o{ TIMETABLE_SESSION : teaches
 
-    TIMETABLE_SESSION ||--o{ ATTENDANCE_RECORD : records
+    TIMETABLE_SESSION ||--o{ CLASS_SESSION_INSTANCE : realizes
+    CLASS_SESSION_INSTANCE ||--o{ ATTENDANCE_RECORD : records
     STUDENT ||--o{ ATTENDANCE_RECORD : marked_in
+    ATTENDANCE_RECORD ||--o{ ATTENDANCE_CORRECTION : amended_by
 
-    STUDENT ||--o{ FEE_LEDGER_ENTRY : billed_and_paid
-    FEE_STRUCTURE ||--o{ FEE_LEDGER_ENTRY : generates
+    STUDENT ||--|| STUDENT_FEE_ACCOUNT : owns
+    STUDENT_FEE_ACCOUNT ||--o{ FEE_LEDGER_ENTRY : posts_append_only
+    FEE_STRUCTURE ||--o{ FEE_LEDGER_ENTRY : bills
     PAYMENT_TRANSACTION ||--o| FEE_LEDGER_ENTRY : settles
 
     EXAM_CYCLE ||--o{ EXAM_REGISTRATION : opens
-    STUDENT ||--o{ EXAM_REGISTRATION : registers_for
-    EXAM_REGISTRATION ||--o| HALL_TICKET : issues
-    EXAM_REGISTRATION ||--o{ MARKS_ENTRY : evaluated_in
-    MARKS_ENTRY ||--o{ RESULT_VERSION : published_as
+    STUDENT ||--o{ EXAM_REGISTRATION : registers
+    EXAM_REGISTRATION ||--o| HALL_TICKET : generates
+    EXAM_REGISTRATION ||--o{ MARKS_ENTRY : assessed_in
+    STUDENT ||--o{ RESULT_VERSION : publishes_versioned
 ```
 
 ---
 
-## 3. Core Entities by Domain Ownership
+## 3. Keys, Constraints & Ownership by Module
 
 ### 3.1 Platform, Identity & Governance (`core`)
-- **`Tenant`**: `id`, `slug`, `name`, `country_code` (default `IN`), `status`, `branding_config` (crest, theme overrides).
-- **`UserAccount`**: `id`, `tenant_id` (nullable only for `platform_super_admin`), `email`, `password_hash`, `sso_subject`, `mfa_enabled`, `status`.
-- **`RoleAssignment`**: `id`, `tenant_id`, `user_id`, `role_key` (one of 18 roles), `scope_type` (`INSTITUTION` | `CAMPUS` | `DEPARTMENT` | `PROGRAM` | `COURSE` | `SECTION` | `SELF`), `scope_id`, `granted_by`, `expires_at`.
-- **`SupportAccessGrant`**: `id`, `tenant_id`, `platform_user_id`, `ticket_ref`, `approved_by_user_id`, `expires_at`, `revoked_at`.
-- **`AuditLog`** *(Append-Only)*: `id`, `tenant_id`, `actor_user_id`, `impersonated_by`, `action`, `entity_type`, `entity_id`, `before_json`, `after_json`, `reason`, `correlation_id`, `created_at`.
+| Entity | Primary / Unique Keys | Key Foreign Keys | Special Constraints / Lifecycle |
+| :--- | :--- | :--- | :--- |
+| `Tenant` | PK `(id)`; UQ `(slug)` | — | `status`: `Provisioning → Active → Suspended → Archived`. |
+| `UserAccount` | PK `(id)`; UQ `(tenant_id, email)` *(partial index where `tenant_id IS NOT NULL`)* | FK `(tenant_id) → tenants(id)` | `tenant_id` nullable *only* for `platform_super_admin`. |
+| `RoleAssignment` | PK `(tenant_id, id)`; UQ `(tenant_id, user_id, role_key, scope_type, scope_id)` | FK `(tenant_id, user_id)` | `expires_at` optional; check constraint on valid 18 `role_key` & 7 `scope_type` values. |
+| `SupportAccessGrant` | PK `(tenant_id, id)` | FK `(tenant_id, approved_by_user_id)`, `(platform_user_id)` | Time-bounded (`expires_at <= created_at + 24h`); `revoked_at` optional. |
+| `AuditLog` | PK `(id)` | `tenant_id` nullable for platform events | **Append-only**; `campusos_app` has `INSERT, SELECT` only. |
+| `OutboxEvent` | PK `(id)` | `tenant_id` NOT NULL for tenant events | `status`: `Pending → Processing → Dispatched | FailedPermanent`. |
 
 ### 3.2 Admissions (`admissions` — Module 1)
-- **`AdmissionCycle`**: `id`, `tenant_id`, `academic_year_id`, `name`, `form_schema_json`, `open_at`, `close_at`.
-- **`Applicant`**: `id`, `tenant_id`, `user_id` (optional portal login), `full_name`, `email`, `phone`, `dob`.
-- **`Application`**: `id`, `tenant_id`, `cycle_id`, `applicant_id`, `program_id`, `form_data_json`, `status` (`Draft` → `Submitted` → `DocsVerified` → `Approved` → `Offered` → `FeePaid` → `Enrolled` | `Rejected`).
-- **`ApplicationDocument`**: `id`, `tenant_id`, `application_id`, `doc_type`, `object_key`, `scan_status`, `verification_status`, `verified_by`.
+| Entity | Primary / Unique Keys | Key Foreign Keys | Special Constraints / Lifecycle |
+| :--- | :--- | :--- | :--- |
+| `AdmissionCycle` | PK `(tenant_id, id)`; UQ `(tenant_id, academic_year_id, code)` | FK `(tenant_id, academic_year_id)` | `open_at < close_at`; `deleted_at` allowed only in `Draft`. |
+| `Applicant` | PK `(tenant_id, id)`; UQ `(tenant_id, email)` | Optional FK `(tenant_id, user_id)` | — |
+| `Application` | PK `(tenant_id, id)`; UQ `(tenant_id, cycle_id, applicant_id, program_id)` | FK `(tenant_id, cycle_id)`, `(tenant_id, applicant_id)`, `(tenant_id, program_id)` | Status transition enforced in service (see Section 4). |
+| `ApplicationDocument` | PK `(tenant_id, id)` | FK `(tenant_id, application_id)` | `scan_status`: `Quarantined → Clean | Infected`; `verification_status`: `Pending | Verified | ReuploadRequired | Rejected`. |
 
 ### 3.3 Student Information System (`sis` — Module 2)
-- **`Student`**: `id`, `tenant_id`, `user_id`, `student_code` (institutional ID), `apaar_id` (optional, India), `abc_id` (optional), `current_program_id`, `current_department_id`, `admission_batch`, `lifecycle_status` (`Enrolled` | `Active` | `Leave` | `Suspended` | `Withdrawn` | `Graduated` | `Alumni`), `source_application_id`.
-- **`StudentGuardianLink`**: `id`, `tenant_id`, `student_id`, `guardian_user_id`, `relationship`, `dpdp_consent_flag`, `is_emergency_contact`.
-- **`EnrollmentTerm`**: `id`, `tenant_id`, `student_id`, `academic_term_id`, `semester_no`, `section_id`, `progression_status`.
-- **`StudentDocument`**: `id`, `tenant_id`, `student_id`, `doc_type`, `object_key`, `is_immutable_intake_copy`.
+| Entity | Primary / Unique Keys | Key Foreign Keys | Special Constraints / Lifecycle |
+| :--- | :--- | :--- | :--- |
+| `Student` | PK `(tenant_id, id)`; UQ `(tenant_id, student_code)`; UQ `(tenant_id, source_application_id)` | FK `(tenant_id, user_id)`, `(tenant_id, current_program_id)`, `(tenant_id, source_application_id)` | Unique `source_application_id` guarantees idempotent admission-to-student promotion. |
+| `StudentGuardianLink` | PK `(tenant_id, id)`; UQ `(tenant_id, student_id, guardian_user_id)` | FK `(tenant_id, student_id)`, `(tenant_id, guardian_user_id)` | Tracks `dpdp_consent_flag` & emergency flag. |
+| `EnrollmentTerm` | PK `(tenant_id, id)`; UQ `(tenant_id, student_id, academic_term_id)` | FK `(tenant_id, student_id)`, `(tenant_id, academic_term_id)`, `(tenant_id, section_id)` | `progression_status`: `Enrolled | Promoted | Probation | Detained`. |
+| `StudentDocument` | PK `(tenant_id, id)` | FK `(tenant_id, student_id)` | `is_immutable_intake_copy = true` blocks deletion/overwrite. |
 
 ### 3.4 Academic Management (`academics` — Module 3)
-- **`Campus`**, **`Department`**, **`Program`** (includes degree level, duration, credit rules), **`CurriculumRegulation`** (CBCS/NEP credit structure).
-- **`AcademicYear`**, **`AcademicTerm`** (`Draft` | `Active` | `Closed`).
-- **`Course`**: `id`, `tenant_id`, `department_id`, `code`, `title`, `credits`, `ltp_hours`, `course_type` (`Core` | `Elective` | `Lab`), `prerequisite_course_ids`.
-- **`CourseOffering`**, **`Section`**, **`CourseRegistration`** (`Registered` | `Dropped` | `Completed`).
-- **`Room`**: `id`, `tenant_id`, `campus_id`, `code`, `room_type` (`Classroom` | `Lab` | `ExamHall`), `capacity`.
-- **`TimetableVersion`**: `id`, `tenant_id`, `academic_term_id`, `department_id`, `version_no`, `status` (`Draft` | `Reviewed` | `Approved` | `Published` | `Superseded`).
-- **`TimetableSession`**: `id`, `tenant_id`, `timetable_version_id`, `section_id`, `course_offering_id`, `faculty_id`, `room_id`, `day_of_week`, `start_time`, `end_time`, `effective_from`, `effective_to`.
+- `Campus`, `Department`, `Program`, `AcademicYear`, `AcademicTerm`: Composite `(tenant_id, id)` PKs; unique codes per tenant (`(tenant_id, code)`).
+- `Course`: PK `(tenant_id, id)`, UQ `(tenant_id, code)`, check `credits >= 0`.
+- `CourseOffering`: PK `(tenant_id, id)`, UQ `(tenant_id, academic_term_id, course_id)`.
+- `Section`: PK `(tenant_id, id)`, UQ `(tenant_id, course_offering_id, section_code)`, check `max_capacity > 0`.
+- `CourseRegistration`: PK `(tenant_id, id)`, UQ `(tenant_id, enrollment_term_id, section_id)` — prevents duplicate course/section enrollment.
+- `TimetableVersion`: PK `(tenant_id, id)`, UQ `(tenant_id, academic_term_id, department_id, version_no)`.
+- `TimetableSession`: PK `(tenant_id, id)`, FK `(tenant_id, timetable_version_id)`, `(tenant_id, section_id)`, `(tenant_id, room_id)`, `(tenant_id, faculty_id)`. Check `start_time < end_time`; conflict service + DB exclusion/validation prevent overlapping active slots.
 
 ### 3.5 Attendance (`attendance` — Module 4)
-- **`ClassSessionInstance`**: `id`, `tenant_id`, `timetable_session_id`, `session_date`, `conducted_by_faculty_id`, `lock_at`.
-- **`AttendanceRecord`**: `id`, `tenant_id`, `class_session_id`, `student_id`, `status` (`Present` | `Absent` | `Late` | `Excused`), `marked_by`, `marked_at`.
-- **`AttendanceCorrectionRequest`**: `id`, `tenant_id`, `attendance_record_id`, `requested_status`, `reason`, `requested_by`, `approved_by`, `decision` (`Pending` | `Approved` | `Rejected`).
+- `ClassSessionInstance`: PK `(tenant_id, id)`, UQ `(tenant_id, timetable_session_id, session_date)`.
+- `AttendanceRecord`: PK `(tenant_id, id)`, UQ `(tenant_id, class_session_id, student_id)` — prevents duplicate attendance rows for one student in one session.
+- `AttendanceCorrectionRequest`: PK `(tenant_id, id)`, FK `(tenant_id, attendance_record_id)`.
 
 ### 3.6 Examination & Results (`exams` — Module 5)
-- **`ExamCycle`**: `id`, `tenant_id`, `academic_term_id`, `name`, `exam_type` (`Regular` | `Supplementary`), `status`.
-- **`ExamRegistration`**: `id`, `tenant_id`, `exam_cycle_id`, `student_id`, `course_offering_id`, `attendance_pct_snapshot`, `fee_cleared_snapshot`, `eligibility_status`, `override_reason`, `override_approved_by`.
-- **`HallTicket`**, **`ExamSeatingAssignment`**, **`InvigilatorAssignment`**.
-- **`AssessmentComponent`** (Internal, Practical, External weights) & **`MarksEntry`** (`student_id`, `component_id`, `raw_marks`, `moderated_marks`, `workflow_state`: `Draft` → `Verified` → `Moderated` → `Approved` → `Published`, `entered_by`, `verified_by`).
-- **`ResultVersion`**: `id`, `tenant_id`, `student_id`, `exam_cycle_id`, `version_no`, `sgpa`, `cgpa`, `result_status`, `published_at`, `published_by`.
+- `ExamCycle`: PK `(tenant_id, id)`, UQ `(tenant_id, academic_term_id, code)`.
+- `ExamRegistration`: PK `(tenant_id, id)`, UQ `(tenant_id, exam_cycle_id, student_id, course_offering_id)`. Stores immutable snapshots `attendance_pct_snapshot` and `fee_cleared_snapshot` at registration/hall-ticket issuance.
+- `HallTicket`: PK `(tenant_id, id)`, UQ `(tenant_id, exam_registration_id)`, UQ `(tenant_id, verification_code)`.
+- `MarksEntry`: PK `(tenant_id, id)`, UQ `(tenant_id, exam_registration_id, component_id)`. Check `0 <= raw_marks <= max_marks`.
+- `ResultVersion`: PK `(tenant_id, id)`, UQ `(tenant_id, student_id, exam_cycle_id, version_no)`. **Immutable once created**; revaluation appends `version_no + 1`.
 
 ### 3.7 Finance & Fees (`finance` — Module 6)
-- **`FeeStructure`** & **`FeeStructureItem`** (Tuition, Exam, Hostel, Lab components).
-- **`StudentFeeAccount`**: `id`, `tenant_id`, `student_id`, `currency` (default `INR`).
-- **`FeeLedgerEntry`** *(Append-Only)*: `id`, `tenant_id`, `account_id`, `entry_type` (`Charge` | `Payment` | `Waiver` | `Refund` | `Reversal`), `amount_paise` (integer minor units to prevent floating-point rounding bugs), `reference_id`, `created_at`.
-- **`PaymentTransaction`**: `id`, `tenant_id`, `account_id`, `gateway_name`, `gateway_txn_id`, `idempotency_key`, `amount_paise`, `status`, `receipt_number`.
+- `FeeStructure` & `FeeStructureItem`: Composite `(tenant_id, id)` PKs; `amount_paise > 0`.
+- `StudentFeeAccount`: PK `(tenant_id, id)`, UQ `(tenant_id, student_id)`.
+- `FeeLedgerEntry` *(Append-Only)*: PK `(tenant_id, id)`, FK `(tenant_id, account_id)`, check `amount_paise <> 0`. `UPDATE` and `DELETE` revoked/blocked.
+- `PaymentTransaction`: PK `(tenant_id, id)`, UQ `(tenant_id, gateway_name, gateway_txn_id)`, UQ `(tenant_id, idempotency_key)`, UQ `(tenant_id, receipt_number)`. Guarantees duplicate webhooks never double-post credits.
 
 ### 3.8 Expansion Domains (Phase 2 & 3 Schema Readiness)
-- **M7 HR**: `EmployeeProfile` (minimal `FacultyProfile` active in MVP), `LeaveRequest`, `PayrollInputBatch`.
+- **M7 HR**: `FacultyProfile` (MVP stub: PK `(tenant_id, id)`, UQ `(tenant_id, employee_code)`), `EmployeeProfile`, `LeaveRequest`, `PayrollInputBatch`.
 - **M8 Facilities**: `LibraryItem`, `BookLoan`, `HostelBlock`, `HostelRoom`, `HostelAllotment`, `TransportRoute`, `LabEquipmentBooking`, `MaintenanceTicket`.
 - **M9 Placement**: `Employer`, `JobPosting`, `PlacementApplication`, `PlacementOffer`.
-- **M10 Support**: `SupportTicket`, `GrievanceCase`, `CounselingCase` *(strict isolated schema/ACL)*, `CertificateRequest`.
+- **M10 Support**: `SupportTicket`, `GrievanceCase`, `CounselingCase` *(strictly isolated table/ACL)*, `CertificateRequest`.
 - **M11 Research**: `ResearchProject`, `GrantDisbursement`, `Publication`, `PatentIP`, `PhdScholarMilestone`, `AccreditationExportRun`.
 - **M12 Comms**: `Notice`, `NotificationDelivery`, `WorkflowDefinition`, `WorkflowInstance`, `ExportJob`.
+
+---
+
+## 4. Official Record Status Transitions (Enforced Server-Side)
+
+| Entity | Valid State Machine Transitions | Terminal / Protected States |
+| :--- | :--- | :--- |
+| **`Application` (M1)** | `Draft → Submitted → DocsVerified → Approved → Offered → FeePaid → Enrolled` *(or `Rejected` / `Withdrawn`)* | `Enrolled` (locked; linked `Student` created). |
+| **`Student.lifecycle_status` (M2)** | `Enrolled → Active ↔ Leave / Suspended → Graduated → Alumni` *(or `Active → Transferred / Withdrawn`)* | `Graduated`, `Alumni`, `Withdrawn` (require Registrar approval + reason to reopen). |
+| **`TimetableVersion` (M3)** | `Draft → Reviewed → Approved → Published → Superseded` | `Published`, `Superseded` (immutable; edits spawn `version_no + 1`). |
+| **`MarksEntry.workflow_state` (M5)** | `Draft → Verified → Moderated → Approved → Published` | `Published` (no direct overwrite; revaluation creates `ResultVersion` `v+1`). |
+| **`PaymentTransaction.status` (M6)** | `Initiated → Pending → Succeeded | Failed → Refunded` | `Succeeded` (idempotent; settles exactly one `FeeLedgerEntry`). |

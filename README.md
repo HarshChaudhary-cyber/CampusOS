@@ -10,7 +10,7 @@
 
 | Attribute | Current State |
 | :--- | :--- |
-| **Phase** | Phase 0 — Product Discovery, Requirements & Architecture Blueprint (`CAMPUSOS-001`) |
+| **Phase** | Phase 0 — Architecture Validation & Implementation Readiness (`CAMPUSOS-002` complete; builds on `CAMPUSOS-001`) |
 | **Code Status** | Documentation & planning only (no application code, UI, or infrastructure deployed yet) |
 | **Target Market (Initial Hypothesis)** | Higher Educational Institutions (HEIs) in India, with multi-country localization readiness |
 | **Architecture Style** | Modular Monolith (Proposed) with multi-tenant isolation |
@@ -40,22 +40,28 @@ Universities typically operate across disconnected "module islands"—one tool f
 - [Market Discovery](docs/product/MARKET_DISCOVERY.md) — Competitor analysis, Indian regulatory landscape, verified findings vs. hypotheses, and customer discovery plan.
 
 ### Architecture, Data & Security
-- [System Architecture](docs/architecture/SYSTEM_ARCHITECTURE.md) — Modular monolith design, component boundaries, API/storage/job/notification architecture.
-- [Architecture Decisions (ADRs)](docs/architecture/ARCHITECTURE_DECISIONS.md) — Evaluated technical choices labeled as *Proposed*, *Accepted*, or *Requiring Approval*.
-- [Conceptual Data Model](docs/architecture/CONCEPTUAL_DATA_MODEL.md) — Core domain entities, relationships, ownership boundaries, and tenant keys.
+- [System Architecture](docs/architecture/SYSTEM_ARCHITECTURE.md) — High-level system architecture, boundaries, and component overview.
+- [Implementation Architecture](docs/architecture/IMPLEMENTATION_ARCHITECTURE.md) — Stack validation, 12-module Modular Monolith design, dependency rules, file/notification pipelines, and Final Decision Register.
+- [Multi-Tenancy & Data Isolation](docs/architecture/MULTI_TENANCY_AND_DATA_ISOLATION.md) — Tenant context lifecycle, PostgreSQL RLS, PgBouncer pooling safety, DB roles, and negative isolation test suite.
+- [API Design](docs/architecture/API_DESIGN.md) — REST `/api/v1` conventions, RFC 9457 errors, auth vs. authz flow, idempotency, and initial endpoint inventory.
+- [Architecture Decisions (ADRs)](docs/architecture/ARCHITECTURE_DECISIONS.md) — Detailed architecture decision records and evaluated alternatives.
+- [Conceptual Data Model](docs/architecture/CONCEPTUAL_DATA_MODEL.md) — Core domain entities, composite tenant keys, status machines, and immutability/soft-delete rules.
 - [Security & Threat Model](docs/architecture/SECURITY_AND_THREAT_MODEL.md) — Threat analysis, pre-pilot security controls, Indian DPDP Act alignment, and open risks.
+- [Testing & Quality Strategy](docs/architecture/TESTING_AND_QUALITY_STRATEGY.md) — 11-layer test matrix, merge-blocking CI gates, and technical security vs. legal boundaries.
 
 ### UI / UX
-- [CampusOS Desktop Experience](docs/ui-ux/CAMPUSOS_DESKTOP_EXPERIENCE.md) — Desktop OS shell specification, windowing, workspaces, role defaults, theming, and mobile behavior.
+- [CampusOS Desktop Experience](docs/ui-ux/CAMPUSOS_DESKTOP_EXPERIENCE.md) — Desktop OS shell concept, components, role defaults, theming, and mobile behavior.
+- [Frontend Desktop Architecture](docs/architecture/FRONTEND_DESKTOP_ARCHITECTURE.md) — Separation of Desktop Shell from business micro-apps, intents, accessibility, and prototype-validation plan.
 
 ### Project Governance
 - [Development Roadmap](docs/project/DEVELOPMENT_ROADMAP.md) — Engineering milestones, dependency sequence, and verification gates.
+- [Implementation Readiness](docs/project/IMPLEMENTATION_READINESS.md) — First end-to-end vertical slice, testable release sequence, consistency audit, and pre-coding approvals.
 - [Open Questions & Assumptions](docs/project/OPEN_QUESTIONS_AND_ASSUMPTIONS.md) — Unresolved product/technical decisions and commercial assumptions awaiting validation.
 
 ---
 
-## Non-Goals for `CAMPUSOS-001`
+## Non-Goals for `CAMPUSOS-001` & `CAMPUSOS-002`
 
-- No application source code, UI scaffolds, database migrations, or container infrastructure are included in this phase.
+- No application source code, UI scaffolds, database migrations, or container infrastructure are included in these phases.
 - No prior codebase or assumptions from SyncShift are reused.
-- No claims of legal compliance or market validation are made without authoritative verification and stakeholder interviews.
+- No claims of legal compliance or market validation are made without authoritative verification, legal review, and stakeholder interviews.

@@ -3,7 +3,7 @@
 This roadmap translates the [MVP & Product Roadmap](../product/MVP_AND_ROADMAP.md) and [System Architecture](../architecture/SYSTEM_ARCHITECTURE.md) into concrete engineering milestones with strict **verification gates**.
 
 > [!NOTE]
-> **Current Milestone**: `M0 — Blueprint & Discovery` (`CAMPUSOS-001`, documentation only). Application coding begins only after Gate 0 sign-off.
+> **Current Milestone**: `M0 — Blueprint, Discovery & Architecture Validation` (`CAMPUSOS-001` & `CAMPUSOS-002`, documentation only). Application coding begins only after Gate 0 sign-off. For the vertical-slice release sequence (`R0–R6`) and pre-coding approvals, see [Implementation Readiness](IMPLEMENTATION_READINESS.md).
 
 ---
 

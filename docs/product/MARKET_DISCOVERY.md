@@ -45,19 +45,19 @@ Verified recurring themes across EDUCAUSE higher-ed IT research and G2/Capterra/
 
 ## 3. Indian Regulatory & Digital Infrastructure Context
 
-Any university ERP targeting India operates alongside a rapidly digitizing statutory ecosystem (verified as of `2026-12-23`):
+Any university ERP targeting India operates alongside a rapidly digitizing statutory ecosystem (verified against official portals as of `2026-12-23`):
 
-| Body / Framework | Role & Data Expectations for CampusOS |
-| :--- | :--- |
-| **UGC & AICTE** | Apex regulators for universities and technical programs; govern program approvals, CBCS/NEP credit norms, and faculty/student ratios. (Note: Legislative reforms such as the Viksit Bharat Shiksha Adhishthan Bill have been proposed to consolidate legacy regulators into a single umbrella framework.) |
-| **AISHE** | Mandatory annual Ministry of Education statistical survey covering enrollment, faculty, infrastructure, and finances. Requires clean structured institutional exports. |
-| **NAAC (Binary & Maturity-Based)** | Transitioning from legacy letter grades (A++ to C) toward Binary Accreditation ("Accredited" / "Not Accredited") and Maturity-Based Graded Levels (Levels 1–5), emphasizing verified digital metrics ("One Nation, One Data"). |
-| **NIRF** | Annual Ministry of Education ranking framework evaluating TLR, Research/Practice, Graduation Outcomes, Outreach/Inclusivity, and Perception. |
-| **APAAR ID / ABC / NAD (DigiLocker)** | NEP 2020 student credit mobility and digital credential stack: 12-digit APAAR ID, Academic Bank of Credits (ABC) for credit accumulation/transfer and multiple entry/exit, and NAD/DigiLocker for tamper-proof digital degrees/marksheets. |
-| **DPDP Act, 2023 & DPDP Rules, 2025** | Enacted August 2023; Rules notified November 13, 2025 (with October 2026 clarifications and phased enforcement runways). Defines a child as under 18. **Crucial nuance**: Rule 12 / Fourth Schedule provides conditional exemptions from Section 9(1) & 9(3) for recognized educational institutions processing student data *strictly for educational activities or child safety*—meaning commercial scope creep (marketing/third-party sharing) voids the exemption. |
+| Body / Framework | Role & Data Expectations for CampusOS | Primary Source & Observed Timeline |
+| :--- | :--- | :--- |
+| **UGC & AICTE** | Apex regulators for universities and technical programs; govern program approvals, CBCS/NEP credit norms, and faculty/student ratios. (Note: Legislative proposals such as the Viksit Bharat Shiksha Adhishthan Bill have been discussed via PIB to streamline regulators into an umbrella framework.) | `https://www.ugc.gov.in/`, `https://pib.gov.in/` |
+| **AISHE** | Mandatory annual Ministry of Education statistical survey covering enrollment, faculty, infrastructure, and finances. Requires clean structured institutional exports. | `https://aishe.gov.in/` |
+| **NAAC (Binary & Maturity-Based)** | Transitioning from legacy letter-grade RAF (A++ to C) toward recommendations of the Dr. K. Radhakrishnan Committee: **Binary Accreditation** ("Accredited" / "Not Accredited") and **Maturity-Based Graded Levels (Levels 1–5)**, emphasizing cross-verified digital metrics ("One Nation, One Data"). | `https://www.naac.gov.in/`, `https://pib.gov.in/` |
+| **NIRF** | Annual Ministry of Education ranking framework evaluating TLR, Research/Practice, Graduation Outcomes, Outreach/Inclusivity, and Perception. | `https://www.nirfindia.org/` |
+| **APAAR ID / ABC / NAD (DigiLocker)** | NEP 2020 student credit mobility and digital credential stack: 12-digit APAAR ID, Academic Bank of Credits (ABC) for credit accumulation/transfer and multiple entry/exit, and NAD/DigiLocker for verifiable digital degrees/marksheets. | `https://www.abc.gov.in/`, `https://nad.gov.in/`, `https://www.digilocker.gov.in/` |
+| **DPDP Act, 2023 & DPDP Rules, 2025** | DPDP Act enacted **August 11, 2023**; **DPDP Rules, 2025** officially notified by MeitY (**November 13–14, 2025**, with an 18-month phased compliance runway and SARAL notice/consent principles). Defines a child as under 18. Secondary compliance analyses note conditional Fourth Schedule educational exemptions under Rule 12 for recognized institutions processing student data *strictly for educational activities or child safety*. | `https://www.meity.gov.in/`, `https://pib.gov.in/` (Rules notified Nov 2025) |
 
 > [!IMPORTANT]
-> CampusOS does **not** claim legal or statutory compliance out of the box. Statutory export schemas and DPDP controls must be validated with institutional legal/compliance officers before any live pilot.
+> **Non-Legal-Advice Disclaimer**: Nothing in this document constitutes legal advice or certifies regulatory compliance. Statutory export schemas (AISHE/NAAC/NIRF/ABC) and DPDP applicability (including Fourth Schedule exemptions and minor consent rules) must be reviewed by qualified Indian legal counsel and institutional compliance officers prior to any live pilot.
 
 ---
 
@@ -114,9 +114,10 @@ Before commercializing or locking Phase 2+ scope, conduct structured discovery i
 
 1. **EDUCAUSE** — Higher Education ERP Implementation Challenges & Best Practices (`https://www.educause.edu/`) — Accessed 2026-12-23.
 2. **University Grants Commission (UGC)** — Statutory Governance & Academic Bank of Credits (`https://www.ugc.gov.in/`, `https://www.abc.gov.in/`) — Accessed 2026-12-23.
-3. **All India Survey on Higher Education (AISHE), Ministry of Education** — Mandatory HEI Annual Survey (`https://aishe.gov.in/`) — Accessed 2026-12-23.
-4. **National Institutional Ranking Framework (NIRF), Ministry of Education** — Institutional Ranking Parameters (`https://www.nirfindia.org/`) — Accessed 2026-12-23.
-5. **National Academic Depository (NAD) & DigiLocker (MeitY)** — Digital Academic Credentials (`https://nad.gov.in/`, `https://www.digilocker.gov.in/`) — Accessed 2026-12-23.
-6. **Press Information Bureau (PIB), Govt. of India** — NEP 2020, APAAR ID, and Higher Education Regulatory Updates (`https://pib.gov.in/`) — Accessed 2026-12-23.
-7. **Digital Personal Data Protection (DPDP) Act, 2023 & DPDP Rules, 2025 (MeitY)** — Notified Nov 13, 2025; Fourth Schedule educational exemptions and child data rules (summarized via Indian legal/compliance references accessed 2026-12-23).
-8. **Software Review Aggregators (G2, Capterra, TrustRadius, SoftwareAdvice)** — Comparative user reviews for Ellucian Banner, Workday Student, MasterSoft ERP, Serosoft Academia, Camu, CollPoll, Fedena, ERPNext Education, and OpenEduCat — Accessed 2026-12-23.
+3. **NAAC** — Binary & Maturity-Based Accreditation Framework (`https://www.naac.gov.in/`) — Accessed 2026-12-23.
+4. **All India Survey on Higher Education (AISHE), Ministry of Education** — Mandatory HEI Annual Survey (`https://aishe.gov.in/`) — Accessed 2026-12-23.
+5. **National Institutional Ranking Framework (NIRF), Ministry of Education** — Institutional Ranking Parameters (`https://www.nirfindia.org/`) — Accessed 2026-12-23.
+6. **National Academic Depository (NAD) & DigiLocker (MeitY)** — Digital Academic Credentials (`https://nad.gov.in/`, `https://www.digilocker.gov.in/`) — Accessed 2026-12-23.
+7. **MeitY & Press Information Bureau (PIB), Govt. of India** — DPDP Act, 2023 (Aug 11, 2023), DPDP Rules, 2025 Notification (Nov 13–14, 2025), NEP 2020, and APAAR ID Releases (`https://www.meity.gov.in/`, `https://pib.gov.in/`) — Accessed 2026-12-23.
+8. **Official Vendor Documentation** — Ellucian (`https://www.ellucian.com/`), Frappe Education / ERPNext (`https://frappe.io/`), OpenEduCat (`https://openeducat.org/`) — Accessed 2026-12-23.
+9. **Software Review Aggregators (G2, Capterra, TrustRadius, SoftwareAdvice)** — User review themes for Ellucian Banner, Workday Student, MasterSoft ERP, Serosoft Academia, Camu, CollPoll, Fedena, ERPNext Education, and OpenEduCat — Accessed 2026-12-23.

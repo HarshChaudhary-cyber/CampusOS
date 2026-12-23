@@ -1,0 +1,149 @@
+# CampusOS — API Architecture & Endpoint Inventory
+
+> **Status**: Architecture Validation (`CAMPUSOS-002`) — Specification only; no endpoints implemented yet.
+
+---
+
+## 1. API Conventions & Standards
+
+### 1.1 Versioning & URL Naming
+- **URI Versioning**: All endpoints sit under `/api/v1/<module_resource>` (e.g., `/api/v1/students`, `/api/v1/examinations`). Breaking contract changes require `/api/v2/`; additive optional fields remain inside `/api/v1/`.
+- **Naming Rules**: Plural lowercase nouns (`kebab-case` for multi-word resources, e.g., `/api/v1/academics/timetable-versions`), sub-resources for ownership (`/api/v1/students/{student_id}/documents`), and explicit action verbs only for state-machine transitions (`/approve`, `/publish`, `/verify`, `/promote`).
+- **OpenAPI Contract**: FastAPI generates OpenAPI 3.1 JSON (`/api/v1/openapi.json` — disabled or auth-gated in production if desired, used in CI to generate TypeScript SDK types for the Next.js frontend).
+
+### 1.2 Request/Response Structure & Validation
+- **Validation**: Strict `Pydantic v2` models with `extra="forbid"` on write DTOs to block mass-assignment / privilege tampering.
+- **Standard Collection Envelope**:
+  ```json
+  {
+    "items": [...],
+    "pagination": {
+      "limit": 25,
+      "next_cursor": "eyJpZCI6Ii4uLiJ9",
+      "total_estimate": 412
+    }
+  }
+  ```
+- **Pagination**: Cursor-based (`cursor`, `limit` default 25, max 100) for high-volume ledgers, attendance logs, and audit trails; offset-based (`page`, `page_size`) permitted only for bounded administrative tables.
+- **Filtering & Sorting**: Allowlisted query parameters per endpoint (`?status=Active&department_id=...&sort=-created_at`). Unrecognized sort fields return `422 Unprocessable Entity` (never raw SQL interpolation).
+
+### 1.3 Standardized Error Format (RFC 9457 Problem Details)
+```json
+{
+  "type": "https://campusos.in/errors/exam-eligibility-failed",
+  "title": "Exam Eligibility Check Failed",
+  "status": 422,
+  "detail": "Attendance is 68.5%, below required 75.0% threshold.",
+  "code": "EXAM_ATTENDANCE_SHORTAGE",
+  "correlation_id": "req_01J...",
+  "errors": [{ "field": "course_offering_id", "message": "Ineligible without approved override" }]
+}
+```
+
+---
+
+## 2. Authentication vs. Authorization Flow
+
+CampusOS strictly separates **Authentication** (*who the actor is*) from **Authorization** (*what the actor may do in this tenant and scope*):
+
+1. **Authentication Middleware**:
+   - Reads `HttpOnly; Secure; SameSite=Lax` session cookie (or verified OIDC exchange token), validates non-revoked session in store, verifies tenant domain matches `session.tenant_id`, and attaches `AuthContext(user_id, tenant_id, active_roles, mfa_verified, impersonated_by)`.
+2. **Authorization Policy Dependency (`require_permission`)**:
+   - Every protected route declares `Depends(require_permission("exams", "marks_entry", Action.APPROVE, scope_from=...))`.
+   - Policy checks: `RoleAssignment` active + `Scope` contains target resource (`Institution` / `Campus` / `Department` / `Program` / `Course` / `Section` / `Self`) + state-machine precondition.
+   - **Fail-Closed**: Endpoints without an explicit permission dependency fail startup tests in CI (unless explicitly marked `@public_endpoint` such as `/auth/login` or `/admissions/public/{cycle_slug}`).
+
+---
+
+## 3. Rate Limiting, Idempotency & Audit Hooks
+
+- **Rate Limiting**: Tiered limits at edge/Redis middleware:
+  - Auth endpoints (`/auth/login`, `/auth/mfa/verify`): strict IP + account burst limits (e.g., 10/min).
+  - Public admission form submissions & uploads: IP + applicant throttling.
+  - Universal Search (`/api/v1/search`): per-user throttle (e.g., 60/min) + query length bounds.
+- **Idempotency (`Idempotency-Key` Header)**: Mandatory on payment webhook callbacks, offline receipt creation, applicant-to-student promotion, and exam result publication so retries never double-credit ledgers or create duplicate student IDs.
+- **Audit Middleware / Decorator**: Sensitive endpoints emit `AuditLog` inside the **same DB transaction** as the mutation (roles, admissions approval, attendance post-lock edits, marks/results, fee ledger entries, bulk exports, JIT support access).
+
+---
+
+## 4. Initial Endpoint Inventory (Major Modules)
+
+### 4.1 Auth & Sessions (`/api/v1/auth`)
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `POST /auth/login` | Password login (`Argon2id`) + MFA challenge if privileged | Public (rate-limited) |
+| `POST /auth/sso/{provider}/callback` | Google Workspace / Microsoft Entra OIDC login callback | Public (state/nonce verified) |
+| `POST /auth/mfa/verify` | Verify TOTP MFA step | Pending MFA session |
+| `POST /auth/refresh` / `POST /auth/logout` | Rotate refresh session / revoke current session | Authenticated |
+| `GET /auth/me` | Return authenticated profile, active tenant, roles, scopes, and allowed Desktop apps | Authenticated |
+
+### 4.2 Tenants, Roles & Support (`/api/v1/tenants`, `/api/v1/admin`)
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `POST /tenants` | Provision new university tenant | `platform_super_admin` (`PLATFORM`) |
+| `GET /tenants/current/branding` | Fetch tenant crest, theme defaults, domain config | Public/Tenant |
+| `POST /admin/role-assignments` | Assign role + scope to user (MFA + no upward privilege escalation) | `university_admin` (`INSTITUTION`/`CAMPUS`) |
+| `POST /admin/support-grants` | Approve time-bounded JIT support access for platform ops | `university_admin` (`INSTITUTION`) |
+| `GET /admin/audit-logs` | Query immutable tenant audit logs | `university_admin`, `registrar` (scoped) |
+
+### 4.3 Admissions (`/api/v1/admissions`) — Module 1
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `GET /admissions/cycles` / `POST /admissions/cycles` | List or configure admission cycles & form JSON schemas | `registrar`, `university_admin` (Public read for open cycles) |
+| `POST /admissions/applications` | Submit/save applicant form | Applicant (`SELF`) / Admissions staff |
+| `POST /admissions/applications/{id}/upload-url` | Request quarantined pre-signed S3 upload URL | Applicant (`SELF`) / Admissions staff |
+| `POST /admissions/applications/{id}/verify-documents` | Mark documents verified or request re-upload | `registrar`, `department_head` (scoped) |
+| `POST /admissions/applications/{id}/approve` | Formal admission approval & offer issuance | `registrar`, `department_head` (scoped) |
+| `POST /admissions/applications/{id}/promote-student` | Idempotently create SIS `Student` + ID after fee confirm | `registrar` (`INSTITUTION`) |
+
+### 4.4 Student Information System (`/api/v1/students`) — Module 2
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `GET /students` | Search/list students (strictly filtered by caller scope) | Staff within scope (`INSTITUTION`..`SECTION`) |
+| `GET /students/{id}` / `PATCH /students/{id}` | View or update permitted student profile fields | `registrar` (`E`), `student` (`V` self, limited contact edit), `parent_guardian` (`V` ward) |
+| `POST /students/{id}/status-transitions` | Transition lifecycle status (`Leave`, `Withdrawn`, `Graduated`) | `registrar`, `university_admin` (`A`) |
+| `GET /students/{id}/documents` | List metadata & generate 60s pre-signed download URLs | Scoped staff / `student` (`SELF`) |
+
+### 4.5 Academic Management (`/api/v1/academics`) — Module 3
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `CRUD /academics/departments`, `/programs`, `/courses`, `/terms` | Manage org structure, CBCS catalog, academic calendar | `registrar`, `university_admin`, `department_head` (dept-scoped) |
+| `POST /academics/course-registrations` | Student course enrollment / add-drop against prereqs & capacity | `student` (`SELF` in open window), `registrar`, `department_head` |
+| `POST /academics/timetables` | Create draft timetable version & run clash detector | `department_head`, `registrar` |
+| `POST /academics/timetables/{version_id}/publish` | Approve & publish immutable timetable version | `department_head` (review) → `registrar` (publish) |
+| `GET /academics/timetables/my-schedule` | Fast summary endpoint for Desktop widget / mobile view | `student`, `faculty` (`SELF`) |
+
+### 4.6 Attendance (`/api/v1/attendance`) — Module 4
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `POST /attendance/sessions/{session_id}/mark` | Mark/update session roster attendance before lock window | `faculty` (assigned to `COURSE`/`SECTION`) |
+| `POST /attendance/corrections` | Request post-lock attendance edit with mandatory reason | `faculty` (assigned) |
+| `POST /attendance/corrections/{id}/decision` | Approve/reject post-lock edit (maker-checker) | `department_head` (scoped to `DEPARTMENT`) |
+| `GET /attendance/students/{id}/summary` | Course-wise and cumulative attendance % | `student` (`SELF`), `parent_guardian` (ward), scoped staff |
+
+### 4.7 Examinations & Results (`/api/v1/examinations`) — Module 5
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `POST /examinations/cycles` | Create exam cycle & schedule | `exam_controller` |
+| `POST /examinations/cycles/{id}/register` | Register eligible students; snapshot M4 attendance + M6 fees | `student` (`SELF`) / `exam_controller` |
+| `POST /examinations/registrations/{id}/override-eligibility` | Audited override of attendance/fee hold with reason | `exam_controller`, `registrar` |
+| `GET /examinations/hall-tickets/{reg_id}/download` | Short-lived PDF download for eligible student | `student` (`SELF`), `exam_controller` |
+| `POST /examinations/marks/batch` | Enter or verify marks (`Draft` → `Verified`) | `faculty` (assigned course), reviewer (`exam_controller`) |
+| `POST /examinations/cycles/{id}/publish-results` | Formal moderation sign-off & atomic result publication | `exam_controller` (+ optional `registrar` co-sign) |
+
+### 4.8 Finance & Fees (`/api/v1/finance`) — Module 6
+| Method & Path | Purpose | Expected Permissions |
+| :--- | :--- | :--- |
+| `CRUD /finance/fee-structures` | Configure program/batch fee templates | `finance_staff` |
+| `GET /finance/accounts/{student_id}` | View append-only fee ledger entries & net balance | `finance_staff`, `student` (`SELF`), `parent_guardian` (ward) |
+| `POST /finance/payments/initiate` | Create gateway payment intent with `Idempotency-Key` | `student` (`SELF`), `parent_guardian`, `finance_staff` |
+| `POST /finance/webhooks/{gateway}` | Receive HMAC-signed gateway confirmation (idempotent) | Signed Gateway Webhook (no user cookie) |
+| `POST /finance/ledger/adjustments` | Post waiver/reversal note (maker-checker above threshold) | `finance_staff` (`C`) → Senior Finance/`university_admin` (`A`) |
+| `GET /finance/exports/accounting` | Generate audited TallyPrime/Zoho journal export | `finance_staff` |
+
+### 4.9 Phase 2/3 & Cross-Cutting Reservations
+- `/api/v1/hr/*` (M7: minimal `/hr/faculty-directory` read in MVP; leave/payroll later)
+- `/api/v1/facilities/*` (M8: rooms read in M3 MVP; library/hostel/transport/maintenance in Phase 2/3)
+- `/api/v1/placements/*` (M9), `/api/v1/support/*` (M10), `/api/v1/research/*` (M11)
+- `/api/v1/communications/*` (M12: `/notices`, `/notifications`, `/notifications/stream`, `/exports`)
+- `/api/v1/search` (Universal Search across permitted apps & records)

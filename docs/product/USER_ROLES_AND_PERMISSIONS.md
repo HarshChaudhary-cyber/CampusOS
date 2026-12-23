@@ -1,8 +1,13 @@
 # CampusOS — User Roles, Scopes & Permissions
 
-## 1. Authorization Philosophy
+## 1. Authentication vs. Authorization (Clear Separation)
 
-CampusOS enforces **Tenant-Isolated, Scope-Aware Role-Based Access Control (RBAC + Scope/ABAC)**.
+CampusOS strictly separates **Authentication** (*verifying who the user is*) from **Authorization** (*deciding what that verified user can do inside a specific tenant and scope*):
+
+| Layer | Responsibility | Mechanisms in CampusOS |
+| :--- | :--- | :--- |
+| **Authentication (Identity)** | Proves actor identity and binds them to an active university `tenant_id` (or `PLATFORM` for SaaS ops). | `Argon2id` password verification or University **OIDC SSO** (Google Workspace / Microsoft Entra ID); **TOTP MFA** mandatory for privileged roles (`university_admin`, `registrar`, `exam_controller`, `finance_staff`, `platform_super_admin`); `HttpOnly; Secure; SameSite=Lax` rotating session cookies. |
+| **Authorization (Access Control)** | Evaluates whether the authenticated actor may execute `action` on `target_record` within `tenant_id`. | Backend policy engine checking `(tenant_id, role_key, action, scope_type, scope_id, record_state)` + PostgreSQL Row-Level Security (RLS). |
 
 ### Non-Negotiable Security Rules
 1. **Strict Tenant Isolation**: Every institutional record belongs to exactly one `tenant_id` (University). Cross-tenant reads or writes are impossible by construction (enforced in both API policy middleware and PostgreSQL Row-Level Security).
@@ -113,3 +118,17 @@ The following operations require elevated controls beyond basic role checks:
 | **Bulk PII Export (Students / Staff / Results)** | `registrar`, `exam_controller`, `finance_staff`, `hr_staff` | Scoped to domain, watermarked/logged in `audit_logs` with row count and filter criteria. |
 | **Counseling Record Access** | Assigned `counselor` sub-role only | Isolated table/ACL; zero admin/faculty/support-impersonation visibility. |
 | **Platform Support Tenant Access (JIT)** | `platform_super_admin` | Requires active tenant-approved ticket ID + expiry (e.g., 2 hours); tenant admin receives notification and audit transcript. |
+
+---
+
+## 7. Realistic Authorization Decision Examples
+
+| Scenario | Actor & Scope | Requested API Action | Decision & Enforcement Reason |
+| :--- | :--- | :--- | :--- |
+| **Cross-Department Lookup** | `department_head` (`DEPARTMENT: CSE`) | `GET /api/v1/students?department_id=MECH` | **DENY (`403`)** — Scope binding restricts actor to `CSE`; unrelated departments are isolated. |
+| **Post-Lock Attendance Edit** | `faculty` (`COURSE: CS301`) | `POST /api/v1/attendance/sessions/{id}/mark` after 48h lock | **DENY (`409/403`)** — Lock expired; must submit `POST /attendance/corrections` for `department_head` approval. |
+| **Faculty Approving Own Marks** | `faculty` (`COURSE: CS301`) | `POST /api/v1/examinations/cycles/{id}/publish-results` | **DENY (`403`)** — Publishing requires `exam_controller` role + `Moderated/Approved` state. |
+| **Student Role Escalation** | `student` (`SELF`) | `PATCH /api/v1/students/me` with `{"role": "exam_controller"}` | **DENY (`422/403`)** — `Pydantic extra="forbid"` rejects unknown fields; role mutations allowed only via `/admin/role-assignments` by `university_admin`. |
+| **Admin Reading Counseling Notes** | `university_admin` (`INSTITUTION`) | `GET /api/v1/support/counseling/{case_id}` | **DENY (`403`)** — Confidential counseling partition permits assigned `counselor` sub-role only. |
+| **Platform Admin Viewing Student PII** | `platform_super_admin` (`PLATFORM`) without grant | `GET /api/v1/students/{id}` on Tenant A | **DENY (`403`)** — Zero default tenant data access; requires active tenant-approved `SupportAccessGrant`. |
+| **Cross-Tenant ID Forgery** | `registrar` (`Tenant A`) | `GET /api/v1/students/{tenant_b_student_id}` | **DENY / NOT FOUND (`404`)** — Tenant context bound to Tenant A session + PostgreSQL RLS filters out Tenant B rows. |
