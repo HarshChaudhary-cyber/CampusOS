@@ -935,3 +935,336 @@ async def test_admissions_rls_fks_rbac_lifecycle_maker_checker_and_concurrency(
             "admissions.application.approve_self_denied",
             "authz.denied",
         }.issubset(actions)
+
+
+async def test_admissions_application_window_boundaries_and_sequence_integrity(
+    admissions_app_and_dbs: tuple[object, DatabaseManager, DatabaseManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Deterministic PostgreSQL regression suite verifying inclusive `[application_open_date,
+    application_close_date]` enforcement across cycle opening, application creation, draft edits,
+    submission, and sequence conservation on rejected creates.
+    """
+    app, migrator_db, app_db = admissions_app_and_dbs
+    current_day = date(2027, 3, 9)
+    monkeypatch.setattr(
+        "app.modules.admissions.service._current_calendar_date",
+        lambda: current_day,
+    )
+
+    tenant_id = uuid.uuid4()
+    dept_id = uuid.uuid4()
+    prog_id = uuid.uuid4()
+
+    async with migrator_db.unscoped_session() as mig:
+        await mig.execute(
+            text(
+                "INSERT INTO tenants (id, name, slug, country_code, status) "
+                "VALUES (:tid, 'Window Test Uni', 'window-uni', 'IN', 'active')"
+            ),
+            {"tid": tenant_id},
+        )
+    async with app_db.tenant_session(
+        TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+    ) as seed:
+        await seed.execute(
+            text(
+                "INSERT INTO departments (id, tenant_id, code, name, status) "
+                "VALUES (:did, :tid, 'CSE', 'Computer Science', 'active')"
+            ),
+            {"did": dept_id, "tid": tenant_id},
+        )
+        await seed.execute(
+            text(
+                "INSERT INTO programs "
+                "(id, tenant_id, department_id, name, code, degree_type, duration_semesters, "
+                "status) VALUES (:pid, :tid, :did, 'B.Tech CSE', 'BTCSE', 'undergraduate', 8, "
+                "'active')"
+            ),
+            {"pid": prog_id, "tid": tenant_id, "did": dept_id},
+        )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        uid, csrf = await _register_and_csrf(client, "reg@window.edu", "Registrar Window")
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+        ) as seed_mem:
+            mid = await _provision_active_member(
+                seed_mem,
+                tenant_id=tenant_id,
+                user_id=uid,
+                role_key="registrar",
+                scope_type="INSTITUTION",
+            )
+        csrf = await _select_context(client, csrf, mid)
+
+        # Create cycle with fixed window [2027-03-10, 2027-03-20]
+        cycle_res = await client.post(
+            "/api/v1/admissions/cycles",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "name": "Window Verification Cycle",
+                "code": "WIN27",
+                "start_date": "2027-03-01",
+                "end_date": "2027-04-30",
+                "application_open_date": "2027-03-10",
+                "application_close_date": "2027-03-20",
+                "form_schema": {
+                    "fields": [
+                        {
+                            "key": "sop",
+                            "label": "Statement",
+                            "field_type": "text",
+                            "required": True,
+                            "min_length": 5,
+                        }
+                    ]
+                },
+                "programs": [{"program_id": str(prog_id), "intake_capacity": 50}],
+            },
+        )
+        assert cycle_res.status_code == 201
+        cycle_id = UUID(cycle_res.json()["id"])
+
+        # Seed 4 applicants for exact boundary operations
+        applicant_ids: list[UUID] = []
+        for idx in range(4):
+            ar = await client.post(
+                "/api/v1/admissions/applicants",
+                headers={"X-CSRF-Token": csrf},
+                json={"full_name": f"Applicant {idx}", "email": f"app{idx}@window.edu"},
+            )
+            assert ar.status_code == 201
+            applicant_ids.append(UUID(ar.json()["id"]))
+
+        # 1. Day = 2027-03-09 (one day before open): cannot open cycle
+        before_open = await client.post(
+            f"/api/v1/admissions/cycles/{cycle_id}/status",
+            headers={"X-CSRF-Token": csrf},
+            json={"status": "open"},
+        )
+        assert before_open.status_code == 409
+        assert before_open.json()["code"] == "APPLICATION_WINDOW_NOT_OPEN"
+
+        # Temporarily force cycle status='open' via SQL to prove create_application also checks
+        # application_open_date independently even if an open cycle exists before open_date!
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+        ) as force_s:
+            await force_s.execute(
+                text(
+                    "UPDATE admission_cycles SET status = 'open' "
+                    "WHERE tenant_id = :tid AND id = :cid"
+                ),
+                {"tid": tenant_id, "cid": cycle_id},
+            )
+
+        early_create = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[0]),
+                "program_id": str(prog_id),
+                "submitted_data": {"sop": "Early statement"},
+            },
+        )
+        assert early_create.status_code == 409
+        assert early_create.json()["code"] == "APPLICATION_WINDOW_NOT_OPEN"
+
+        # Verify sequence was NOT consumed & restore status='draft' to test real open transition
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+        ) as check_s:
+            seq = (
+                await check_s.execute(
+                    text("SELECT application_seq FROM admission_cycles WHERE id = :cid"),
+                    {"cid": cycle_id},
+                )
+            ).scalar_one()
+            assert seq == 0
+            await check_s.execute(
+                text(
+                    "UPDATE admission_cycles SET status = 'draft' "
+                    "WHERE tenant_id = :tid AND id = :cid"
+                ),
+                {"tid": tenant_id, "cid": cycle_id},
+            )
+
+        # 2. Day = 2027-03-10 (exact opening date): opening, create, draft edit, submit ALL allowed
+        current_day = date(2027, 3, 10)
+        open_ok = await client.post(
+            f"/api/v1/admissions/cycles/{cycle_id}/status",
+            headers={"X-CSRF-Token": csrf},
+            json={"status": "open"},
+        )
+        assert open_ok.status_code == 200
+        assert open_ok.json()["status"] == "open"
+
+        c_open = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[0]),
+                "program_id": str(prog_id),
+                "submitted_data": {"sop": "Opening day draft"},
+            },
+        )
+        assert c_open.status_code == 201
+        assert c_open.json()["application_number"] == "ADM-WIN27-000001"
+        app0_id = UUID(c_open.json()["id"])
+
+        assert (
+            await client.post(
+                f"/api/v1/admissions/applications/{app0_id}/submit",
+                headers={"X-CSRF-Token": csrf},
+            )
+        ).status_code == 200
+
+        # 3. Day = 2027-03-15 (mid-window): create + draft edit + submit allowed
+        current_day = date(2027, 3, 15)
+        c_mid = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[1]),
+                "program_id": str(prog_id),
+                "submitted_data": {},
+            },
+        )
+        assert c_mid.status_code == 201
+        assert c_mid.json()["application_number"] == "ADM-WIN27-000002"
+        app1_id = UUID(c_mid.json()["id"])
+        assert (
+            await client.patch(
+                f"/api/v1/admissions/applications/{app1_id}",
+                headers={"X-CSRF-Token": csrf},
+                json={"submitted_data": {"sop": "Mid-window completed SOP"}},
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                f"/api/v1/admissions/applications/{app1_id}/submit",
+                headers={"X-CSRF-Token": csrf},
+            )
+        ).status_code == 200
+
+        # Also prepare a draft inside the window (will attempt edit/submit after close AND pre-open)
+        c_draft = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[2]),
+                "program_id": str(prog_id),
+                "submitted_data": {"sop": "Draft created inside window"},
+            },
+        )
+        assert c_draft.status_code == 201
+        assert c_draft.json()["application_number"] == "ADM-WIN27-000003"
+        draft_id = UUID(c_draft.json()["id"])
+
+        # Verify draft cannot be submitted or edited if evaluated before opening date
+        current_day = date(2027, 3, 9)
+        pre_open_edit = await client.patch(
+            f"/api/v1/admissions/applications/{draft_id}",
+            headers={"X-CSRF-Token": csrf},
+            json={"submitted_data": {"sop": "Attempt pre-open edit"}},
+        )
+        assert pre_open_edit.status_code == 409
+        assert pre_open_edit.json()["code"] == "APPLICATION_WINDOW_NOT_OPEN"
+
+        pre_open_submit = await client.post(
+            f"/api/v1/admissions/applications/{draft_id}/submit",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert pre_open_submit.status_code == 409
+        assert pre_open_submit.json()["code"] == "APPLICATION_WINDOW_NOT_OPEN"
+
+        # 4. Day = 2027-03-20 (exact closing date): draft edit + create allowed (inclusive!)
+        current_day = date(2027, 3, 20)
+        close_day_edit = await client.patch(
+            f"/api/v1/admissions/applications/{draft_id}",
+            headers={"X-CSRF-Token": csrf},
+            json={"submitted_data": {"sop": "Updated on exact closing day"}},
+        )
+        assert close_day_edit.status_code == 200
+
+        # 5. Day = 2027-03-21 (one day after closing date): create, draft edit, submit all rejected
+        current_day = date(2027, 3, 21)
+        late_create = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[3]),
+                "program_id": str(prog_id),
+                "submitted_data": {"sop": "Late create attempt"},
+            },
+        )
+        assert late_create.status_code == 409
+        assert late_create.json()["code"] == "APPLICATION_WINDOW_CLOSED"
+
+        late_edit = await client.patch(
+            f"/api/v1/admissions/applications/{draft_id}",
+            headers={"X-CSRF-Token": csrf},
+            json={"submitted_data": {"sop": "Late edit attempt"}},
+        )
+        assert late_edit.status_code == 409
+        assert late_edit.json()["code"] == "APPLICATION_WINDOW_CLOSED"
+
+        late_submit = await client.post(
+            f"/api/v1/admissions/applications/{draft_id}/submit",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert late_submit.status_code == 409
+        assert late_submit.json()["code"] == "APPLICATION_WINDOW_CLOSED"
+
+        # Cycle cannot be opened after application_close_date either
+        late_cycle_res = await client.post(
+            "/api/v1/admissions/cycles",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "name": "Expired Cycle",
+                "code": "EXP27",
+                "start_date": "2027-03-01",
+                "end_date": "2027-04-30",
+                "application_open_date": "2027-03-10",
+                "application_close_date": "2027-03-20",
+                "programs": [{"program_id": str(prog_id)}],
+            },
+        )
+        assert late_cycle_res.status_code == 201
+        late_cycle_id = late_cycle_res.json()["id"]
+        late_open = await client.post(
+            f"/api/v1/admissions/cycles/{late_cycle_id}/status",
+            headers={"X-CSRF-Token": csrf},
+            json={"status": "open"},
+        )
+        assert late_open.status_code == 409
+        assert late_open.json()["code"] == "APPLICATION_WINDOW_CLOSED"
+
+        # Verify rejected creations (both pre-open and post-close) did NOT consume application_seq
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+        ) as verify_seq:
+            final_seq = (
+                await verify_seq.execute(
+                    text("SELECT application_seq FROM admission_cycles WHERE id = :cid"),
+                    {"cid": cycle_id},
+                )
+            ).scalar_one()
+            assert final_seq == 3
+
+        # Returning to closing date allows submission (proves rejected late calls mutated nothing)
+        current_day = date(2027, 3, 20)
+        on_close_submit = await client.post(
+            f"/api/v1/admissions/applications/{draft_id}/submit",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert on_close_submit.status_code == 200
+        assert on_close_submit.json()["status"] == "submitted"

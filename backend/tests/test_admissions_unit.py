@@ -239,3 +239,42 @@ def test_admissions_permission_catalog_and_scoped_authorization() -> None:
         permission="admissions.application.decide",
         target=ResourceTarget(tenant_id=tid, department_id=dept_me),
     ).allowed
+
+
+def test_shared_application_window_inclusive_boundaries() -> None:
+    from app.core.errors import CampusOSError
+    from app.modules.admissions.service import _assert_within_application_window
+
+    open_dt = date(2027, 4, 10)
+    close_dt = date(2027, 4, 20)
+
+    # One day before open_date -> rejected
+    with pytest.raises(CampusOSError) as before_exc:
+        _assert_within_application_window(
+            application_open_date=open_dt,
+            application_close_date=close_dt,
+            today=date(2027, 4, 9),
+            operation="create applications",
+        )
+    assert before_exc.value.status_code == 409
+    assert before_exc.value.code == "APPLICATION_WINDOW_NOT_OPEN"
+
+    # Exact opening date, mid-window date, and exact closing date -> accepted
+    for valid_day in (date(2027, 4, 10), date(2027, 4, 15), date(2027, 4, 20)):
+        _assert_within_application_window(
+            application_open_date=open_dt,
+            application_close_date=close_dt,
+            today=valid_day,
+            operation="submit applications",
+        )
+
+    # One day after close_date -> rejected
+    with pytest.raises(CampusOSError) as after_exc:
+        _assert_within_application_window(
+            application_open_date=open_dt,
+            application_close_date=close_dt,
+            today=date(2027, 4, 21),
+            operation="update draft applications",
+        )
+    assert after_exc.value.status_code == 409
+    assert after_exc.value.code == "APPLICATION_WINDOW_CLOSED"

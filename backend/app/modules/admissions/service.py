@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import NoReturn
 from uuid import UUID
@@ -210,6 +211,44 @@ async def _record_denied_action(
         )
 
 
+def _current_calendar_date() -> date:
+    """Return the server's institutional calendar date."""
+    return date.today()
+
+
+def _assert_within_application_window(
+    *,
+    application_open_date: date,
+    application_close_date: date,
+    today: date,
+    operation: str,
+) -> None:
+    """
+    Enforce inclusive institutional calendar-date window
+    `[application_open_date, application_close_date]`.
+    """
+    if today < application_open_date:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="APPLICATION_WINDOW_NOT_OPEN",
+            title="Application Window Not Yet Open",
+            detail=(
+                f"Cannot {operation} before application_open_date "
+                f"({application_open_date.isoformat()})."
+            ),
+        )
+    if today > application_close_date:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="APPLICATION_WINDOW_CLOSED",
+            title="Application Window Closed",
+            detail=(
+                f"Cannot {operation} after application_close_date "
+                f"({application_close_date.isoformat()})."
+            ),
+        )
+
+
 class AdmissionsService:
     """
     Tenant-isolated Admissions domain service for Cycles, Applicants, and Applications.
@@ -219,8 +258,19 @@ class AdmissionsService:
     application lifecycles and maker-checker approvals, and writes append-only audit logs.
     """
 
-    def __init__(self, db_manager: DatabaseManager) -> None:
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        *,
+        today_provider: Callable[[], date] | None = None,
+    ) -> None:
         self._db = db_manager
+        self._today_provider = today_provider
+
+    def _today(self) -> date:
+        if self._today_provider is not None:
+            return self._today_provider()
+        return _current_calendar_date()
 
     # ------------------------------------------------------------------
     # Internal Helpers
@@ -808,6 +858,13 @@ class AdmissionsService:
             cycle.end_date = new_end
             cycle.application_open_date = new_open
             cycle.application_close_date = new_close
+            if cycle.status == "open":
+                _assert_within_application_window(
+                    application_open_date=cycle.application_open_date,
+                    application_close_date=cycle.application_close_date,
+                    today=self._today(),
+                    operation="keep an admission cycle open",
+                )
 
             if payload.form_schema is not None:
                 cycle.form_schema = payload.form_schema.model_dump()
@@ -971,12 +1028,12 @@ class AdmissionsService:
                             "before it can be scheduled or opened."
                         ),
                     )
-            if payload.status == "open" and date.today() > cycle.application_close_date:
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="APPLICATION_WINDOW_EXPIRED",
-                    title="Application Window Expired",
-                    detail="Cannot open a cycle whose application_close_date is in the past.",
+            if payload.status == "open":
+                _assert_within_application_window(
+                    application_open_date=cycle.application_open_date,
+                    application_close_date=cycle.application_close_date,
+                    today=self._today(),
+                    operation="open admission cycle",
                 )
 
             now = datetime.now(UTC)
@@ -1375,59 +1432,6 @@ class AdmissionsService:
         payload: ApplicationCreateRequest,
     ) -> ApplicationDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            cycle = (
-                await db.execute(
-                    select(AdmissionCycle).where(
-                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
-                        AdmissionCycle.id == payload.cycle_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            if cycle is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="ADMISSION_CYCLE_NOT_FOUND",
-                    title="Admission Cycle Not Found",
-                    detail="Admission cycle not found in this university.",
-                )
-            if cycle.status != "open":
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="ADMISSION_CYCLE_NOT_OPEN",
-                    title="Admission Cycle Not Open",
-                    detail=f"Cannot create applications when cycle status is '{cycle.status}'.",
-                )
-            if date.today() > cycle.application_close_date:
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="APPLICATION_WINDOW_CLOSED",
-                    title="Application Window Closed",
-                    detail="Application closing date for this admission cycle has passed.",
-                )
-
-            applicant = (
-                await db.execute(
-                    select(Applicant).where(
-                        Applicant.tenant_id == tenant_ctx.tenant_id,
-                        Applicant.id == payload.applicant_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            if applicant is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="APPLICANT_NOT_FOUND",
-                    title="Applicant Not Found",
-                    detail="Applicant not found in this university.",
-                )
-            if applicant.status != "active":
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="APPLICANT_NOT_ACTIVE",
-                    title="Applicant Not Active",
-                    detail=f"Cannot create application for '{applicant.status}' applicant.",
-                )
-
             program = (
                 await db.execute(
                     select(Program).where(
@@ -1455,7 +1459,61 @@ class AdmissionsService:
         )
 
         async with self._db.tenant_session(tenant_ctx) as db:
-            # Re-verify inside transactional write boundary
+            # Lock parent cycle first so concurrent close/window edits cannot race past checks
+            cycle_row = (
+                await db.execute(
+                    select(AdmissionCycle)
+                    .where(
+                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
+                        AdmissionCycle.id == payload.cycle_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if cycle_row is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="ADMISSION_CYCLE_NOT_FOUND",
+                    title="Admission Cycle Not Found",
+                    detail="Admission cycle not found in this university.",
+                )
+            if cycle_row.status != "open":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="ADMISSION_CYCLE_NOT_OPEN",
+                    title="Admission Cycle Not Open",
+                    detail=f"Cannot create applications when cycle status is '{cycle_row.status}'.",
+                )
+            _assert_within_application_window(
+                application_open_date=cycle_row.application_open_date,
+                application_close_date=cycle_row.application_close_date,
+                today=self._today(),
+                operation="create applications",
+            )
+
+            applicant = (
+                await db.execute(
+                    select(Applicant).where(
+                        Applicant.tenant_id == tenant_ctx.tenant_id,
+                        Applicant.id == payload.applicant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if applicant is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="APPLICANT_NOT_FOUND",
+                    title="Applicant Not Found",
+                    detail="Applicant not found in this university.",
+                )
+            if applicant.status != "active":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="APPLICANT_NOT_ACTIVE",
+                    title="Applicant Not Active",
+                    detail=f"Cannot create application for '{applicant.status}' applicant.",
+                )
+
             cycle_link = (
                 await db.execute(
                     select(AdmissionCycleProgram).where(
@@ -1473,14 +1531,6 @@ class AdmissionsService:
                     detail="Selected program is not active for this admission cycle.",
                 )
 
-            cycle_row = (
-                await db.execute(
-                    select(AdmissionCycle).where(
-                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
-                        AdmissionCycle.id == payload.cycle_id,
-                    )
-                )
-            ).scalar_one()
             normalized_data, form_errors = validate_submitted_form_data(
                 cycle_row.form_schema,
                 payload.submitted_data,
@@ -1494,7 +1544,28 @@ class AdmissionsService:
                     detail="; ".join(form_errors),
                 )
 
-            # Atomically mint sequential application number under cycle row lock
+            existing_app = (
+                await db.execute(
+                    select(Application.id).where(
+                        Application.tenant_id == tenant_ctx.tenant_id,
+                        Application.cycle_id == payload.cycle_id,
+                        Application.applicant_id == payload.applicant_id,
+                        Application.program_id == payload.program_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_app is not None:
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="DUPLICATE_APPLICATION",
+                    title="Duplicate Application",
+                    detail=(
+                        "An application already exists for this applicant, cycle, and program "
+                        "combination."
+                    ),
+                )
+
+            # Atomically mint sequential application number under held cycle row lock
             next_seq = (
                 await db.execute(
                     update(AdmissionCycle)
@@ -1621,6 +1692,24 @@ class AdmissionsService:
         )
 
         async with self._db.tenant_session(tenant_ctx) as db:
+            # Maintain hierarchical lock order: lock cycle before application
+            cycle_id = (
+                await db.execute(
+                    select(Application.cycle_id).where(
+                        Application.tenant_id == tenant_ctx.tenant_id,
+                        Application.id == application_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if cycle_id is not None:
+                await db.execute(
+                    select(AdmissionCycle)
+                    .where(
+                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
+                        AdmissionCycle.id == cycle_id,
+                    )
+                    .with_for_update()
+                )
             app_obj, cycle, _ = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
@@ -1631,13 +1720,19 @@ class AdmissionsService:
                     title="Application Not Editable",
                     detail=f"Cannot edit application data in '{app_obj.status}' status.",
                 )
-            if cycle.status in ("closed", "archived"):
+            if cycle.status != "open":
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
                     code="ADMISSION_CYCLE_NOT_OPEN",
-                    title="Admission Cycle Finalized",
-                    detail=f"Cannot edit application when cycle status is '{cycle.status}'.",
+                    title="Admission Cycle Not Open",
+                    detail=f"Cannot edit draft applications when cycle status is '{cycle.status}'.",
                 )
+            _assert_within_application_window(
+                application_open_date=cycle.application_open_date,
+                application_close_date=cycle.application_close_date,
+                today=self._today(),
+                operation="update draft applications",
+            )
 
             normalized_data, form_errors = validate_submitted_form_data(
                 cycle.form_schema,
@@ -1691,6 +1786,23 @@ class AdmissionsService:
         )
 
         async with self._db.tenant_session(tenant_ctx) as db:
+            cycle_id = (
+                await db.execute(
+                    select(Application.cycle_id).where(
+                        Application.tenant_id == tenant_ctx.tenant_id,
+                        Application.id == application_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if cycle_id is not None:
+                await db.execute(
+                    select(AdmissionCycle)
+                    .where(
+                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
+                        AdmissionCycle.id == cycle_id,
+                    )
+                    .with_for_update()
+                )
             app_obj, cycle, _ = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
@@ -1708,13 +1820,12 @@ class AdmissionsService:
                     title="Admission Cycle Not Open",
                     detail=f"Cannot submit application when cycle status is '{cycle.status}'.",
                 )
-            if date.today() > cycle.application_close_date:
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="APPLICATION_WINDOW_CLOSED",
-                    title="Application Window Closed",
-                    detail="Application closing date for this admission cycle has passed.",
-                )
+            _assert_within_application_window(
+                application_open_date=cycle.application_open_date,
+                application_close_date=cycle.application_close_date,
+                today=self._today(),
+                operation="submit applications",
+            )
 
             normalized_data, form_errors = validate_submitted_form_data(
                 cycle.form_schema,

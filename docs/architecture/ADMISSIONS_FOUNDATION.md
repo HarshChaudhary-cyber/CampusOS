@@ -1,6 +1,7 @@
 # CampusOS — Admissions Domain Foundation (`CAMPUSOS-009`)
 
-> **Status**: Implemented & Verified in `CAMPUSOS-009` (PostgreSQL 16 + FastAPI + SQLAlchemy 2.0 + Alembic `20261224_0007`)  
+> **Status**: Implemented & Verified in `CAMPUSOS-009` + hardened in `CAMPUSOS-009R` (PostgreSQL 16 + FastAPI + SQLAlchemy 2.0 + Alembic `20261224_0007`)
+>
 > **Scope**: Staff-operated institutional Admissions foundation (`AdmissionCycle`, `AdmissionCycleProgram`, `Applicant`, `Application`, `ApplicationStatusHistory`).
 
 ---
@@ -26,26 +27,27 @@ erDiagram
 stateDiagram-v2
     [*] --> draft
     draft --> scheduled : at least 1 active program
-    draft --> open : at least 1 active program and close_date >= today
+    draft --> open : >= 1 active program and open_date <= today <= close_date
     draft --> archived
-    scheduled --> open : close_date >= today
+    scheduled --> open : open_date <= today <= close_date
     scheduled --> closed
     scheduled --> archived
     open --> closed
     closed --> archived
     archived --> [*]
 ```
-- **Guardrails**:
+- **Guardrails & Inclusive Application-Window Policy (`CAMPUSOS-009R`)**:
   - `draft` allows editing dates, optional `academic_year_id`, `form_schema`, and supported `programs`.
-  - `open` locks `academic_year_id` and `form_schema` and blocks removing programs that already have applications.
-  - `closed` and `archived` cycles are read-only (`409 ADMISSION_CYCLE_IMMUTABLE`).
+  - **Inclusive Date Boundaries**: Both `application_open_date` and `application_close_date` are inclusive (`application_open_date <= today <= application_close_date`), evaluated using the server's institutional calendar date (`date.today()`, without arbitrary UTC-offset shifts on `DATE` columns; multi-timezone overrides remain deferred until explicitly configured).
+  - **Blocked Outside Window**: Before `application_open_date` (`409 APPLICATION_WINDOW_NOT_OPEN`) and after `application_close_date` (`409 APPLICATION_WINDOW_CLOSED`), transitioning a cycle to `open`, creating new applications (`POST /applications` — without consuming `application_seq`), editing drafts (`PATCH /applications/{id}`), and submitting drafts (`POST /applications/{id}/submit`) are all rejected consistently via shared window validation under a `FOR UPDATE` cycle row lock.
+  - **Open / Finalized Locks**: `open` locks `academic_year_id` and `form_schema`, prohibits moving window dates outside `today`, and blocks removing programs that already have applications. `closed` and `archived` cycles are read-only (`409 ADMISSION_CYCLE_IMMUTABLE`).
   - Transitioning to `scheduled` or `open` requires at least one active `AdmissionCycleProgram` referencing an `active` `Program`.
 
 ### 1.2 Application Lifecycle
 ```mermaid
 stateDiagram-v2
     [*] --> draft
-    draft --> submitted : cycle open, close_date >= today, required schema fields valid
+    draft --> submitted : cycle open, open_date <= today <= close_date, required schema fields valid
     draft --> withdrawn
     submitted --> under_review
     submitted --> withdrawn
@@ -74,9 +76,9 @@ Implemented in [20261224_0007_admissions_foundation.py](../../backend/alembic/ve
 Every table has `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `PERMISSIVE` role gate (`current_user = 'campusos_app'`), and `RESTRICTIVE` tenant isolation (`tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`).
 
 ### 2.1 Concurrency & Deduplication
-- **Application Reference Number (`application_number`)**: Generated transactionally via `UPDATE admission_cycles SET application_seq = application_seq + 1 WHERE tenant_id = :tid AND id = :cid AND status = 'open' RETURNING application_seq` (`ADM-<CODE>-<000001>`), eliminating sequence race conditions under concurrent requests while remaining backed by `UQ (tenant_id, application_number)`.
+- **Application Reference Number (`application_number`)**: Generated transactionally via `UPDATE admission_cycles SET application_seq = application_seq + 1 WHERE tenant_id = :tid AND id = :cid AND status = 'open' RETURNING application_seq` (`ADM-<CODE>-<000001>`), eliminating sequence race conditions under concurrent requests while remaining backed by `UQ (tenant_id, application_number)`. Window/eligibility/form checks execute under a row lock (`FOR UPDATE`) before incrementing `application_seq`, and PostgreSQL transactions roll back `application_seq` cleanly on any failure.
 - **Duplicate Applications**: `uq_applications_cycle_applicant_program` enforces at most one application per `(tenant_id, cycle_id, applicant_id, program_id)` and maps SQLSTATE `23505` to HTTP `409 DUPLICATE_APPLICATION`.
-- **Duplicate Applicants**: `uq_applicants_tenant_email` deduplicates `normalized_email` (`strip().lower()`) per tenant (`409 APPLICANT_EMAIL_EXISTS`). Normalized email is an administrative deduplication key only and never grants authentication or identity privileges.
+- **Applicant Email Deduplication Limitation (Documented Follow-Up)**: `uq_applicants_tenant_email` enforces one `Applicant` row per `(tenant_id, normalized_email)` (`strip().lower()`, returning `409 APPLICANT_EMAIL_EXISTS`). Normalized email is an administrative deduplication key only and **never** proves verified identity or grants authentication/authorization privileges. Because siblings or household members may share a family or guardian email address in real university admissions, future milestones may introduce configurable institution-level duplicate detection or multi-attribute matching (e.g., full name + date of birth + phone/email) rather than permanent email-only uniqueness.
 
 ---
 
