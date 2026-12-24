@@ -163,14 +163,20 @@ def upgrade() -> None:
     )
 
     # 5. Grant minimal runtime privileges to campusos_app when role is provisioned
+    # Explicitly revoke any default privileges on tenants and alembic_version.
     op.execute(
         """
         DO $$
         BEGIN
           IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'campusos_app') THEN
-            GRANT SELECT ON tenants TO campusos_app;
+            IF to_regclass('public.alembic_version') IS NOT NULL THEN
+              REVOKE ALL ON TABLE alembic_version FROM campusos_app;
+            END IF;
+            REVOKE ALL ON TABLE tenants FROM campusos_app;
+            GRANT SELECT ON TABLE tenants TO campusos_app;
+            REVOKE ALL ON TABLE tenant_profiles, tenant_settings FROM campusos_app;
             GRANT SELECT, INSERT, UPDATE, DELETE
-              ON tenant_profiles, tenant_settings TO campusos_app;
+              ON TABLE tenant_profiles, tenant_settings TO campusos_app;
           END IF;
         END
         $$;

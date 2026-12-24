@@ -95,9 +95,11 @@ cd "D:\Personal project\CampusOS\backend"
 cd "D:\Personal project\CampusOS\backend"
 .\.venv\Scripts\python.exe -m compileall -q app tests alembic
 .\.venv\Scripts\ruff.exe check app tests alembic
-# Unit & API boundary tests (no DB required):
+# Full backend suite (all 24 tests including live PostgreSQL RLS & Alembic reversibility):
+.\.venv\Scripts\pytest.exe -v
+# Non-DB unit & API boundary tests only (23 tests, no DB required):
 .\.venv\Scripts\pytest.exe -m "not postgres" -v
-# Live PostgreSQL RLS & Alembic reversibility tests (requires running PostgreSQL + TEST_* env vars):
+# Live PostgreSQL RLS & Alembic reversibility suite only (requires running PostgreSQL + TEST_* env vars):
 .\.venv\Scripts\pytest.exe -m postgres -v
 ```
 

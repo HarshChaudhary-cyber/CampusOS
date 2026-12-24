@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -35,7 +36,7 @@ def _run_alembic(migration_url: str, *args: str) -> None:
     env["APP_ENV"] = "test"
     env["TEST_MIGRATION_DATABASE_URL"] = migration_url
     subprocess.run(
-        ["alembic", *args],
+        [sys.executable, "-m", "alembic", *args],
         cwd=str(BACKEND_DIR),
         env=env,
         check=True,
@@ -63,6 +64,7 @@ async def live_db_pair() -> AsyncIterator[tuple[DatabaseManager, DatabaseManager
         Settings(
             APP_ENV="test",
             TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
             DB_POOL_SIZE=1,
             DB_MAX_OVERFLOW=0,
         )
@@ -230,6 +232,24 @@ async def test_postgres_rls_complete_isolation_suite(
         assert len(owners) == 3
         for _, owner in owners:
             assert owner != "campusos_app"
+
+        # 10a. Verify campusos_app effective table grants (no write on tenants or alembic_version)
+        grants = (
+            await s_role.execute(
+                text(
+                    "SELECT table_name, privilege_type FROM information_schema.role_table_grants "
+                    "WHERE table_schema = 'public' AND grantee = 'campusos_app' "
+                    "ORDER BY table_name, privilege_type"
+                )
+            )
+        ).all()
+        grant_map: dict[str, set[str]] = {}
+        for tbl, priv in grants:
+            grant_map.setdefault(tbl, set()).add(priv)
+        assert grant_map.get("alembic_version", set()) == set()
+        assert grant_map.get("tenants") == {"SELECT"}
+        assert grant_map.get("tenant_profiles") == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+        assert grant_map.get("tenant_settings") == {"SELECT", "INSERT", "UPDATE", "DELETE"}
 
     # 10b. Even table owner (migrator) is blocked from SELECT on protected rows under FORCE RLS
     async with migrator_db.unscoped_session() as s_mig:

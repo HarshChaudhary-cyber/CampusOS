@@ -17,7 +17,13 @@ def test_settings_rejects_shared_runtime_and_migration_role() -> None:
 
 
 def test_settings_require_helpers_fail_safely_when_unset() -> None:
-    settings = Settings(DATABASE_URL=None, MIGRATION_DATABASE_URL=None)
+    settings = Settings(
+        APP_ENV="development",
+        DATABASE_URL=None,
+        MIGRATION_DATABASE_URL=None,
+        TEST_DATABASE_URL=None,
+        TEST_MIGRATION_DATABASE_URL=None,
+    )
     with pytest.raises(ValueError, match="Runtime database URL"):
         settings.require_database_url()
     with pytest.raises(ValueError, match="MIGRATION_DATABASE_URL"):

@@ -25,11 +25,6 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-E
   REVOKE ALL ON SCHEMA public FROM PUBLIC;
   GRANT ALL ON SCHEMA public TO campusos_migrator;
   GRANT USAGE ON SCHEMA public TO campusos_app;
-
-  ALTER DEFAULT PRIVILEGES FOR ROLE campusos_migrator IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO campusos_app;
-  ALTER DEFAULT PRIVILEGES FOR ROLE campusos_migrator IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO campusos_app;
 EOSQL
 
 # Create dedicated disposable test database owned by campusos_migrator
@@ -40,9 +35,4 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "campusos_test" <<-
   REVOKE ALL ON SCHEMA public FROM PUBLIC;
   GRANT ALL ON SCHEMA public TO campusos_migrator;
   GRANT USAGE ON SCHEMA public TO campusos_app;
-
-  ALTER DEFAULT PRIVILEGES FOR ROLE campusos_migrator IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO campusos_app;
-  ALTER DEFAULT PRIVILEGES FOR ROLE campusos_migrator IN SCHEMA public
-    GRANT USAGE, SELECT ON SEQUENCES TO campusos_app;
 EOSQL
