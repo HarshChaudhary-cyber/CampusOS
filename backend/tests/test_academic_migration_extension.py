@@ -4,8 +4,10 @@ import re
 import secrets
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import pytest
@@ -25,11 +27,11 @@ _SAFE_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 
 @dataclass(frozen=True)
 class _PgTargetIdentity:
-    current_database: str
-    db_oid: int
-    server_addr: str
-    server_port: int
-    postmaster_start_time: str
+    current_database: str | None
+    db_oid: int | None
+    server_addr: str | None
+    server_port: int | None
+    postmaster_start_time: str | None
 
 
 def _assert_disposable_db_url(url: str, source_name: str) -> str:
@@ -76,7 +78,12 @@ def _replace_url_credentials(base_url: str, username: str, password: str) -> str
     return urlunparse(parsed._replace(netloc=f"{username}:{password}@{parsed.hostname}:{port}"))
 
 
-async def _fetch_pg_identity(db: DatabaseManager) -> _PgTargetIdentity:
+async def _fetch_pg_identity(db: Any) -> _PgTargetIdentity:
+    """
+    Query PostgreSQL directly for server and database identity without masking NULLs.
+    Requires explicit TCP network metadata (`inet_server_addr`, `inet_server_port`) so
+    missing/unavailable identity information always fails closed.
+    """
     async with db.unscoped_session() as s:
         row = (
             await s.execute(
@@ -84,60 +91,136 @@ async def _fetch_pg_identity(db: DatabaseManager) -> _PgTargetIdentity:
                     "SELECT "
                     "current_database()::text, "
                     "(SELECT oid::int FROM pg_database WHERE datname = current_database()), "
-                    "COALESCE(inet_server_addr()::text, 'local'), "
-                    "COALESCE(inet_server_port(), 0)::int, "
+                    "inet_server_addr()::text, "
+                    "inet_server_port()::int, "
                     "pg_postmaster_start_time()::text"
                 )
             )
         ).one()
     return _PgTargetIdentity(
-        current_database=str(row[0]),
-        db_oid=int(row[1]),
-        server_addr=str(row[2]),
-        server_port=int(row[3]),
-        postmaster_start_time=str(row[4]),
+        current_database=row[0] if row[0] is None else str(row[0]),
+        db_oid=row[1] if row[1] is None or isinstance(row[1], bool) else int(row[1]),
+        server_addr=row[2] if row[2] is None else str(row[2]),
+        server_port=row[3] if row[3] is None or isinstance(row[3], bool) else int(row[3]),
+        postmaster_start_time=row[4] if row[4] is None else str(row[4]),
     )
 
 
-def _assert_disposable_identity(identity: _PgTargetIdentity, label: str) -> _PgTargetIdentity:
+def _validate_pg_identity(identity: _PgTargetIdentity, label: str) -> _PgTargetIdentity:
+    """
+    Fail closed unless all 5 server/database identity fields are present, valid, and
+    `current_database` is strictly `campusos_test`. Never compares usernames or passwords.
+    """
+    if not isinstance(identity.current_database, str) or not identity.current_database.strip():
+        pytest.fail(
+            f"SAFETY BLOCK: {label} PostgreSQL connection returned missing current_database()."
+        )
     if identity.current_database != DISPOSABLE_DB_NAME:
         pytest.fail(
             f"SAFETY BLOCK: {label} PostgreSQL connection reported "
             f"current_database()={identity.current_database!r}; expected {DISPOSABLE_DB_NAME!r}."
         )
+    if (
+        isinstance(identity.db_oid, bool)
+        or not isinstance(identity.db_oid, int)
+        or identity.db_oid <= 0
+    ):
+        pytest.fail(
+            f"SAFETY BLOCK: {label} PostgreSQL connection returned invalid db_oid="
+            f"{identity.db_oid!r}."
+        )
+    if not isinstance(identity.server_addr, str) or not identity.server_addr.strip():
+        pytest.fail(
+            f"SAFETY BLOCK: {label} PostgreSQL connection returned missing server_addr="
+            f"{identity.server_addr!r}."
+        )
+    if (
+        isinstance(identity.server_port, bool)
+        or not isinstance(identity.server_port, int)
+        or not (1 <= identity.server_port <= 65535)
+    ):
+        pytest.fail(
+            f"SAFETY BLOCK: {label} PostgreSQL connection returned invalid server_port="
+            f"{identity.server_port!r}."
+        )
+    if (
+        not isinstance(identity.postmaster_start_time, str)
+        or not identity.postmaster_start_time.strip()
+    ):
+        pytest.fail(
+            f"SAFETY BLOCK: {label} PostgreSQL connection returned missing "
+            f"postmaster_start_time={identity.postmaster_start_time!r}."
+        )
     return identity
 
 
 def _assert_matching_disposable_identities(
-    mig_identity: _PgTargetIdentity,
-    admin_identity: _PgTargetIdentity,
+    reference_identity: _PgTargetIdentity,
+    candidate_identity: _PgTargetIdentity,
+    *,
+    reference_label: str = "migration",
+    candidate_label: str = "admin",
 ) -> None:
-    _assert_disposable_identity(mig_identity, "migration")
-    _assert_disposable_identity(admin_identity, "admin")
-    if (
-        mig_identity.db_oid != admin_identity.db_oid
-        or mig_identity.postmaster_start_time != admin_identity.postmaster_start_time
-        or mig_identity.server_port != admin_identity.server_port
-    ):
+    """
+    Require exact match across all 5 PostgreSQL server/database identity fields
+    (`current_database`, `db_oid`, `server_addr`, `server_port`, `postmaster_start_time`).
+    """
+    ref = _validate_pg_identity(reference_identity, reference_label)
+    cand = _validate_pg_identity(candidate_identity, candidate_label)
+
+    mismatches: list[str] = []
+    if ref.current_database != cand.current_database:
+        mismatches.append("current_database")
+    if ref.db_oid != cand.db_oid:
+        mismatches.append("db_oid")
+    if ref.server_addr != cand.server_addr:
+        mismatches.append("server_addr")
+    if ref.server_port != cand.server_port:
+        mismatches.append("server_port")
+    if ref.postmaster_start_time != cand.postmaster_start_time:
+        mismatches.append("postmaster_start_time")
+
+    if mismatches:
         pytest.fail(
-            "SAFETY BLOCK: migration and admin connections do not point to the same "
-            "PostgreSQL server/database instance: "
-            f"migration={mig_identity}, admin={admin_identity}."
+            f"SAFETY BLOCK: {reference_label} and {candidate_label} connections do not point to "
+            f"the same PostgreSQL server/database instance (mismatched {', '.join(mismatches)}): "
+            f"{reference_label}={ref}, {candidate_label}={cand}."
         )
 
 
-async def _verify_disposable_database(db: DatabaseManager, *, label: str) -> _PgTargetIdentity:
+async def _verify_disposable_database(db: Any, *, label: str) -> _PgTargetIdentity:
     identity = await _fetch_pg_identity(db)
-    return _assert_disposable_identity(identity, label)
+    return _validate_pg_identity(identity, label)
+
+
+async def _verify_matching_disposable_database(
+    reference_identity: _PgTargetIdentity,
+    candidate_db: Any,
+    *,
+    reference_label: str = "migration",
+    candidate_label: str,
+) -> _PgTargetIdentity:
+    candidate_identity = await _fetch_pg_identity(candidate_db)
+    _assert_matching_disposable_identities(
+        reference_identity,
+        candidate_identity,
+        reference_label=reference_label,
+        candidate_label=candidate_label,
+    )
+    return candidate_identity
 
 
 async def _verify_same_disposable_database(
-    mig_db: DatabaseManager,
-    admin_db: DatabaseManager,
+    mig_db: Any,
+    admin_db: Any,
 ) -> tuple[_PgTargetIdentity, _PgTargetIdentity]:
-    mig_identity = await _fetch_pg_identity(mig_db)
-    admin_identity = await _fetch_pg_identity(admin_db)
-    _assert_matching_disposable_identities(mig_identity, admin_identity)
+    mig_identity = await _verify_disposable_database(mig_db, label="migration")
+    admin_identity = await _verify_matching_disposable_database(
+        mig_identity,
+        admin_db,
+        reference_label="migration",
+        candidate_label="admin",
+    )
     return mig_identity, admin_identity
 
 
@@ -231,6 +314,33 @@ def _raise_with_cleanup_status(
     raise AssertionError(f"Cleanup/post-condition verification failed: {joined}")
 
 
+class _FakeIdentityResult:
+    def __init__(self, row: tuple[Any, ...]) -> None:
+        self._row = row
+
+    def one(self) -> tuple[Any, ...]:
+        return self._row
+
+
+class _FakeIdentitySession:
+    def __init__(self, row: tuple[Any, ...]) -> None:
+        self._row = row
+        self.statements: list[str] = []
+
+    async def execute(self, statement: Any) -> _FakeIdentityResult:
+        self.statements.append(str(statement))
+        return _FakeIdentityResult(self._row)
+
+
+class _FakeIdentityDb:
+    def __init__(self, row: tuple[Any, ...]) -> None:
+        self.session = _FakeIdentitySession(row)
+
+    @asynccontextmanager
+    async def unscoped_session(self):  # type: ignore[no-untyped-def]
+        yield self.session
+
+
 def test_disposable_database_guard_rejects_non_test_targets() -> None:
     for bad_url in (
         "postgresql+asyncpg://u:p@127.0.0.1:5432/campusos",
@@ -245,7 +355,7 @@ def test_disposable_database_guard_rejects_non_test_targets() -> None:
     assert _assert_disposable_db_url(ok_url, "TEST_MIGRATION_DATABASE_URL") == ok_url
 
 
-def test_disposable_database_guard_rejects_mismatched_pg_identity() -> None:
+def test_disposable_database_guard_accepts_identical_and_rejects_mismatched_pg_identity() -> None:
     good_mig = _PgTargetIdentity(
         "campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"
     )
@@ -254,21 +364,104 @@ def test_disposable_database_guard_rejects_mismatched_pg_identity() -> None:
     )
     _assert_matching_disposable_identities(good_mig, good_admin)
 
+    # Different database name
     wrong_db = _PgTargetIdentity("campusos", 16384, "172.17.0.2/32", 5432, "2026-12-24 10:00:00")
     with pytest.raises(pytest.fail.Exception, match="current_database\\(\\)='campusos'"):
         _assert_matching_disposable_identities(good_mig, wrong_db)
 
+    # Different database OID
     different_oid = _PgTargetIdentity(
         "campusos_test", 99999, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"
     )
-    with pytest.raises(pytest.fail.Exception, match="do not point to the same"):
+    with pytest.raises(pytest.fail.Exception, match="mismatched db_oid"):
         _assert_matching_disposable_identities(good_mig, different_oid)
 
+    # Different server address
+    different_addr = _PgTargetIdentity(
+        "campusos_test", 16385, "10.0.0.42/32", 5432, "2026-12-24 10:00:00"
+    )
+    with pytest.raises(pytest.fail.Exception, match="mismatched server_addr"):
+        _assert_matching_disposable_identities(good_mig, different_addr)
+
+    # Different server port
+    different_port = _PgTargetIdentity(
+        "campusos_test", 16385, "172.17.0.2/32", 5433, "2026-12-24 10:00:00"
+    )
+    with pytest.raises(pytest.fail.Exception, match="mismatched server_port"):
+        _assert_matching_disposable_identities(good_mig, different_port)
+
+    # Different postmaster start time
     different_server = _PgTargetIdentity(
         "campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 11:00:00"
     )
-    with pytest.raises(pytest.fail.Exception, match="do not point to the same"):
+    with pytest.raises(pytest.fail.Exception, match="mismatched postmaster_start_time"):
         _assert_matching_disposable_identities(good_mig, different_server)
+
+
+def test_disposable_database_guard_rejects_missing_or_invalid_identity_fields() -> None:
+    good_mig = _PgTargetIdentity(
+        "campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"
+    )
+    invalid_candidates = [
+        _PgTargetIdentity(None, 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("   ", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", None, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 0, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", -1, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, None, 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, "", 5432, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, "172.17.0.2/32", None, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, "172.17.0.2/32", 0, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, "172.17.0.2/32", 70000, "2026-12-24 10:00:00"),
+        _PgTargetIdentity("campusos_test", 16385, "172.17.0.2/32", 5432, None),
+        _PgTargetIdentity("campusos_test", 16385, "172.17.0.2/32", 5432, " "),
+    ]
+    for bad in invalid_candidates:
+        with pytest.raises(pytest.fail.Exception, match="SAFETY BLOCK"):
+            _assert_matching_disposable_identities(good_mig, bad)
+
+
+async def test_dba_connection_enforces_complete_identity_rules() -> None:
+    mig_ref = _PgTargetIdentity(
+        "campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"
+    )
+
+    matching_dba = _FakeIdentityDb(
+        ("campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00")
+    )
+    verified = await _verify_matching_disposable_database(
+        mig_ref, matching_dba, reference_label="migration", candidate_label="dba"
+    )
+    assert verified == mig_ref
+
+    for bad_row, expected_pattern in (
+        (("campusos", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"), "current_database"),
+        (
+            ("campusos_test", 16386, "172.17.0.2/32", 5432, "2026-12-24 10:00:00"),
+            "mismatched db_oid",
+        ),
+        (
+            ("campusos_test", 16385, "192.168.1.99/32", 5432, "2026-12-24 10:00:00"),
+            "mismatched server_addr",
+        ),
+        (
+            ("campusos_test", 16385, "172.17.0.2/32", 5433, "2026-12-24 10:00:00"),
+            "mismatched server_port",
+        ),
+        (
+            ("campusos_test", 16385, "172.17.0.2/32", 5432, "2026-12-24 10:05:00"),
+            "mismatched postmaster_start_time",
+        ),
+        (
+            ("campusos_test", 16385, None, 5432, "2026-12-24 10:00:00"),
+            "missing server_addr",
+        ),
+    ):
+        bad_dba = _FakeIdentityDb(bad_row)
+        with pytest.raises(pytest.fail.Exception, match=expected_pattern):
+            await _verify_matching_disposable_database(
+                mig_ref, bad_dba, reference_label="migration", candidate_label="dba"
+            )
 
 
 async def test_migration_0006_extension_absent_and_present_safety() -> None:
@@ -289,9 +482,10 @@ async def test_migration_0006_extension_absent_and_present_safety() -> None:
             mig_identity = await _verify_disposable_database(mig_db, label="migration")
             isolation_verified = True
             logger.info(
-                "Verified disposable migration target: db=%s oid=%s port=%s postmaster=%s",
+                "Verified disposable migration target: db=%s oid=%s addr=%s port=%s postmaster=%s",
                 mig_identity.current_database,
                 mig_identity.db_oid,
+                mig_identity.server_addr,
                 mig_identity.server_port,
                 mig_identity.postmaster_start_time,
             )
@@ -420,14 +614,9 @@ async def test_migration_0006_dba_owned_preinstalled_extension_compatibility() -
                 )
             isolation_verified = True
             logger.info(
-                "Verified identical disposable target: mig=(db=%s, oid=%s, port=%s) "
-                "admin=(db=%s, oid=%s, port=%s)",
-                mig_id.current_database,
-                mig_id.db_oid,
-                mig_id.server_port,
-                admin_id.current_database,
-                admin_id.db_oid,
-                admin_id.server_port,
+                "Verified identical disposable target: mig=%s admin=%s",
+                mig_id,
+                admin_id,
             )
 
             # 1. Start cleanly at revision 20261224_0005 with btree_gist absent initially
@@ -483,7 +672,8 @@ async def test_migration_0006_dba_owned_preinstalled_extension_compatibility() -
                 ).one()
                 assert role_attrs == (False, False, False, True, False, False)
 
-            # 3. Connect as the separate non-superuser DBA role and pre-install btree_gist
+            # 3. Connect as the separate non-superuser DBA role, verify full server identity,
+            # and pre-install btree_gist
             dba_url = _replace_url_credentials(migration_url, dba_role, dba_password)
             dba_db = DatabaseManager(
                 Settings(
@@ -494,9 +684,13 @@ async def test_migration_0006_dba_owned_preinstalled_extension_compatibility() -
                     DB_MAX_OVERFLOW=0,
                 )
             )
-            dba_identity = await _verify_disposable_database(dba_db, label="dba")
-            assert dba_identity.db_oid == mig_id.db_oid
-            assert dba_identity.postmaster_start_time == mig_id.postmaster_start_time
+            dba_id = await _verify_matching_disposable_database(
+                mig_id,
+                dba_db,
+                reference_label="migration",
+                candidate_label="dba",
+            )
+            logger.info("Verified identical DBA target: dba=%s", dba_id)
 
             async with dba_db.unscoped_session() as s:
                 await s.execute(text("CREATE EXTENSION btree_gist;"))
