@@ -12,11 +12,11 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 from app.modules.access.catalog import (
+    BASE_PERMISSION_CATALOG,
+    BASE_ROLE_PERMISSION_MATRIX,
     PERM_BY_CODE,
-    PERMISSION_CATALOG,
     ROLE_BY_KEY,
     ROLE_CATALOG,
-    ROLE_PERMISSION_MATRIX,
 )
 
 revision: str = "20261224_0004"
@@ -146,11 +146,11 @@ def upgrade() -> None:
                 "scope_category": p.scope_category,
                 "description": p.description,
             }
-            for p in PERMISSION_CATALOG
+            for p in BASE_PERMISSION_CATALOG
         ],
     )
     rp_rows = []
-    for role_key, perm_codes in ROLE_PERMISSION_MATRIX.items():
+    for role_key, perm_codes in BASE_ROLE_PERMISSION_MATRIX.items():
         role_def = ROLE_BY_KEY[role_key]
         for perm_code in perm_codes:
             perm_def = PERM_BY_CODE[perm_code]

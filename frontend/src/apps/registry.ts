@@ -68,8 +68,9 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     routeSlug: "academics",
     workspace: "Academics",
     category: "Academic Core",
-    description: "Planned curriculum catalog, course registration, and conflict-checked timetables.",
-    implementedInFoundation: false,
+    description:
+      "Academic years, terms, degree programs, course catalog, and versioned program curricula.",
+    implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
   },
   {

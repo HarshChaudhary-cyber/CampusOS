@@ -100,7 +100,7 @@ cd "D:\Personal project\CampusOS\backend"
 .\.venv\Scripts\python.exe -m compileall -q app tests alembic
 .\.venv\Scripts\ruff.exe format --check app tests alembic
 .\.venv\Scripts\ruff.exe check app tests alembic
-# Full backend suite (all 32 tests including live PostgreSQL RLS, auth, RBAC & Alembic reversibility):
+# Full backend suite (all 36 tests including live PostgreSQL RLS, auth, RBAC, Academics & Alembic reversibility):
 $env:APP_ENV = "test"
 $env:TEST_DATABASE_URL = "postgresql+asyncpg://campusos_app:campusos_local_app_pw@127.0.0.1:5432/campusos_test"
 $env:TEST_MIGRATION_DATABASE_URL = "postgresql+asyncpg://campusos_migrator:campusos_local_migrator_pw@127.0.0.1:5432/campusos_test"

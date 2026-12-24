@@ -8,6 +8,13 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.database.base import Base
+from app.modules.academics.models import (  # noqa: F401 — register academic metadata
+    AcademicTerm,
+    AcademicYear,
+    Course,
+    Program,
+    ProgramCurriculum,
+)
 from app.modules.access.models import (  # noqa: F401 — register membership & RBAC metadata
     AuthzAuditEvent,
     Department,

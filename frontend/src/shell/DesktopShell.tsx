@@ -25,6 +25,7 @@ import { MobileShell } from "@/shell/MobileShell";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
+import { AcademicsApp } from "@/apps/AcademicsApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
@@ -315,6 +316,8 @@ export function DesktopShell() {
                 <AccessControlApp />
               ) : win.moduleId === "account" ? (
                 <AccountSecurityApp />
+              ) : win.moduleId === "academics" ? (
+                <AcademicsApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

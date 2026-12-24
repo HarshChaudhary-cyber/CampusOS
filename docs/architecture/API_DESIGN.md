@@ -125,13 +125,24 @@ Implemented in `CAMPUSOS-006` (global identity + server-side sessions):
 | `GET /students/{id}/documents` | List metadata & generate 60s pre-signed download URLs | Scoped staff / `student` (`SELF`) |
 
 ### 4.5 Academic Management (`/api/v1/academics`) — Module 3
-| Method & Path | Purpose | Expected Permissions |
+Implemented in `CAMPUSOS-008` (Institutional Academic Foundation; timetables, offerings, sections, and course registrations remain planned):
+
+| Method & Path | Purpose | Status & Permissions |
 | :--- | :--- | :--- |
-| `CRUD /academics/departments`, `/programs`, `/courses`, `/terms` | Manage org structure, CBCS catalog, academic calendar | `registrar`, `university_admin`, `department_head` (dept-scoped) |
-| `POST /academics/course-registrations` | Student course enrollment / add-drop against prereqs & capacity | `student` (`SELF` in open window), `registrar`, `department_head` |
-| `POST /academics/timetables` | Create draft timetable version & run clash detector | `department_head`, `registrar` |
-| `POST /academics/timetables/{version_id}/publish` | Approve & publish immutable timetable version | `department_head` (review) → `registrar` (publish) |
-| `GET /academics/timetables/my-schedule` | Fast summary endpoint for Desktop widget / mobile view | `student`, `faculty` (`SELF`) |
+| `GET /academics/years` | List/search academic years (`status`, `q`, `limit`, `offset`) | **Implemented** · `academic.structure.view` |
+| `POST /academics/years` | Create academic year (`draft`) with overlap validation | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
+| `PATCH /academics/years/{id}` / `POST .../status` | Update non-archived academic year or transition `draft`/`active`/`completed`/`archived` | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
+| `GET /academics/terms` | List/filter academic terms (`academic_year_id`, `status`, `q`) | **Implemented** · `academic.structure.view` |
+| `POST /academics/terms` / `PATCH ...` / `POST .../status` | Manage academic terms bounded inside parent academic year dates | **Implemented** · `academic.term.manage` + `X-CSRF-Token` |
+| `GET /academics/programs` | Scope-filtered degree programs (`DEPARTMENT` users restricted to assigned dept) | **Implemented** · `academic.program.view` |
+| `POST /academics/programs` / `PATCH ...` / `POST .../archive` | Create, update, or non-destructively archive programs in authorized department | **Implemented** · `academic.program.manage` + `X-CSRF-Token` |
+| `GET /academics/courses` | Scope-filtered course catalog (`credit > 0`, `course_type`, search) | **Implemented** · `academic.course.view` |
+| `POST /academics/courses` / `PATCH ...` / `POST .../archive` | Create, update, or archive courses (`DELETE` disallowed by DB grants) | **Implemented** · `academic.course.manage` + `X-CSRF-Token` |
+| `GET /academics/curricula` | Scope-filtered versioned curriculum mappings (`program_id`, `curriculum_version`, `semester_number`) | **Implemented** · `academic.curriculum.view` |
+| `POST /academics/curricula` / `PATCH ...` / `DELETE ...` | Map/update/remove courses in versioned program curricula within authorized department | **Implemented** · `academic.curriculum.manage` + `X-CSRF-Token` |
+| `POST /academics/course-registrations` | Student course enrollment / add-drop against prereqs & capacity | **Planned (`M3 Phase 2`)** · `student` (`SELF`), `registrar`, `department_head` |
+| `POST /academics/timetables` / `.../publish` | Create draft timetable version, clash check & immutable publish | **Planned (`M3 Phase 2`)** · `department_head`, `registrar` |
+| `GET /academics/timetables/my-schedule` | Fast summary endpoint for Desktop widget / mobile view | **Planned (`M3 Phase 2`)** · `student`, `faculty` (`SELF`) |
 
 ### 4.6 Attendance (`/api/v1/attendance`) — Module 4
 | Method & Path | Purpose | Expected Permissions |

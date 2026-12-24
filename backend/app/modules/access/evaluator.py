@@ -81,7 +81,7 @@ def evaluate_institutional_authorization(
             )
 
         if binding.scope_type == PermissionScope.DEPARTMENT:
-            if permission == "institution.view":
+            if permission in ("institution.view", "academic.structure.view"):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (DEPARTMENT scope).",
@@ -99,7 +99,7 @@ def evaluate_institutional_authorization(
             continue
 
         if binding.scope_type == PermissionScope.COURSE:
-            if permission == "institution.view":
+            if permission in ("institution.view", "academic.structure.view"):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (COURSE scope).",

@@ -60,6 +60,15 @@ async function mockAuthAndAccessBackend(page: Page) {
               "department.view",
               "department.manage",
               "audit.view",
+              "academic.structure.view",
+              "academic.year.manage",
+              "academic.term.manage",
+              "academic.program.view",
+              "academic.program.manage",
+              "academic.course.view",
+              "academic.course.manage",
+              "academic.curriculum.view",
+              "academic.curriculum.manage",
             ]
           : ["institution.view", "student.self.view"]
         : [],
@@ -67,6 +76,23 @@ async function mockAuthAndAccessBackend(page: Page) {
       platform_permissions: [],
     };
   }
+
+  const academicYears: Array<Record<string, unknown>> = [
+    {
+      id: "11111111-aaaa-1111-1111-111111111111",
+      tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+      name: "Academic Year 2027-2028",
+      code: "AY-2027-28",
+      start_date: "2027-08-01",
+      end_date: "2028-05-31",
+      status: "active",
+      created_at: "2027-01-01T00:00:00Z",
+      updated_at: "2027-01-01T00:00:00Z",
+    },
+  ];
+  const programs: Array<Record<string, unknown>> = [];
+  const courses: Array<Record<string, unknown>> = [];
+  const curricula: Array<Record<string, unknown>> = [];
 
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
@@ -177,11 +203,135 @@ async function mockAuthAndAccessBackend(page: Page) {
       });
     }
 
-    if (url.endsWith("/departments") || url.endsWith("/tenants/current/audit-events")) {
+    if (url.endsWith("/departments")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: [
+            {
+              id: "dddddddd-1111-1111-1111-111111111111",
+              tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+              code: "CSE",
+              name: "Computer Science",
+              status: "active",
+            },
+          ],
+        }),
+      });
+    }
+
+    if (url.endsWith("/tenants/current/audit-events")) {
       return route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({ items: [] }),
+      });
+    }
+
+    if (url.includes("/academics/years")) {
+      if (req.method() === "POST") {
+        const body = req.postDataJSON() as Record<string, string>;
+        const nextYear = {
+          id: "11111111-aaaa-1111-1111-222222222222",
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          name: body.name ?? "",
+          code: (body.code ?? "").toUpperCase(),
+          start_date: body.start_date ?? "",
+          end_date: body.end_date ?? "",
+          status: "draft",
+          created_at: "2027-01-01T00:00:00Z",
+          updated_at: "2027-01-01T00:00:00Z",
+        };
+        academicYears.push(nextYear);
+        return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify(nextYear) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          items: academicYears,
+          total: academicYears.length,
+          limit: 100,
+          offset: 0,
+        }),
+      });
+    }
+
+    if (url.includes("/academics/terms")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          items: [],
+          total: 0,
+          limit: 100,
+          offset: 0,
+        }),
+      });
+    }
+
+    if (url.includes("/academics/programs")) {
+      if (req.method() === "POST") {
+        const body = req.postDataJSON() as Record<string, unknown>;
+        const nextProg = {
+          id: "22222222-bbbb-2222-2222-222222222222",
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          department_id: "dddddddd-1111-1111-1111-111111111111",
+          department_code: "CSE",
+          department_name: "Computer Science",
+          name: body.name,
+          code: String(body.code).toUpperCase(),
+          description: body.description ?? null,
+          degree_type: body.degree_type,
+          duration_semesters: body.duration_semesters,
+          status: body.status ?? "active",
+          created_at: "2027-01-01T00:00:00Z",
+          updated_at: "2027-01-01T00:00:00Z",
+        };
+        programs.push(nextProg);
+        return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify(nextProg) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          items: programs,
+          total: programs.length,
+          limit: 100,
+          offset: 0,
+        }),
+      });
+    }
+
+    if (url.includes("/academics/courses")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          items: courses,
+          total: courses.length,
+          limit: 100,
+          offset: 0,
+        }),
+      });
+    }
+
+    if (url.includes("/academics/curricula")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          items: curricula,
+          total: curricula.length,
+          limit: 100,
+          offset: 0,
+        }),
       });
     }
 
@@ -273,12 +423,21 @@ test("unauthenticated redirect, login, multi-institution selection, RBAC UI, a11
     /Alpha University · university_admin/i
   );
 
-  // 5. Role-aware nav check: Alpha Admin sees Admissions in Launcher; Beta Student does not
+  // 5. Role-aware nav & Academic Management (M3) workflow as Alpha University Admin (mocked backend)
   await page.getByRole("button", { name: /Open Application Launcher/i }).click();
   await expect(page.getByRole("dialog", { name: /Application Launcher/i })).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: /Application Launcher/i }).getByRole("button", { name: /Academic Management \(M3\)/i }).click();
+  await expect(page.getByText(/Institutional Academic Foundation/i)).toBeVisible();
+  await expect(page.getByText("AY-2027-28")).toBeVisible();
 
-  // 6. Switch to Beta University (student role) & verify AccessDeniedState in Members & Roles
+  // Create a Program from the Programs tab
+  await page.getByRole("tab", { name: /^Programs$/i }).click();
+  await page.getByLabel("Program code").fill("BTECH-CSE");
+  await page.getByLabel("Program name").fill("B.Tech Computer Science");
+  await page.getByRole("button", { name: /^Create Program$/i }).click();
+  await expect(page.getByText("BTECH-CSE")).toBeVisible();
+
+  // 6. Switch to Beta University (student role) & verify AccessDeniedState in Members & Roles AND Academics
   await page
     .getByLabel("Select Active Institution")
     .selectOption("mmmmmmmm-2222-2222-2222-222222222222");

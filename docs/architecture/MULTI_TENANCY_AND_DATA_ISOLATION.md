@@ -140,16 +140,16 @@ Automated CI integration tests running against real PostgreSQL (and PgBouncer in
 
 ## 9. Implementation Status, Security Limitations & Decisions Requiring Approval
 
-### Current Implementation & Live Verification Status (`CAMPUSOS-005R` + `006` + `007`)
+### Current Implementation & Live Verification Status (`CAMPUSOS-005R` + `006` + `007` + `008`)
 - **Live Database Verified**: `PostgreSQL 16.16` (`postgres:16-alpine` via `docker-compose.yml`, persistent volume `campusos_pgdata`).
 - **Role & Privilege Audit (`campusos` & `campusos_test`)**:
   - `campusos_migrator`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns `campusos`, `campusos_test`, and migrated tables; blocked by `FORCE ROW LEVEL SECURITY` on runtime queries without policy access.
-  - `campusos_app`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns **no** tables; verified via `information_schema.role_table_grants` to hold **zero** privileges on `alembic_version`, `SELECT`-only on `tenants`, `roles`, `permissions`, `role_permissions`, `SELECT/INSERT`-only on `auth_audit_events` & `authz_audit_events`, and least-privilege DML on `tenant_profiles`, `tenant_settings`, `departments`, `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, and `platform_role_assignments`.
+  - `campusos_app`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns **no** tables; verified via `information_schema.role_table_grants` to hold **zero** privileges on `alembic_version`, `SELECT`-only on `tenants`, `roles`, `permissions`, `role_permissions`, `SELECT/INSERT`-only on `auth_audit_events` & `authz_audit_events`, `SELECT/INSERT/UPDATE` (no `DELETE`) on `academic_years`, `academic_terms`, `programs`, `courses`, and least-privilege DML on `tenant_profiles`, `tenant_settings`, `departments`, `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, `platform_role_assignments`, and `program_curricula`.
 - **Migration & RLS Verification (`campusos_test`)**:
-  - Alembic reversibility verified across `20261223_0001` through `20261224_0004` (`upgrade head` -> `downgrade base` -> `upgrade head`).
-  - `pg_policies` enforces `PERMISSIVE` role gates (`current_user = 'campusos_app'`) paired with `RESTRICTIVE` fail-closed policies (`FORCE ROW LEVEL SECURITY`).
-  - Self-discovery (`app.current_user_id`) and single-use invitation lookup (`app.invitation_token_hash`) remain read-only (`FOR SELECT` only), while every write (`INSERT`/`UPDATE`/`DELETE`) on `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, and `departments` strictly requires `tenant_id = app.current_tenant_id`.
-  - Composite foreign keys `fk_mra_tenant_membership` (`(tenant_id, membership_id) -> institutional_memberships(tenant_id, id)`) and `fk_user_sessions_active_tenant_membership` (`(active_tenant_id, active_membership_id) -> institutional_memberships(tenant_id, id)`) prevent cross-tenant role and session bindings in PostgreSQL.
+  - Alembic reversibility verified across `20261223_0001` through `20261224_0005` (`upgrade head` -> `downgrade base` -> `upgrade head`).
+  - `pg_policies` enforces `PERMISSIVE` role gates (`current_user = 'campusos_app'`) paired with `RESTRICTIVE` fail-closed policies (`FORCE ROW LEVEL SECURITY`) across all tenant tables including all 5 academic foundation tables (`academic_years`, `academic_terms`, `programs`, `courses`, `program_curricula`).
+  - Self-discovery (`app.current_user_id`) and single-use invitation lookup (`app.invitation_token_hash`) remain read-only (`FOR SELECT` only), while every write (`INSERT`/`UPDATE`/`DELETE`) on tenant tables strictly requires `tenant_id = app.current_tenant_id`.
+  - Composite foreign keys `fk_mra_tenant_membership`, `fk_user_sessions_active_tenant_membership`, `fk_academic_terms_tenant_year`, `fk_programs_tenant_department`, `fk_courses_tenant_department`, `fk_curricula_tenant_program`, `fk_curricula_tenant_course`, and `fk_curricula_tenant_academic_year` prevent cross-tenant bindings directly in PostgreSQL.
 
 ### Known Security Limitations (Non-Compliance Disclaimer)
 - Live PostgreSQL RLS verification covers the foundational tenant, identity, membership, and RBAC schema; future business modules (`M1–M12`) must each enforce composite `(tenant_id, id)` keys, RLS policies, and CI isolation tests.

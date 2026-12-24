@@ -193,3 +193,97 @@ export interface ChangePasswordPayload {
   current_password: string;
   new_password: string;
 }
+
+export type AcademicLifecycleStatus = "draft" | "active" | "completed" | "archived";
+export type CatalogEntityStatus = "draft" | "active" | "archived";
+export type DegreeType = "undergraduate" | "postgraduate" | "diploma" | "doctoral" | "certificate";
+export type CourseType = "core" | "elective" | "practical" | "project" | "seminar";
+export type CurriculumCategory = "core" | "elective" | "practical" | "project" | "audit";
+
+export interface AcademicYearItem {
+  id: string;
+  tenant_id: string;
+  name: string;
+  code: string;
+  start_date: string;
+  end_date: string;
+  status: AcademicLifecycleStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AcademicTermItem {
+  id: string;
+  tenant_id: string;
+  academic_year_id: string;
+  academic_year_code: string;
+  academic_year_name: string;
+  name: string;
+  code: string;
+  start_date: string;
+  end_date: string;
+  status: AcademicLifecycleStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProgramItem {
+  id: string;
+  tenant_id: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  name: string;
+  code: string;
+  description: string | null;
+  degree_type: DegreeType;
+  duration_semesters: number;
+  status: CatalogEntityStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourseItem {
+  id: string;
+  tenant_id: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  code: string;
+  title: string;
+  description: string | null;
+  credits: number;
+  course_type: CourseType;
+  status: CatalogEntityStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CurriculumEntryItem {
+  id: string;
+  tenant_id: string;
+  program_id: string;
+  program_code: string;
+  program_name: string;
+  department_id: string;
+  course_id: string;
+  course_code: string;
+  course_title: string;
+  course_credits: number;
+  curriculum_version: number;
+  academic_year_id: string | null;
+  academic_year_code: string | null;
+  semester_number: number;
+  course_category: CurriculumCategory;
+  is_mandatory: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaginatedResponse<T> {
+  tenant_id: string;
+  items: T[];
+  total: number;
+  limit: number;
+  offset: number;
+}

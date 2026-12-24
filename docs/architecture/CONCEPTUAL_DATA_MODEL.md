@@ -95,8 +95,15 @@ erDiagram
 | `StudentDocument` | PK `(tenant_id, id)` | FK `(tenant_id, student_id)` | `is_immutable_intake_copy = true` blocks deletion/overwrite. |
 
 ### 3.4 Academic Management (`academics` — Module 3)
-- `Campus`, `Department`, `Program`, `AcademicYear`, `AcademicTerm`: Composite `(tenant_id, id)` PKs; unique codes per tenant (`(tenant_id, code)`).
-- `Course`: PK `(tenant_id, id)`, UQ `(tenant_id, code)`, check `credits >= 0`.
+Implemented in `20261224_0005` (`CAMPUSOS-008`):
+- `AcademicYear`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, check `start_date < end_date`, status `draft | active | completed | archived`, non-overlapping checks in service, RLS + `SELECT/INSERT/UPDATE` only (no `DELETE`).
+- `AcademicTerm`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, academic_year_id, code)`, composite FK `(tenant_id, academic_year_id) -> academic_years(tenant_id, id)`, check `start_date < end_date`, bounded inside parent year dates, RLS + `SELECT/INSERT/UPDATE` only.
+- `Program`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `duration_semesters BETWEEN 1 AND 16`, status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
+- `Course`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `credits > 0 AND credits <= 30`, status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
+- `ProgramCurriculum`: PK `id`, UQ `(tenant_id, id)`, composite FKs to `programs(tenant_id, id)`, `courses(tenant_id, id)`, and optional `academic_years(tenant_id, id)` (`ON DELETE SET NULL`), UQ `(tenant_id, program_id, curriculum_version, semester_number, course_id)`, check `curriculum_version >= 1` and `semester_number BETWEEN 1 AND 16`, RLS + `SELECT/INSERT/UPDATE/DELETE`.
+
+Planned in subsequent M3/Phase 2 milestones:
+- `Campus` (multi-campus extension).
 - `CourseOffering`: PK `(tenant_id, id)`, UQ `(tenant_id, academic_term_id, course_id)`.
 - `Section`: PK `(tenant_id, id)`, UQ `(tenant_id, course_offering_id, section_code)`, check `max_capacity > 0`.
 - `CourseRegistration`: PK `(tenant_id, id)`, UQ `(tenant_id, enrollment_term_id, section_id)` — prevents duplicate course/section enrollment.

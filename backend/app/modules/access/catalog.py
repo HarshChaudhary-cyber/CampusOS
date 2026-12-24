@@ -26,7 +26,7 @@ def _stable_uuid(kind: str, key: str) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_DNS, f"campusos.in/{kind}/{key}")
 
 
-PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+BASE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     # Institutional permissions
     PermissionDef(
         id=_stable_uuid("perm", "institution.view"),
@@ -139,6 +139,68 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
         scope_category="platform",
         description="View platform-level audit events (never private tenant records).",
     ),
+)
+
+ACADEMIC_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.structure.view"),
+        code="academic.structure.view",
+        scope_category="institutional",
+        description="View university academic years and terms calendar.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.year.manage"),
+        code="academic.year.manage",
+        scope_category="institutional",
+        description="Create, update, activate, complete, or archive academic years.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.term.manage"),
+        code="academic.term.manage",
+        scope_category="institutional",
+        description="Create, update, activate, complete, or archive academic terms.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.program.view"),
+        code="academic.program.view",
+        scope_category="institutional",
+        description="View academic degree programs within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.program.manage"),
+        code="academic.program.manage",
+        scope_category="institutional",
+        description="Create, update, or archive academic programs within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.course.view"),
+        code="academic.course.view",
+        scope_category="institutional",
+        description="View course catalog entries within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.course.manage"),
+        code="academic.course.manage",
+        scope_category="institutional",
+        description="Create, update, or archive course catalog entries within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.curriculum.view"),
+        code="academic.curriculum.view",
+        scope_category="institutional",
+        description="View program curricula within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.curriculum.manage"),
+        code="academic.curriculum.manage",
+        scope_category="institutional",
+        description="Add, update, or remove curriculum course mappings within scope.",
+    ),
+)
+
+PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    *BASE_PERMISSION_CATALOG,
+    *ACADEMIC_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -293,8 +355,7 @@ ROLE_CATALOG: tuple[RoleDef, ...] = (
 )
 
 # Explicit least-privilege mappings for CampusOS-007 foundation permissions.
-# Module-specific business permissions (admissions, marks, fees, HR, etc.) are deferred.
-ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+BASE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.PLATFORM_SUPER_ADMIN: (
         "platform.tenant.view",
         "platform.tenant.manage",
@@ -351,6 +412,70 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.RESEARCH_COORDINATOR: ("institution.view", "department.view"),
     RoleKey.STUDENT_SUPPORT_STAFF: ("institution.view",),
     RoleKey.MAINTENANCE_STAFF: ("institution.view",),
+}
+
+ACADEMIC_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "academic.structure.view",
+        "academic.year.manage",
+        "academic.term.manage",
+        "academic.program.view",
+        "academic.program.manage",
+        "academic.course.view",
+        "academic.course.manage",
+        "academic.curriculum.view",
+        "academic.curriculum.manage",
+    ),
+    RoleKey.REGISTRAR: (
+        "academic.structure.view",
+        "academic.year.manage",
+        "academic.term.manage",
+        "academic.program.view",
+        "academic.program.manage",
+        "academic.course.view",
+        "academic.course.manage",
+        "academic.curriculum.view",
+        "academic.curriculum.manage",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "academic.structure.view",
+        "academic.program.view",
+        "academic.program.manage",
+        "academic.course.view",
+        "academic.course.manage",
+        "academic.curriculum.view",
+        "academic.curriculum.manage",
+    ),
+    RoleKey.FACULTY: (
+        "academic.structure.view",
+        "academic.program.view",
+        "academic.course.view",
+        "academic.curriculum.view",
+    ),
+    RoleKey.EXAM_CONTROLLER: (
+        "academic.structure.view",
+        "academic.program.view",
+        "academic.course.view",
+        "academic.curriculum.view",
+    ),
+    RoleKey.LAB_MANAGER: (
+        "academic.structure.view",
+        "academic.course.view",
+    ),
+    RoleKey.RESEARCH_COORDINATOR: (
+        "academic.structure.view",
+        "academic.program.view",
+        "academic.course.view",
+    ),
+    RoleKey.PLACEMENT_STAFF: (
+        "academic.structure.view",
+        "academic.program.view",
+    ),
+}
+
+ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    rk: (*BASE_ROLE_PERMISSION_MATRIX[rk], *ACADEMIC_ROLE_PERMISSION_MATRIX.get(rk, ()))
+    for rk in BASE_ROLE_PERMISSION_MATRIX
 }
 
 PERM_BY_CODE: dict[str, PermissionDef] = {p.code: p for p in PERMISSION_CATALOG}
