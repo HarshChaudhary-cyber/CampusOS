@@ -44,10 +44,15 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     routeSlug: "admissions",
     workspace: "Academics",
     category: "Academic Core",
-    description: "Planned intake forms, document quarantine verification, and SIS promotion.",
-    implementedInFoundation: false,
-    demoVisibleTo: ["admin"],
-    requiredPermissions: ["institution.manage"],
+    description:
+      "Admission cycles, application-window governance, applicant directory, and review workflows.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "admissions.cycle.view",
+      "admissions.applicant.view",
+      "admissions.application.view",
+    ],
   },
   {
     id: "sis",

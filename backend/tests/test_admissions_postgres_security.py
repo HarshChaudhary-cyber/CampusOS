@@ -1028,9 +1028,9 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
         assert cycle_res.status_code == 201
         cycle_id = UUID(cycle_res.json()["id"])
 
-        # Seed 4 applicants for exact boundary operations
+        # Seed 5 applicants for exact boundary operations
         applicant_ids: list[UUID] = []
-        for idx in range(4):
+        for idx in range(5):
             ar = await client.post(
                 "/api/v1/admissions/applicants",
                 headers={"X-CSRF-Token": csrf},
@@ -1185,7 +1185,7 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
         assert pre_open_submit.status_code == 409
         assert pre_open_submit.json()["code"] == "APPLICATION_WINDOW_NOT_OPEN"
 
-        # 4. Day = 2027-03-20 (exact closing date): draft edit + create allowed (inclusive!)
+        # 4. Day = 2027-03-20 (exact closing date): draft edit + NEW create allowed (inclusive!)
         current_day = date(2027, 3, 20)
         close_day_edit = await client.patch(
             f"/api/v1/admissions/applications/{draft_id}",
@@ -1194,6 +1194,30 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
         )
         assert close_day_edit.status_code == 200
 
+        close_day_create = await client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": str(applicant_ids[3]),
+                "program_id": str(prog_id),
+                "submitted_data": {"sop": "Created on exact closing date"},
+            },
+        )
+        assert close_day_create.status_code == 201
+        assert close_day_create.json()["application_number"] == "ADM-WIN27-000004"
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_id, tenant_slug="window-uni", source="test")
+        ) as check_close_seq:
+            seq_after_close_create = (
+                await check_close_seq.execute(
+                    text("SELECT application_seq FROM admission_cycles WHERE id = :cid"),
+                    {"cid": cycle_id},
+                )
+            ).scalar_one()
+            assert seq_after_close_create == 4
+
         # 5. Day = 2027-03-21 (one day after closing date): create, draft edit, submit all rejected
         current_day = date(2027, 3, 21)
         late_create = await client.post(
@@ -1201,7 +1225,7 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
             headers={"X-CSRF-Token": csrf},
             json={
                 "cycle_id": str(cycle_id),
-                "applicant_id": str(applicant_ids[3]),
+                "applicant_id": str(applicant_ids[4]),
                 "program_id": str(prog_id),
                 "submitted_data": {"sop": "Late create attempt"},
             },
@@ -1258,7 +1282,7 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
                     {"cid": cycle_id},
                 )
             ).scalar_one()
-            assert final_seq == 3
+            assert final_seq == 4
 
         # Returning to closing date allows submission (proves rejected late calls mutated nothing)
         current_day = date(2027, 3, 20)

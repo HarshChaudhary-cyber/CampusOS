@@ -30,7 +30,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo Student Workspace",
     subtitle: "Sample UG Engineering Layout · Not an authenticated session",
     defaultWorkspace: "General",
-    pinnedModules: ["overview", "academics", "attendance", "examinations", "finance"],
+    pinnedModules: ["overview", "admissions", "academics", "attendance", "examinations", "finance"],
     summaryCards: [
       {
         label: "Sample Schedule",

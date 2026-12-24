@@ -287,3 +287,149 @@ export interface PaginatedResponse<T> {
   limit: number;
   offset: number;
 }
+
+export type AdmissionCycleStatus = "draft" | "scheduled" | "open" | "closed" | "archived";
+export type ApplicantStatus = "active" | "inactive" | "archived";
+export type ApplicationStatus =
+  | "draft"
+  | "submitted"
+  | "under_review"
+  | "approved"
+  | "rejected"
+  | "withdrawn";
+export type FormFieldType =
+  | "text"
+  | "textarea"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "date"
+  | "select";
+
+export interface FormFieldSchema {
+  key: string;
+  label: string;
+  field_type: FormFieldType;
+  required: boolean;
+  options?: string[] | null;
+  min_length?: number | null;
+  max_length?: number | null;
+  min_value?: number | null;
+  max_value?: number | null;
+  help_text?: string | null;
+}
+
+export interface FormSchemaDefinition {
+  fields: FormFieldSchema[];
+}
+
+export interface CycleProgramInput {
+  program_id: string;
+  intake_capacity?: number | null;
+  is_active?: boolean;
+}
+
+export interface CycleProgramItem {
+  program_id: string;
+  program_code: string;
+  program_name: string;
+  department_id: string;
+  intake_capacity: number | null;
+  is_active: boolean;
+}
+
+export interface AdmissionCycleSummaryItem {
+  id: string;
+  tenant_id: string;
+  academic_year_id: string | null;
+  academic_year_code: string | null;
+  academic_year_name: string | null;
+  name: string;
+  code: string;
+  start_date: string;
+  end_date: string;
+  application_open_date: string;
+  application_close_date: string;
+  status: AdmissionCycleStatus;
+  program_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdmissionCycleDetailItem extends AdmissionCycleSummaryItem {
+  description: string | null;
+  admin_notes: string | null;
+  form_schema: FormSchemaDefinition;
+  programs: CycleProgramItem[];
+  opened_at: string | null;
+  closed_at: string | null;
+  archived_at: string | null;
+}
+
+export interface ApplicantSummaryItem {
+  id: string;
+  tenant_id: string;
+  full_name: string;
+  normalized_email: string;
+  status: ApplicantStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApplicantDetailItem extends ApplicantSummaryItem {
+  phone_number: string | null;
+  date_of_birth: string | null;
+  contact_address: string | null;
+  city: string | null;
+  state: string | null;
+  country_code: string | null;
+  guardian_name: string | null;
+  guardian_phone: string | null;
+}
+
+export interface ApplicationStatusHistoryItem {
+  id: string;
+  from_status: ApplicationStatus | null;
+  to_status: ApplicationStatus;
+  changed_by_user_id: string | null;
+  notes: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}
+
+export interface ApplicationSummaryItem {
+  id: string;
+  tenant_id: string;
+  application_number: string;
+  cycle_id: string;
+  cycle_code: string;
+  cycle_name: string;
+  applicant_id: string;
+  applicant_name: string;
+  applicant_email: string;
+  program_id: string;
+  program_code: string;
+  program_name: string;
+  department_id: string;
+  status: ApplicationStatus;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  decision_at: string | null;
+  withdrawn_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApplicationDetailItem extends ApplicationSummaryItem {
+  submitted_data: Record<string, unknown>;
+  submitted_by_user_id: string | null;
+  reviewed_by_user_id: string | null;
+  review_notes: string | null;
+  decision_by_user_id: string | null;
+  decision_notes: string | null;
+  withdrawn_by_user_id: string | null;
+  withdrawal_reason: string | null;
+  created_by_user_id: string | null;
+  updated_by_user_id: string | null;
+  status_history: ApplicationStatusHistoryItem[];
+}

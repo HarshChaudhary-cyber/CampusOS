@@ -15,7 +15,7 @@ import {
   Megaphone,
 } from "lucide-react";
 import { DemoPersonaConfig, DesktopWindow, ModuleKey } from "@/types/desktop";
-import { getModuleByKey } from "@/apps/registry";
+import { getModuleByKey, isModuleVisibleForPermissions } from "@/apps/registry";
 
 export function ModuleIcon({
   moduleId,
@@ -50,6 +50,7 @@ export function ModuleIcon({
 
 interface DockProps {
   persona: DemoPersonaConfig;
+  effectivePermissions?: string[];
   windows: DesktopWindow[];
   activeWindowId: string | null;
   onToggleLauncher: () => void;
@@ -59,6 +60,7 @@ interface DockProps {
 
 export function Dock({
   persona,
+  effectivePermissions,
   windows,
   activeWindowId,
   onToggleLauncher,
@@ -86,7 +88,12 @@ export function Dock({
 
         {persona.pinnedModules.map((modId) => {
           const def = getModuleByKey(modId);
-          if (!def) return null;
+          if (
+            !def ||
+            (effectivePermissions && !isModuleVisibleForPermissions(def, effectivePermissions))
+          ) {
+            return null;
+          }
           const matching = windows.filter((w) => w.moduleId === modId);
           const isOpen = matching.length > 0;
           const isFocused = matching.some((w) => w.id === activeWindowId && !w.minimized);

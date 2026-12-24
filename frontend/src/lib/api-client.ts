@@ -3,7 +3,14 @@ import { ApiProbeState, HealthResponse, ReadinessResponse } from "@/types/api";
 const DEFAULT_API_BASE = "http://localhost:8000/api/v1";
 
 export function getApiBaseUrl(): string {
-  return process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || DEFAULT_API_BASE;
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (configured) {
+    return configured;
+  }
+  if (typeof window !== "undefined" && window.location.hostname === "127.0.0.1") {
+    return "http://127.0.0.1:8000/api/v1";
+  }
+  return DEFAULT_API_BASE;
 }
 
 export async function probeBackendFoundation(

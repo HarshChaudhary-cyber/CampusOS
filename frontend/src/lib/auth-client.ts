@@ -14,12 +14,19 @@ const CSRF_COOKIE_NAME = "campusos_csrf";
 export class AuthApiError extends Error {
   status: number;
   code: string | null;
+  correlationId: string | null;
 
-  constructor(message: string, status: number, code: string | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    code: string | null = null,
+    correlationId: string | null = null
+  ) {
     super(message);
     this.name = "AuthApiError";
     this.status = status;
     this.code = code;
+    this.correlationId = correlationId;
   }
 }
 
@@ -41,26 +48,46 @@ export function getCsrfTokenFromCookie(): string | null {
   return null;
 }
 
-function extractErrorMessage(body: unknown, fallback: string): { message: string; code: string | null } {
+function extractErrorMessage(
+  body: unknown,
+  fallback: string
+): { message: string; code: string | null; correlationId: string | null } {
   if (!body || typeof body !== "object") {
-    return { message: fallback, code: null };
+    return { message: fallback, code: null, correlationId: null };
   }
   const record = body as Record<string, unknown>;
-  const code = typeof record.error_code === "string" ? record.error_code : null;
+  const code =
+    typeof record.error_code === "string"
+      ? record.error_code
+      : typeof record.code === "string"
+        ? record.code
+        : null;
+  const correlationId =
+    typeof record.correlation_id === "string" ? record.correlation_id : null;
 
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    const firstErr = record.errors[0] as Record<string, unknown> | undefined;
+    if (firstErr && typeof firstErr.message === "string") {
+      const field =
+        typeof firstErr.field === "string" && firstErr.field
+          ? `${firstErr.field.replace(/^body\./, "")}: `
+          : "";
+      return { message: `${field}${firstErr.message}`, code, correlationId };
+    }
+  }
   if (typeof record.detail === "string" && record.detail.trim()) {
-    return { message: record.detail, code };
+    return { message: record.detail, code, correlationId };
   }
   if (Array.isArray(record.detail) && record.detail.length > 0) {
     const first = record.detail[0] as Record<string, unknown> | undefined;
     if (first && typeof first.msg === "string") {
-      return { message: first.msg, code };
+      return { message: first.msg, code, correlationId };
     }
   }
   if (typeof record.message === "string" && record.message.trim()) {
-    return { message: record.message, code };
+    return { message: record.message, code, correlationId };
   }
-  return { message: fallback, code };
+  return { message: fallback, code, correlationId };
 }
 
 async function authFetch<T>(
@@ -114,11 +141,11 @@ async function authFetch<T>(
   }
 
   if (!response.ok) {
-    const { message, code } = extractErrorMessage(
+    const { message, code, correlationId } = extractErrorMessage(
       parsedBody,
       `Authentication request failed with status ${response.status}.`
     );
-    throw new AuthApiError(message, response.status, code);
+    throw new AuthApiError(message, response.status, code, correlationId);
   }
 
   return parsedBody as T;

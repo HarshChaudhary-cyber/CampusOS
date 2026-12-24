@@ -8,6 +8,7 @@ import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
+import { AdmissionsApp } from "@/apps/AdmissionsApp";
 
 export default async function ModuleRoutePage({
   params,
@@ -50,6 +51,8 @@ export default async function ModuleRoutePage({
               <AccountSecurityApp />
             ) : mod.id === "academics" ? (
               <AcademicsApp />
+            ) : mod.id === "admissions" ? (
+              <AdmissionsApp />
             ) : (
               <EmptyState
                 title="Module Route Reserved (Foundation Milestone)"

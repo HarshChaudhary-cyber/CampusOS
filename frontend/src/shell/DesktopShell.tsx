@@ -26,6 +26,7 @@ import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
+import { AdmissionsApp } from "@/apps/AdmissionsApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
@@ -318,6 +319,8 @@ export function DesktopShell() {
                 <AccountSecurityApp />
               ) : win.moduleId === "academics" ? (
                 <AcademicsApp />
+              ) : win.moduleId === "admissions" ? (
+                <AdmissionsApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}
@@ -331,6 +334,7 @@ export function DesktopShell() {
 
       <Dock
         persona={persona}
+        effectivePermissions={effectivePermissions}
         windows={windows}
         activeWindowId={activeWindowId}
         onToggleLauncher={() => setLauncherOpen((v) => !v)}
