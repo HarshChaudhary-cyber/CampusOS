@@ -140,14 +140,18 @@ Automated CI integration tests running against real PostgreSQL (and PgBouncer in
 
 ## 9. Implementation Status, Security Limitations & Decisions Requiring Approval
 
-### Current Implementation & Verification Status (`CAMPUSOS-005`)
+### Current Implementation & Verification Status (`CAMPUSOS-005R`)
 - **Implemented in Code & Migrations**:
   - `docker-compose.yml` + `backend/postgres/init/01-init-roles-and-dbs.sh` provisioning `campusos_migrator` (table owner) and `campusos_app` (`NOSUPERUSER NOBYPASSRLS`).
   - `Settings` validation preventing runtime `DATABASE_URL` from reusing `MIGRATION_DATABASE_URL` credentials.
   - `DatabaseManager.tenant_session()` executing `SELECT set_config('app.current_tenant_id', :tenant_id, true)` inside explicit `db_session.begin()` transactions.
-  - Alembic migration `20261224_0002_tenant_isolation_and_settings.py` creating `tenant_profiles` and `tenant_settings` with `ENABLE/FORCE ROW LEVEL SECURITY`, `PERMISSIVE` + `RESTRICTIVE` policies, and composite `(tenant_id, profile_id)` foreign keys.
-  - Live PostgreSQL security test suite in `backend/tests/test_postgres_rls_isolation.py` (`@pytest.mark.postgres`).
-- **Verification Status**: Live PostgreSQL tests (`pytest -m postgres`) and live Alembic upgrade/downgrade runs are **BLOCKED** in the current environment because the Docker Desktop Linux engine daemon is not running and PostgreSQL is not installed locally. **RLS isolation is NOT claimed as live-verified until `pytest -m postgres` passes against real PostgreSQL.**
+  - Alembic migration `20261224_0002_tenant_isolation_and_settings.py` creating `tenant_profiles` and `tenant_settings` with `ENABLE/FORCE ROW LEVEL SECURITY`, `PERMISSIVE` (`current_user = 'campusos_app'`) + `RESTRICTIVE` (`tenant_id = NULLIF(...)`) policies, and composite `(tenant_id, profile_id)` foreign keys.
+  - Live PostgreSQL security test suite in `backend/tests/test_postgres_rls_isolation.py` (`@pytest.mark.postgres`), including explicit `pg_tables.tableowner != 'campusos_app'` and `campusos_migrator` zero-row `SELECT` verification.
+- **Policy Security Review (`CAMPUSOS-005R`)**:
+  - `campusos_app`: Access granted **only** when both `tenant_allow_app_*` (`PERMISSIVE`) and `tenant_isolation_*` (`RESTRICTIVE`) pass. Future permissive policies cannot OR-bypass tenant isolation.
+  - Other non-bypass roles & `campusos_migrator`: `tenant_allow_app_*` evaluates `FALSE`, and `FORCE ROW LEVEL SECURITY` subjects even the table owner (`campusos_migrator`) to row-level policies (`0` rows returned on `SELECT`).
+  - **Table-Owner Limitation**: Because `campusos_migrator` owns `tenant_profiles` and `tenant_settings` to execute DDL, `campusos_migrator` retains DDL capability (`ALTER TABLE ... DISABLE ROW LEVEL SECURITY`); therefore `MIGRATION_DATABASE_URL` must remain strictly isolated from runtime API/worker environments.
+- **Live Verification Status (`BLOCKED`)**: Live PostgreSQL tests (`pytest -m postgres`) and live Alembic upgrade/downgrade runs are **BLOCKED** because Docker Desktop's engine (`dockerDesktopLinuxEngine`) is not running (`wsl -l -v`: `docker-desktop Stopped`, `Docker Desktop.exe` cannot start its backend from the non-interactive session) and native `psql` is not installed. **PostgreSQL version, live role privileges, and live RLS enforcement remain unverified against a live database until `pytest -m postgres` passes.**
 
 ### Known Security Limitations
 - Only `tenant_profiles` and `tenant_settings` exist so far; future domain tables (`M1–M12`) must each include composite `(tenant_id, id)` keys, RLS policies, and CI schema-audit coverage.

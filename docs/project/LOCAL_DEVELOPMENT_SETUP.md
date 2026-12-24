@@ -38,7 +38,8 @@ Never commit real `.env` files or secrets. Copy `.env.example` templates locally
 CampusOS provides a reproducible local PostgreSQL 16 environment via [docker-compose.yml](../../docker-compose.yml) and [01-init-roles-and-dbs.sh](../../backend/postgres/init/01-init-roles-and-dbs.sh).
 
 ### Option A — Docker Desktop (Windows PowerShell)
-Ensure **Docker Desktop** is started and running, then run from the repository root:
+1. Open **Docker Desktop** from the Windows Start Menu and wait until it reports **Engine running** (verifiable via `docker info`).
+2. Start PostgreSQL from the repository root:
 ```powershell
 cd "D:\Personal project\CampusOS"
 docker compose up -d postgres

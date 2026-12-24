@@ -208,7 +208,7 @@ async def test_postgres_rls_complete_isolation_suite(
         assert setting_val in (None, "")
         assert (await s_after_rb.execute(text("SELECT id FROM tenant_settings"))).all() == []
 
-    # 10. Runtime role cannot bypass RLS and does not own tables
+    # 10. Runtime role cannot bypass RLS and does not own protected tables
     async with app_db.unscoped_session() as s_role:
         role_info = (
             await s_role.execute(
@@ -217,6 +217,24 @@ async def test_postgres_rls_complete_isolation_suite(
         ).one()
         assert role_info[0] is False
         assert role_info[1] is False
+
+        owners = (
+            await s_role.execute(
+                text(
+                    "SELECT tablename, tableowner FROM pg_tables "
+                    "WHERE schemaname = 'public' "
+                    "AND tablename IN ('tenants', 'tenant_profiles', 'tenant_settings')"
+                )
+            )
+        ).all()
+        assert len(owners) == 3
+        for _, owner in owners:
+            assert owner != "campusos_app"
+
+    # 10b. Even table owner (migrator) is blocked from SELECT on protected rows under FORCE RLS
+    async with migrator_db.unscoped_session() as s_mig:
+        mig_rows = (await s_mig.execute(text("SELECT id FROM tenant_settings"))).all()
+        assert mig_rows == []
 
     # 11. Runtime role cannot disable RLS
     with pytest.raises(ProgrammingError):
