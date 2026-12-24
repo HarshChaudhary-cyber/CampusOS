@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.core.tenancy import TenantContext
@@ -22,6 +22,17 @@ pytestmark = pytest.mark.postgres
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 TEST_SECRET = "campusos-academics-hardening-test-secret-key-2026"
+
+
+def _pg_error_details(exc: BaseException) -> tuple[str | None, str | None]:
+    orig = getattr(exc, "orig", exc)
+    cause = getattr(orig, "__cause__", orig)
+    sqlstate = getattr(cause, "sqlstate", None) or getattr(orig, "sqlstate", None)
+    constraint = getattr(cause, "constraint_name", None) or getattr(orig, "constraint_name", None)
+    return (
+        str(sqlstate) if sqlstate else None,
+        str(constraint) if constraint else None,
+    )
 
 
 def _require_live_postgres_settings() -> tuple[str, str]:
@@ -292,17 +303,25 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
         await _select_context(admin_b, ab_csrf, mb)
 
         # ------------------------------------------------------------------
-        # 1. TRUE CONCURRENT DB INSERT TEST: AcademicYear overlap exclusion
-        # Two simultaneous SQL transactions synchronized at Barrier(2)
+        # 1. CONCURRENT DB INSERT TEST: AcademicYear exclusion (SQLSTATE 23P01)
+        # Exercises the exact tenant advisory-lock + GiST exclusion strategy.
+        # Any deadlock (40P01) or unexpected SQLSTATE fails the test immediately.
         # ------------------------------------------------------------------
         barrier_yr = asyncio.Barrier(2)
 
-        async def _raw_concurrent_year_insert(code: str, start: str, end: str) -> str:
+        async def _locked_concurrent_year_insert(code: str, start: str, end: str) -> str:
             try:
                 async with app_db.tenant_session(
                     TenantContext(tenant_id=tenant_a_id, tenant_slug="hard-a", source="race")
                 ) as db:
                     await barrier_yr.wait()
+                    await db.execute(
+                        text(
+                            "SELECT pg_advisory_xact_lock("
+                            "hashtext('campusos_acad_calendar'), hashtext(:tid))"
+                        ),
+                        {"tid": str(tenant_a_id)},
+                    )
                     await db.execute(
                         text(
                             "INSERT INTO academic_years "
@@ -319,16 +338,19 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
                         },
                     )
                 return "ok"
-            except (IntegrityError, DBAPIError):
-                return "conflict"
+            except IntegrityError as exc:
+                sqlstate, constraint = _pg_error_details(exc)
+                assert sqlstate == "23P01", f"Unexpected SQLSTATE={sqlstate} ({exc})"
+                assert constraint == "excl_academic_years_no_overlap", f"Got {constraint}"
+                return "exclusion_23P01"
 
         yr_outcomes = await asyncio.gather(
-            _raw_concurrent_year_insert("AY-RACE-1", "2027-08-01", "2028-05-31"),
-            _raw_concurrent_year_insert("AY-RACE-2", "2028-01-01", "2028-10-31"),
+            _locked_concurrent_year_insert("AY-RACE-1", "2027-08-01", "2028-05-31"),
+            _locked_concurrent_year_insert("AY-RACE-2", "2028-01-01", "2028-10-31"),
         )
-        assert sorted(yr_outcomes) == ["conflict", "ok"]
+        assert sorted(yr_outcomes) == ["exclusion_23P01", "ok"]
 
-        # Concurrent HTTP creation on overlapping range
+        # Concurrent HTTP creation on overlapping range -> [201, 409] with ACADEMIC_YEAR_OVERLAP
         api_yr_race = await asyncio.gather(
             reg_1.post(
                 "/api/v1/academics/years",
@@ -352,7 +374,49 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
             ),
         )
         assert sorted(r.status_code for r in api_yr_race) == [201, 409]
+        yr_conflict_resp = next(r for r in api_yr_race if r.status_code == 409)
+        assert yr_conflict_resp.json()["code"] == "ACADEMIC_YEAR_OVERLAP"
         winner_year_id = next(r.json()["id"] for r in api_yr_race if r.status_code == 201)
+
+        # Cross-tenant advisory lock independence + rollback release check:
+        # While Tenant A holds its calendar lock inside a rolled-back TX, Tenant B succeeds freely.
+        hold_a_entered = asyncio.Event()
+        release_a = asyncio.Event()
+
+        async def _hold_and_rollback_tenant_a_lock() -> None:
+            with pytest.raises(RuntimeError, match="intentional-rollback"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a_id, tenant_slug="hard-a", source="lock")
+                ) as db:
+                    await db.execute(
+                        text(
+                            "SELECT pg_advisory_xact_lock("
+                            "hashtext('campusos_acad_calendar'), hashtext(:tid))"
+                        ),
+                        {"tid": str(tenant_a_id)},
+                    )
+                    hold_a_entered.set()
+                    await release_a.wait()
+                    raise RuntimeError("intentional-rollback")
+
+        holder_task = asyncio.create_task(_hold_and_rollback_tenant_a_lock())
+        await hold_a_entered.wait()
+        beta_parallel = await asyncio.wait_for(
+            admin_b.post(
+                "/api/v1/academics/years",
+                headers={"X-CSRF-Token": ab_csrf},
+                json={
+                    "name": "Beta Parallel Year",
+                    "code": "BETA-PAR",
+                    "start_date": "2027-08-01",
+                    "end_date": "2028-05-31",
+                },
+            ),
+            timeout=5.0,
+        )
+        assert beta_parallel.status_code == 201
+        release_a.set()
+        await holder_task
 
         # Adjacent non-overlapping years accepted cleanly (2031-2032 then 2032-2033)
         y_adj_base = await reg_1.post(
@@ -397,8 +461,23 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
             ),
         )
         assert sorted(r.status_code for r in act_race) == [200, 409]
+        act_conflict_resp = next(r for r in act_race if r.status_code == 409)
+        assert act_conflict_resp.json()["code"] == "ACTIVE_ACADEMIC_YEAR_EXISTS"
         active_year_id = y_2031_id if act_race[0].status_code == 200 else y_2032_id
         draft_year_id = y_2032_id if active_year_id == y_2031_id else y_2031_id
+
+        # Verify uq_academic_years_one_active_per_tenant raises SQLSTATE 23505 directly
+        with pytest.raises(IntegrityError) as unique_exc:
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a_id, tenant_slug="hard-a", source="db-check")
+            ) as db:
+                await db.execute(
+                    text("UPDATE academic_years SET status = 'active' WHERE id = :yid"),
+                    {"yid": UUID(draft_year_id)},
+                )
+        u_sqlstate, u_constraint = _pg_error_details(unique_exc.value)
+        assert u_sqlstate == "23505"
+        assert u_constraint == "uq_academic_years_one_active_per_tenant"
 
         # Archived year does NOT block new overlapping year
         arch_winner = await reg_1.post(
@@ -504,16 +583,23 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
         assert t_act_fail.status_code == 409
         assert t_act_fail.json()["code"] == "PARENT_ACADEMIC_YEAR_NOT_ACTIVE"
 
-        # True concurrent DB term overlap test inside active_year_id
+        # Concurrent DB term overlap test WITH tenant advisory lock (SQLSTATE 23P01)
         ay_start_year = ay["start_date"][:4]
         term_barrier = asyncio.Barrier(2)
 
-        async def _raw_concurrent_term_insert(tcode: str, sd: str, ed: str) -> str:
+        async def _locked_concurrent_term_insert(tcode: str, sd: str, ed: str) -> str:
             try:
                 async with app_db.tenant_session(
                     TenantContext(tenant_id=tenant_a_id, tenant_slug="hard-a", source="term-race")
                 ) as db:
                     await term_barrier.wait()
+                    await db.execute(
+                        text(
+                            "SELECT pg_advisory_xact_lock("
+                            "hashtext('campusos_acad_calendar'), hashtext(:tid))"
+                        ),
+                        {"tid": str(tenant_a_id)},
+                    )
                     await db.execute(
                         text(
                             "INSERT INTO academic_terms "
@@ -532,16 +618,23 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
                         },
                     )
                 return "ok"
-            except (IntegrityError, DBAPIError):
-                return "conflict"
+            except IntegrityError as exc:
+                sqlstate, constraint = _pg_error_details(exc)
+                assert sqlstate == "23P01", f"Unexpected SQLSTATE={sqlstate} ({exc})"
+                assert constraint == "excl_academic_terms_no_overlap", f"Got {constraint}"
+                return "exclusion_23P01"
 
         t_race = await asyncio.gather(
-            _raw_concurrent_term_insert("TR1", f"{ay_start_year}-08-01", f"{ay_start_year}-12-15"),
-            _raw_concurrent_term_insert("TR2", f"{ay_start_year}-10-01", f"{ay_start_year}-12-31"),
+            _locked_concurrent_term_insert(
+                "TR1", f"{ay_start_year}-08-01", f"{ay_start_year}-12-15"
+            ),
+            _locked_concurrent_term_insert(
+                "TR2", f"{ay_start_year}-10-01", f"{ay_start_year}-12-31"
+            ),
         )
-        assert sorted(t_race) == ["conflict", "ok"]
+        assert sorted(t_race) == ["exclusion_23P01", "ok"]
 
-        # Concurrent HTTP term overlap test (advisory lock + DB exclusion -> [201, 409])
+        # Concurrent HTTP term overlap test -> [201, 409] with ACADEMIC_TERM_OVERLAP
         dy_next_year = str(int(dy["start_date"][:4]) + 1)
         api_term_race = await asyncio.gather(
             reg_1.post(
@@ -568,6 +661,8 @@ async def test_academic_concurrency_lifecycle_curriculum_and_scope_hardening(
             ),
         )
         assert sorted(r.status_code for r in api_term_race) == [201, 409]
+        term_conflict_resp = next(r for r in api_term_race if r.status_code == 409)
+        assert term_conflict_resp.json()["code"] == "ACADEMIC_TERM_OVERLAP"
 
         # Create term in active_year_id -> archive it -> create replacement on same dates
         ay_next_year = str(int(ay_start_year) + 1)

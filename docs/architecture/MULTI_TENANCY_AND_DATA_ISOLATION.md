@@ -141,7 +141,7 @@ Automated CI integration tests running against real PostgreSQL (and PgBouncer in
 ## 9. Implementation Status, Security Limitations & Decisions Requiring Approval
 
 ### Current Implementation & Live Verification Status (`CAMPUSOS-005R` + `006` + `007` + `008R`)
-- **Live Database Verified**: `PostgreSQL 16.16` (`postgres:16-alpine` via `docker-compose.yml`, persistent volume `campusos_pgdata`) with trusted `btree_gist` extension.
+- **Live Database Verified**: `PostgreSQL 16.16` (`postgres:16-alpine` via `docker-compose.yml`, persistent volume `campusos_pgdata`) with trusted `btree_gist` extension (installed conditionally if absent by `20261224_0006` and intentionally retained on downgrade so pre-existing shared database objects/ownership are never disrupted).
 - **Role & Privilege Audit (`campusos` & `campusos_test`)**:
   - `campusos_migrator`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns `campusos`, `campusos_test`, and migrated tables; blocked by `FORCE ROW LEVEL SECURITY` on runtime queries without policy access.
   - `campusos_app`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns **no** tables; verified via `information_schema.role_table_grants` to hold **zero** privileges on `alembic_version`, `SELECT`-only on `tenants`, `roles`, `permissions`, `role_permissions`, `SELECT/INSERT`-only on `auth_audit_events` & `authz_audit_events`, `SELECT/INSERT/UPDATE` (no `DELETE`) on `academic_years`, `academic_terms`, `programs`, `courses`, and least-privilege DML on `tenant_profiles`, `tenant_settings`, `departments`, `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, `platform_role_assignments`, and `program_curricula`.

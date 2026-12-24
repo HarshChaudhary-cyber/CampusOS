@@ -16,9 +16,19 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # PostgreSQL 16 marks btree_gist as trusted so campusos_migrator (DB owner)
-    # can enable it without superuser privileges.
-    op.execute("CREATE EXTENSION IF NOT EXISTS btree_gist;")
+    # Install btree_gist only if not already present (safe when pre-provisioned by a DBA
+    # or already shared by other database objects; trusted in PostgreSQL 16+).
+    op.execute(
+        """
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'btree_gist') THEN
+            CREATE EXTENSION btree_gist;
+          END IF;
+        END
+        $$;
+        """
+    )
 
     # Prevent concurrent overlapping non-archived academic years within a tenant.
     op.execute(
@@ -65,4 +75,5 @@ def downgrade() -> None:
     op.execute(
         "ALTER TABLE academic_years DROP CONSTRAINT IF EXISTS excl_academic_years_no_overlap;"
     )
-    op.execute("DROP EXTENSION IF EXISTS btree_gist;")
+    # Intentionally retain `btree_gist` on downgrade: dropping a shared extension
+    # could break pre-existing objects or fail ownership checks if pre-installed by a DBA.
