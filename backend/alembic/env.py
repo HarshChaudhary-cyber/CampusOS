@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.database.base import Base
-from app.modules.tenants.models import (  # noqa: F401 — register metadata
+from app.modules.auth.models import (  # noqa: F401 — register auth metadata
+    AuthAuditEvent,
+    User,
+    UserCredential,
+    UserSession,
+)
+from app.modules.tenants.models import (  # noqa: F401 — register tenant metadata
     Tenant,
     TenantProfile,
     TenantSetting,

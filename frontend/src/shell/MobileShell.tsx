@@ -1,30 +1,35 @@
 "use client";
 
 import React, { useState } from "react";
-import { Home, LayoutGrid, Search, Sun, Moon, ArrowLeft } from "lucide-react";
-import { ApiProbeState } from "@/types/api";
+import { Home, LayoutGrid, Search, Sun, Moon, ArrowLeft, LogOut } from "lucide-react";
+import { ApiProbeState, AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, DemoPersonaId, ModuleKey } from "@/types/desktop";
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import { MODULE_REGISTRY, getModuleByKey } from "@/apps/registry";
 import { useCampusTheme } from "@/components/ui/ThemeProvider";
 import { ModuleIcon } from "@/shell/Dock";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
+import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 interface MobileShellProps {
+  user: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   onSelectPersona: (id: DemoPersonaId) => void;
   apiProbe: ApiProbeState;
   onRefreshApi: () => void;
+  onLogout: () => void;
 }
 
 type MobileTab = "home" | "modules" | "search";
 
 export function MobileShell({
+  user,
   persona,
   onSelectPersona,
   apiProbe,
   onRefreshApi,
+  onLogout,
 }: MobileShellProps) {
   const { resolvedTheme, toggleLightDark } = useCampusTheme();
   const [tab, setTab] = useState<MobileTab>("home");
@@ -93,6 +98,14 @@ export function MobileShell({
               <Moon className="w-4 h-4" aria-hidden="true" />
             )}
           </button>
+          <button
+            type="button"
+            onClick={onLogout}
+            aria-label="Sign Out"
+            className="p-1.5 rounded-lg bg-white/10 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" aria-hidden="true" />
+          </button>
         </div>
       </header>
 
@@ -101,10 +114,15 @@ export function MobileShell({
           <div className="space-y-3">
             <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
               <h1 className="text-sm font-bold">{persona.displayName}</h1>
-              <p className="text-xs text-[var(--campus-muted)] mt-0.5">{persona.subtitle}</p>
+              <p className="text-xs text-[var(--campus-muted)] mt-0.5">
+                {user
+                  ? `Signed in as ${user.full_name} (${user.email})`
+                  : persona.subtitle}
+              </p>
             </div>
             <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
               <WorkspaceOverviewApp
+                user={user}
                 persona={persona}
                 apiProbe={apiProbe}
                 onRefreshApi={onRefreshApi}
@@ -112,6 +130,8 @@ export function MobileShell({
               />
             </div>
           </div>
+        ) : activeModule === "account" ? (
+          <AccountSecurityApp />
         ) : activeModule && selectedModDef ? (
           <EmptyState
             title={selectedModDef.title}

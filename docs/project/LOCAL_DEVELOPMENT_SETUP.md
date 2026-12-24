@@ -26,7 +26,11 @@ Never commit real `.env` files or secrets. Copy `.env.example` templates locally
 - `DATABASE_URL`: Async PostgreSQL runtime URL (`postgresql+asyncpg://<app_user>:<password>@localhost:5432/campusos`) — leave empty if DB is not provisioned yet.
 - `MIGRATION_DATABASE_URL`: Separate privileged migrator URL used **only** by Alembic (`alembic upgrade head`).
 - `TEST_DATABASE_URL`: Separate isolated test database URL.
-- `SESSION_SECRET`: High-entropy placeholder for future session signing.
+- `SESSION_SECRET`: High-entropy HMAC secret (`>=32` characters required in staging/production; development placeholder never accepted in staging/production).
+- `ALLOW_SELF_REGISTRATION`: Enables/disables `POST /api/v1/auth/register` (`true` by default for local development).
+- `REQUIRE_EMAIL_VERIFICATION`: Tracks pending email verification state (outbound email delivery requires configuring an email provider).
+- `SESSION_COOKIE_SECURE` / `SESSION_COOKIE_SAMESITE` / `SESSION_TTL_SECONDS` / `SESSION_IDLE_TIMEOUT_SECONDS`: Server-side cookie & expiry policy (`SESSION_COOKIE_SECURE=true` enforced in staging/production).
+- `OIDC_ISSUER_URL` / `OIDC_CLIENT_ID`: Future institutional OIDC provider placeholders (OIDC login remains disabled until configured and callback verification is implemented).
 
 ### Frontend (`frontend/.env.example`)
 - `NEXT_PUBLIC_API_BASE_URL`: Backend REST base URL (default `http://localhost:8000/api/v1`).
@@ -94,14 +98,28 @@ cd "D:\Personal project\CampusOS\backend"
 ```powershell
 cd "D:\Personal project\CampusOS\backend"
 .\.venv\Scripts\python.exe -m compileall -q app tests alembic
+.\.venv\Scripts\ruff.exe format --check app tests alembic
 .\.venv\Scripts\ruff.exe check app tests alembic
-# Full backend suite (all 24 tests including live PostgreSQL RLS & Alembic reversibility):
+# Full backend suite (all 28 tests including live PostgreSQL RLS, auth security lifecycle & Alembic reversibility):
+$env:APP_ENV = "test"
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://campusos_app:campusos_local_app_pw@127.0.0.1:5432/campusos_test"
+$env:TEST_MIGRATION_DATABASE_URL = "postgresql+asyncpg://campusos_migrator:campusos_local_migrator_pw@127.0.0.1:5432/campusos_test"
 .\.venv\Scripts\pytest.exe -v
-# Non-DB unit & API boundary tests only (23 tests, no DB required):
+# Non-DB unit & API boundary tests only (no DB required):
 .\.venv\Scripts\pytest.exe -m "not postgres" -v
-# Live PostgreSQL RLS & Alembic reversibility suite only (requires running PostgreSQL + TEST_* env vars):
+# Live PostgreSQL isolation & auth security suite only (requires running PostgreSQL + TEST_* env vars):
 .\.venv\Scripts\pytest.exe -m postgres -v
 ```
+
+### Creating & Testing a Local Account
+1. Start PostgreSQL (`docker compose up -d postgres`) and run `.\.venv\Scripts\alembic.exe upgrade head` inside `backend\`.
+2. Start the FastAPI server on `http://localhost:8000` (match `localhost` with Next.js so `HttpOnly` and CSRF cookies share the host):
+```powershell
+cd "D:\Personal project\CampusOS\backend"
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --host localhost --port 8000
+```
+3. Start the Next.js frontend on `http://localhost:3000` (`npm run dev` inside `frontend\`).
+4. Visit `http://localhost:3000` (redirects to `/login`), click **Create account →** (`/register`), and register a user (minimum 12-character password). Visit `/account` or click **Account & Security** to inspect active sessions and change your password.
 
 ---
 

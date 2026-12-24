@@ -4,6 +4,8 @@ import { ArrowLeft } from "lucide-react";
 import { getModuleBySlug } from "@/apps/registry";
 import { AUTH_BOUNDARY_NOTICE } from "@/lib/demo-workspaces";
 import { DemoBoundaryBanner, EmptyState } from "@/components/ui/StatusStates";
+import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
+import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 
 export default async function ModuleRoutePage({
   params,
@@ -18,33 +20,39 @@ export default async function ModuleRoutePage({
   }
 
   return (
-    <main className="min-h-screen p-6 bg-[var(--campus-canvas)] text-[var(--campus-text)]">
-      <div className="max-w-3xl mx-auto space-y-4">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2864E8] hover:underline"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-          Back to CampusOS Desktop Shell
-        </Link>
+    <ProtectedRoute>
+      <main className="min-h-screen p-6 bg-[var(--campus-canvas)] text-[var(--campus-text)]">
+        <div className="max-w-3xl mx-auto space-y-4">
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2864E8] hover:underline"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            Back to CampusOS Desktop Shell
+          </Link>
 
-        <DemoBoundaryBanner message={AUTH_BOUNDARY_NOTICE.note} />
+          <DemoBoundaryBanner message={AUTH_BOUNDARY_NOTICE.note} />
 
-        <div className="p-6 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-4">
-          <div>
-            <span className="text-[11px] font-bold uppercase tracking-wider text-[#8264E8]">
-              {mod.workspace} Workspace · {mod.category}
-            </span>
-            <h1 className="text-lg font-bold mt-1">{mod.title}</h1>
-            <p className="text-xs text-[var(--campus-muted)] mt-1">{mod.description}</p>
+          <div className="p-6 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-4">
+            <div>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#8264E8]">
+                {mod.workspace} Workspace · {mod.category}
+              </span>
+              <h1 className="text-lg font-bold mt-1">{mod.title}</h1>
+              <p className="text-xs text-[var(--campus-muted)] mt-1">{mod.description}</p>
+            </div>
+
+            {mod.id === "account" ? (
+              <AccountSecurityApp />
+            ) : (
+              <EmptyState
+                title="Module Route Reserved (Foundation Milestone)"
+                description="This standalone route validates Next.js App Router organization for future domain modules. Full workflows and backend authorization are scheduled for upcoming releases."
+              />
+            )}
           </div>
-
-          <EmptyState
-            title="Module Route Reserved (Foundation Milestone)"
-            description="This standalone route validates Next.js App Router organization for future domain modules. Full workflows and backend authorization are scheduled for upcoming releases."
-          />
         </div>
-      </div>
-    </main>
+      </main>
+    </ProtectedRoute>
   );
 }

@@ -5,34 +5,43 @@ import {
   Search,
   SlidersHorizontal,
   Layers,
-  ShieldOff,
+  ShieldCheck,
+  LogOut,
 } from "lucide-react";
+import { AuthUserResponse } from "@/types/api";
 import {
   DemoPersonaConfig,
   DemoPersonaId,
   DesktopWindow,
+  ModuleKey,
   WorkspaceId,
 } from "@/types/desktop";
 import { DEMO_PERSONAS, WORKSPACES } from "@/lib/demo-workspaces";
 
 interface SystemBarProps {
+  user: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   onSelectPersona: (id: DemoPersonaId) => void;
   activeWorkspace: WorkspaceId;
   onSelectWorkspace: (ws: WorkspaceId) => void;
   windows: DesktopWindow[];
   onOpenSearch: () => void;
+  onOpenModule: (moduleId: ModuleKey) => void;
   onToggleControlCentre: () => void;
+  onLogout: () => void;
 }
 
 export function SystemBar({
+  user,
   persona,
   onSelectPersona,
   activeWorkspace,
   onSelectWorkspace,
   windows,
   onOpenSearch,
+  onOpenModule,
   onToggleControlCentre,
+  onLogout,
 }: SystemBarProps) {
   return (
     <header
@@ -49,10 +58,18 @@ export function SystemBar({
             C
           </span>
           <span className="font-semibold text-xs tracking-wide">CampusOS</span>
-          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-400/30">
-            <ShieldOff className="w-3 h-3" aria-hidden="true" />
-            Demo Preview · Unauthenticated
-          </span>
+          {user && (
+            <button
+              type="button"
+              onClick={() => onOpenModule("account")}
+              title={`${user.email} · Institutional membership: ${user.membership_status}`}
+              aria-label={`Current signed-in user ${user.full_name}`}
+              className="hidden sm:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 hover:bg-emerald-500/30 cursor-pointer max-w-44 truncate"
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">{user.full_name}</span>
+            </button>
+          )}
         </div>
 
         <nav
@@ -146,6 +163,17 @@ export function SystemBar({
           className="p-1.5 rounded-lg hover:bg-white/10 text-slate-200 hover:text-white cursor-pointer"
         >
           <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onLogout}
+          aria-label="Sign Out"
+          title="Sign out of current CampusOS session"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-rose-500/25 text-slate-100 text-xs font-medium cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+          <span className="hidden md:inline">Sign Out</span>
         </button>
       </div>
     </header>

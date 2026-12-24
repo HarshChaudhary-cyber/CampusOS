@@ -10,8 +10,8 @@
 
 | Attribute | Current State |
 | :--- | :--- |
-| **Phase** | Phase 0/1 Transition — Production Application Foundation (`CAMPUSOS-004` complete) |
-| **Code Status** | Production foundation in `frontend/` (Next.js/TS) & `backend/` (FastAPI/SQLAlchemy/Alembic); isolated UX reference preserved in `prototype/` |
+| **Phase** | Phase 1 — Tenant Isolation & Identity Foundation (`CAMPUSOS-006` complete) |
+| **Code Status** | Production `frontend/` (Next.js/TS + session auth UI) & `backend/` (FastAPI/SQLAlchemy/Alembic + PostgreSQL RLS + Argon2id auth); isolated UX reference preserved in `prototype/` |
 | **Target Market (Initial Hypothesis)** | Higher Educational Institutions (HEIs) in India, with multi-country localization readiness |
 | **Architecture Style** | Modular Monolith (Proposed) with multi-tenant isolation |
 | **Repository** | `https://github.com/HarshChaudhary-cyber/CampusOS.git` (`main`) |
@@ -44,6 +44,7 @@ Universities typically operate across disconnected "module islands"—one tool f
 - [System Architecture](docs/architecture/SYSTEM_ARCHITECTURE.md) — High-level system architecture, boundaries, and component overview.
 - [Implementation Architecture](docs/architecture/IMPLEMENTATION_ARCHITECTURE.md) — Stack validation, 12-module Modular Monolith design, dependency rules, file/notification pipelines, and Final Decision Register.
 - [Multi-Tenancy & Data Isolation](docs/architecture/MULTI_TENANCY_AND_DATA_ISOLATION.md) — Tenant context lifecycle, PostgreSQL RLS, PgBouncer pooling safety, DB roles, and negative isolation test suite.
+- [Authentication & User Identity](docs/architecture/AUTHENTICATION_AND_IDENTITY.md) — Global user identity, separated Argon2id credentials, server-side `HttpOnly` sessions, CSRF enforcement, audit events, and OIDC readiness.
 - [API Design](docs/architecture/API_DESIGN.md) — REST `/api/v1` conventions, RFC 9457 errors, auth vs. authz flow, idempotency, and initial endpoint inventory.
 - [Architecture Decisions (ADRs)](docs/architecture/ARCHITECTURE_DECISIONS.md) — Detailed architecture decision records and evaluated alternatives.
 - [Conceptual Data Model](docs/architecture/CONCEPTUAL_DATA_MODEL.md) — Core domain entities, composite tenant keys, status machines, and immutability/soft-delete rules.

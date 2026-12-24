@@ -1,10 +1,12 @@
 from fastapi import APIRouter, Depends, Header, Request, status
 from pydantic import BaseModel
 
+from app.core.config import Settings
 from app.core.errors import CampusOSError
 from app.core.security import UserIdentity, require_authenticated_identity
 from app.core.tenancy import TenantContext, validate_tenant_header_against_session
 from app.database.session import DatabaseManager
+from app.modules.auth.service import AuthService
 from app.modules.tenants.contracts import TenantSettingItem, TenantSettingUpsert
 from app.modules.tenants.service import TenantSettingsService
 
@@ -16,13 +18,21 @@ class TenantSettingsListResponse(BaseModel):
     items: list[TenantSettingItem]
 
 
-async def get_current_identity() -> UserIdentity | None:
+async def get_current_identity(request: Request) -> UserIdentity | None:
     """
-    Authentication boundary dependency.
-    Full session/OIDC resolution is not enabled yet, so default runtime returns None
-    and fails closed unless overridden by a verified auth provider or test fixture.
+    Resolve authenticated global UserIdentity from the HttpOnly session cookie when
+    a database is configured. Signing in globally yields `tenant_id=None`, which
+    still fails closed on tenant-scoped endpoints until university membership exists.
     """
-    return None
+    settings: Settings = request.app.state.settings
+    db_manager: DatabaseManager = request.app.state.db_manager
+    raw_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    if not raw_token or not db_manager.is_configured:
+        return None
+    async with db_manager.unscoped_session() as db_session:
+        service = AuthService(db_session, settings)
+        identity, _, _ = await service.authenticate_session_token(raw_token, touch=False)
+        return identity
 
 
 async def require_verified_tenant_context(

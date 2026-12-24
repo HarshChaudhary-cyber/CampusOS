@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { ArrowUpRight } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ArrowUpRight, ShieldCheck } from "lucide-react";
 import { ApiProbeState } from "@/types/api";
 import {
   DemoPersonaId,
@@ -13,6 +14,7 @@ import {
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import { probeBackendFoundation } from "@/lib/api-client";
 import { getModuleByKey } from "@/apps/registry";
+import { useAuth } from "@/components/auth/AuthProvider";
 import { SystemBar } from "@/shell/SystemBar";
 import { Dock, ModuleIcon } from "@/shell/Dock";
 import { AppLauncher } from "@/shell/AppLauncher";
@@ -21,9 +23,12 @@ import { ControlCentre } from "@/shell/ControlCentre";
 import { WindowHost } from "@/shell/WindowHost";
 import { MobileShell } from "@/shell/MobileShell";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
+import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
+  const router = useRouter();
+  const { user, logout } = useAuth();
   const [personaId, setPersonaId] = useState<DemoPersonaId>("student");
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>("General");
   const [isMobile, setIsMobile] = useState(false);
@@ -178,13 +183,20 @@ export function DesktopShell() {
     if (activeWindowId === id) setActiveWindowId(null);
   };
 
+  const handleLogout = async () => {
+    await logout();
+    router.replace("/login");
+  };
+
   if (isMobile) {
     return (
       <MobileShell
+        user={user}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         apiProbe={apiProbe}
         onRefreshApi={() => refreshBackendProbe().catch(() => {})}
+        onLogout={handleLogout}
       />
     );
   }
@@ -194,13 +206,16 @@ export function DesktopShell() {
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--campus-canvas)] text-[var(--campus-text)]">
       <SystemBar
+        user={user}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         activeWorkspace={activeWorkspace}
         onSelectWorkspace={setActiveWorkspace}
         windows={windows}
         onOpenSearch={() => setSearchOpen(true)}
+        onOpenModule={openModule}
         onToggleControlCentre={() => setControlOpen((v) => !v)}
+        onLogout={handleLogout}
       />
 
       <main
@@ -213,8 +228,24 @@ export function DesktopShell() {
       >
         <div className="max-w-4xl space-y-4">
           <div className="p-5 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]/90 backdrop-blur-xs">
-            <h1 className="text-base font-bold">{persona.displayName}</h1>
-            <p className="text-xs text-[var(--campus-muted)] mt-0.5">{persona.subtitle}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h1 className="text-base font-bold">{persona.displayName}</h1>
+                <p className="text-xs text-[var(--campus-muted)] mt-0.5">
+                  {user
+                    ? `Signed in as ${user.full_name} (${user.email}) · Membership: ${user.membership_status}`
+                    : persona.subtitle}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => openModule("account")}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[#2864E8]" aria-hidden="true" />
+                <span>Account & Security</span>
+              </button>
+            </div>
             <div className="mt-3 flex flex-wrap gap-2">
               {persona.pinnedModules.map((modId) => {
                 const mod = getModuleByKey(modId);
@@ -252,11 +283,14 @@ export function DesktopShell() {
             >
               {win.moduleId === "overview" ? (
                 <WorkspaceOverviewApp
+                  user={user}
                   persona={persona}
                   apiProbe={apiProbe}
                   onRefreshApi={() => refreshBackendProbe().catch(() => {})}
                   onOpenModule={openModule}
                 />
+              ) : win.moduleId === "account" ? (
+                <AccountSecurityApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

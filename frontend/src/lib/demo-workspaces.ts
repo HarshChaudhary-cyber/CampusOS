@@ -12,7 +12,7 @@ import {
  */
 export const AUTH_BOUNDARY_NOTICE: AuthBoundaryNotice = {
   authenticated: false,
-  note: "Demonstration Workspace Preview — No live authentication or real university records are connected in this foundation milestone.",
+  note: "Module Preview Data — Global user identity is verified by the backend; institutional tenant memberships, university RBAC, and business module records are scheduled for upcoming milestones.",
 };
 
 export const WORKSPACES: { id: WorkspaceId; description: string }[] = [

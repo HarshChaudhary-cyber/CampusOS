@@ -51,10 +51,13 @@ India's **Digital Personal Data Protection (DPDP) Act, 2023** and **DPDP Rules, 
 ## 3. Mandatory Pre-Pilot Security Controls (Go-Live Gate)
 
 No real university pilot may run with live student data until **all** controls below are implemented and verified:
-- [ ] PostgreSQL **RLS active and tested** on 100% of tenant-owned tables (zero bypass via non-superuser app DB role).
-- [ ] Automated **RBAC & Scope authorization test suite** passing across all implemented endpoints.
-- [ ] **MFA enforced** for `platform_super_admin`, `university_admin`, `registrar`, `exam_controller`, and `finance_staff`.
-- [ ] **Append-only `audit_logs`** verified with DB-level permission separation (app user can `INSERT`/`SELECT` only).
+- [x] **Foundational Identity & Session Security (`CAMPUSOS-006`)**: Global `users`, separated Argon2id `user_credentials`, server-side HMAC-SHA256 hashed `user_sessions` in `HttpOnly` cookies, CSRF header enforcement, session fixation/rotation on login & password change, and append-only `auth_audit_events` (`campusos_app` has `SELECT, INSERT` only).
+- [ ] PostgreSQL **RLS active and tested** on 100% of tenant-owned domain tables *(implemented & verified on foundational tenant tables in `CAMPUSOS-005R`; pending M1–M12 domain tables)*.
+- [ ] Automated **RBAC & Scope authorization test suite** passing across all implemented endpoints (`CAMPUSOS-007+`).
+- [ ] **MFA enforced** for `platform_super_admin`, `university_admin`, `registrar`, `exam_controller`, and `finance_staff` (`CAMPUSOS-007+`).
+- [ ] **OIDC/SSO provider integration** and transactional **email verification / password reset delivery** configured.
+- [ ] **Distributed rate limiting** (e.g., Redis/edge proxy) replacing the single-process in-memory limiter before multi-worker deployment.
+- [ ] **Append-only `audit_logs`** verified across all domain mutations with DB-level permission separation.
 - [ ] **Private object storage** with upload quarantine/malware scan and short-lived pre-signed URLs.
 - [ ] **Payment webhook cryptographic signature verification** + idempotency tests passing.
 - [ ] **Encrypted backups + verified restore test** documented.

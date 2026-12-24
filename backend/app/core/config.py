@@ -5,6 +5,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
+DEFAULT_DEV_SESSION_SECRET = "dev-placeholder-change-before-real-auth"
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
@@ -38,9 +40,22 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_STATEMENT_CACHE_SIZE: int = 0
 
-    SESSION_SECRET: SecretStr = SecretStr("dev-placeholder-change-before-real-auth")
+    # Authentication & session settings
+    ALLOW_SELF_REGISTRATION: bool = True
+    REQUIRE_EMAIL_VERIFICATION: bool = False
+    SESSION_SECRET: SecretStr = SecretStr(DEFAULT_DEV_SESSION_SECRET)
     SESSION_COOKIE_NAME: str = "campusos_session"
+    CSRF_COOKIE_NAME: str = "campusos_csrf"
     SESSION_COOKIE_SECURE: bool = False
+    SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
+    SESSION_TTL_SECONDS: int = 86_400
+    SESSION_IDLE_TIMEOUT_SECONDS: int = 3_600
+    AUTH_RATE_LIMIT_MAX_ATTEMPTS: int = 10
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    AUTH_LOCKOUT_THRESHOLD: int = 5
+    AUTH_LOCKOUT_SECONDS: int = 900
+
+    # Future OIDC configuration (never mocked or hardcoded)
     OIDC_ISSUER_URL: str | None = None
     OIDC_CLIENT_ID: str | None = None
 
@@ -58,6 +73,8 @@ class Settings(BaseSettings):
         "MIGRATION_DATABASE_URL",
         "TEST_DATABASE_URL",
         "TEST_MIGRATION_DATABASE_URL",
+        "OIDC_ISSUER_URL",
+        "OIDC_CLIENT_ID",
         mode="before",
     )
     @classmethod
@@ -67,8 +84,8 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def validate_role_separation(self) -> "Settings":
-        """Prevent runtime API processes from reusing privileged migration credentials."""
+    def validate_security_and_role_separation(self) -> "Settings":
+        """Enforce DB role separation and safe production session/cookie defaults."""
         pairs = [
             (
                 self.DATABASE_URL,
@@ -90,6 +107,23 @@ class Settings(BaseSettings):
                         f"{label} must use distinct database roles "
                         "(runtime cannot use migration user)."
                     )
+
+        if self.SESSION_IDLE_TIMEOUT_SECONDS > self.SESSION_TTL_SECONDS:
+            raise ValueError("SESSION_IDLE_TIMEOUT_SECONDS cannot exceed SESSION_TTL_SECONDS.")
+
+        if self.SESSION_COOKIE_SAMESITE == "none" and not self.SESSION_COOKIE_SECURE:
+            raise ValueError("SESSION_COOKIE_SECURE must be true when SameSite is 'none'.")
+
+        if self.APP_ENV in ("staging", "production"):
+            secret_val = self.SESSION_SECRET.get_secret_value()
+            if secret_val == DEFAULT_DEV_SESSION_SECRET or len(secret_val) < 32:
+                raise ValueError(
+                    "SESSION_SECRET must be replaced with a >=32 character secret "
+                    "in staging/production."
+                )
+            if not self.SESSION_COOKIE_SECURE:
+                raise ValueError("SESSION_COOKIE_SECURE must be true in staging/production.")
+
         return self
 
     def effective_database_url(self) -> str | None:

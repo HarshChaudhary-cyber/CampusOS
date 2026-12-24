@@ -4,6 +4,7 @@ import React from "react";
 import {
   LayoutGrid,
   Compass,
+  ShieldCheck,
   UserPlus,
   Users,
   BookOpen,
@@ -25,6 +26,8 @@ export function ModuleIcon({
   switch (moduleId) {
     case "overview":
       return <Compass className={className} aria-hidden="true" />;
+    case "account":
+      return <ShieldCheck className={className} aria-hidden="true" />;
     case "admissions":
       return <UserPlus className={className} aria-hidden="true" />;
     case "sis":

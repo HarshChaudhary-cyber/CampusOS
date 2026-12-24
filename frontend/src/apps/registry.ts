@@ -9,7 +9,19 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     workspace: "General",
     category: "Workspace",
     description:
-      "Production shell entry view showing persona demonstration layouts and backend API readiness.",
+      "Authenticated workspace overview showing layout previews and backend API readiness.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "account",
+    title: "Account & Security",
+    shortTitle: "Account",
+    routeSlug: "account",
+    workspace: "General",
+    category: "Workspace",
+    description:
+      "Global identity summary, Argon2id password change, and active server-side session revocation.",
     implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
   },

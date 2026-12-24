@@ -9,6 +9,7 @@ export type WorkspaceId =
 
 export type ModuleKey =
   | "overview"
+  | "account"
   | "admissions"
   | "sis"
   | "academics"

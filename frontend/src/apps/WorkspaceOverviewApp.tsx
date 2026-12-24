@@ -3,13 +3,14 @@
 import React from "react";
 import Link from "next/link";
 import { Activity, ArrowRight, ShieldAlert } from "lucide-react";
-import { ApiProbeState } from "@/types/api";
+import { ApiProbeState, AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
 import { AUTH_BOUNDARY_NOTICE } from "@/lib/demo-workspaces";
 import { getModuleByKey } from "@/apps/registry";
 import { DemoBoundaryBanner, ErrorState, LoadingState } from "@/components/ui/StatusStates";
 
 interface WorkspaceOverviewAppProps {
+  user: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   apiProbe: ApiProbeState;
   onRefreshApi: () => void;
@@ -17,14 +18,19 @@ interface WorkspaceOverviewAppProps {
 }
 
 export function WorkspaceOverviewApp({
+  user,
   persona,
   apiProbe,
   onRefreshApi,
   onOpenModule,
 }: WorkspaceOverviewAppProps) {
+  const boundaryMessage = user
+    ? `Signed in as ${user.full_name} (${user.email}) · Membership: ${user.membership_status}. ${AUTH_BOUNDARY_NOTICE.note}`
+    : AUTH_BOUNDARY_NOTICE.note;
+
   return (
     <div className="space-y-4">
-      <DemoBoundaryBanner message={AUTH_BOUNDARY_NOTICE.note} />
+      <DemoBoundaryBanner message={boundaryMessage} />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {persona.summaryCards.map((card) => (
@@ -143,8 +149,9 @@ export function WorkspaceOverviewApp({
       <div className="flex items-center gap-2 text-[11px] text-[var(--campus-muted)] pt-1">
         <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" aria-hidden="true" />
         <span>
-          Tenant isolation (PostgreSQL RLS) and real authentication (Argon2id/OIDC/MFA) are
-          prepared architecturally and scheduled for dedicated upcoming milestones.
+          PostgreSQL RLS tenant isolation and Argon2id server-side session authentication are
+          active. Institutional memberships, RBAC scopes, and OIDC SSO remain scheduled for
+          upcoming milestones.
         </span>
       </div>
     </div>

@@ -23,6 +23,8 @@ This document prevents premature assumptions from silently turning into hard-cod
 | `OQ-T3` | **Hosting & Data Residency** | Multi-tenant India Cloud SaaS (`ap-south-1` / Indian provider) vs. Self-hosted on-premise university servers | Design containerized Docker deployment so SaaS is default while single-tenant VPC/on-prem remains technically feasible. |
 | `OQ-T4` | **Payment Gateway Launch Partner(s)** | Razorpay vs. Cashfree vs. PayU vs. Bank-direct (HDFC/SBI) | Build `PaymentGatewayPort` adapter; confirm top 1–2 gateways used by interviewed universities. |
 | `OQ-T5` | **Primary Accounting Export Target** | TallyPrime XML/CSV vs. Zoho Books API vs. Custom ERP journal CSV | Validate exact ledger voucher format with 3+ University Finance Officers ([ADR-010](../architecture/ARCHITECTURE_DECISIONS.md)). |
+| `OQ-T6` | **Institutional OIDC & Email Provider Policy** | Google Workspace / Microsoft Entra ID OIDC vs. SAML; Amazon SES / Postmark / university SMTP for email verification & password resets | Architecture prepared (`user_credentials` provider columns + `ALLOW_SELF_REGISTRATION` / `REQUIRE_EMAIL_VERIFICATION` flags); confirm supported identity & email providers during discovery before `CAMPUSOS-007+`. |
+| `OQ-T7` | **Distributed Auth Rate Limiting Store** | Reverse-proxy rate limiting (Nginx/Cloudflare) vs. Redis sliding window | Single-process in-memory rate limiter used in local foundation; approve Redis/edge deployment before scaling Uvicorn beyond 1 worker. |
 
 ---
 

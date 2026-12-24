@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, correlation_id_ctx
 from app.database.session import create_database_manager
+from app.modules.auth.rate_limit import InMemorySlidingWindowRateLimiter
 
 logger = logging.getLogger("campusos.app")
 
@@ -51,13 +52,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+    app.state.auth_rate_limiter = InMemorySlidingWindowRateLimiter()
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.CORS_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Correlation-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Correlation-ID",
+            "X-CSRF-Token",
+        ],
     )
 
     @app.middleware("http")

@@ -69,13 +69,21 @@ CampusOS strictly separates **Authentication** (*who the actor is*) from **Autho
 ## 4. Initial Endpoint Inventory (Major Modules)
 
 ### 4.1 Auth & Sessions (`/api/v1/auth`)
-| Method & Path | Purpose | Expected Permissions |
+Implemented in `CAMPUSOS-006` (global identity + server-side sessions):
+
+| Method & Path | Purpose | Status & Permissions |
 | :--- | :--- | :--- |
-| `POST /auth/login` | Password login (`Argon2id`) + MFA challenge if privileged | Public (rate-limited) |
-| `POST /auth/sso/{provider}/callback` | Google Workspace / Microsoft Entra OIDC login callback | Public (state/nonce verified) |
-| `POST /auth/mfa/verify` | Verify TOTP MFA step | Pending MFA session |
-| `POST /auth/refresh` / `POST /auth/logout` | Rotate refresh session / revoke current session | Authenticated |
-| `GET /auth/me` | Return authenticated profile, active tenant, roles, scopes, and allowed Desktop apps | Authenticated |
+| `GET /auth/policy` | Return registration policy, email-verification flag, and OIDC readiness (`oidc_configured`) | **Implemented** · Public |
+| `POST /auth/register` | Create global `User` + Argon2id `UserCredential` and start `HttpOnly` session | **Implemented** · Public (policy & IP rate-limited; rejects `role`/`tenant_id` fields) |
+| `POST /auth/login` | Verify normalized email + Argon2id password, enforce lockout/rate limit, set `HttpOnly` session + CSRF cookies | **Implemented** · Public (rate-limited; generic `401`) |
+| `GET /auth/me` | Return authenticated `User` summary (`tenant_id: null`, `membership_status: "none_assigned"`) | **Implemented** · Authenticated (`HttpOnly` cookie) |
+| `POST /auth/logout` | Revoke current session and clear cookies | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /auth/logout-all` | Revoke all active sessions for current user | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `GET /auth/sessions` | List user's active sessions (safe metadata only, never token hashes) | **Implemented** · Authenticated |
+| `DELETE /auth/sessions/{session_id}` | Revoke a specific session owned by the authenticated user | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /auth/change-password` | Verify current password, update Argon2id hash, revoke all prior sessions, and rotate current session | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /auth/sso/{provider}/callback` | Google Workspace / Microsoft Entra OIDC login callback | **Planned (`CAMPUSOS-007+`)** · Public (state/nonce/PKCE verified) |
+| `POST /auth/mfa/verify` | Verify TOTP MFA step for privileged institutional roles | **Planned (`CAMPUSOS-007+`)** · Pending MFA session |
 
 ### 4.2 Tenants, Roles & Support (`/api/v1/tenants`, `/api/v1/admin`)
 | Method & Path | Purpose | Expected Permissions |
