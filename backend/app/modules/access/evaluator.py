@@ -71,7 +71,11 @@ def resolve_institutional_scope_filter(
             return InstitutionalScopeFilter(has_access=True, institution_wide=True)
 
         if binding.scope_type == PermissionScope.DEPARTMENT:
-            if permission in ("institution.view", "academic.structure.view"):
+            if permission in (
+                "institution.view",
+                "academic.structure.view",
+                "admissions.cycle.view",
+            ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
                 dept_ids.add(binding.scope_id)
@@ -146,7 +150,11 @@ def evaluate_institutional_authorization(
             )
 
         if binding.scope_type == PermissionScope.DEPARTMENT:
-            if permission in ("institution.view", "academic.structure.view"):
+            if permission in (
+                "institution.view",
+                "academic.structure.view",
+                "admissions.cycle.view",
+            ):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (DEPARTMENT scope).",

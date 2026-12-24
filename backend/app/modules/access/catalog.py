@@ -198,9 +198,61 @@ ACADEMIC_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+ADMISSIONS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.cycle.view"),
+        code="admissions.cycle.view",
+        scope_category="institutional",
+        description="View admission cycles, supported programs, and form schemas.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.cycle.manage"),
+        code="admissions.cycle.manage",
+        scope_category="institutional",
+        description="Create, configure, open, close, and archive admission cycles.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.applicant.view"),
+        code="admissions.applicant.view",
+        scope_category="institutional",
+        description="View applicant directory and prospective student profiles.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.applicant.manage"),
+        code="admissions.applicant.manage",
+        scope_category="institutional",
+        description="Create and update institutional applicant master records.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.application.view"),
+        code="admissions.application.view",
+        scope_category="institutional",
+        description="View applications and status history within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.application.create"),
+        code="admissions.application.create",
+        scope_category="institutional",
+        description="Create draft applications, edit drafts, submit, and withdraw.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.application.review"),
+        code="admissions.application.review",
+        scope_category="institutional",
+        description="Move submitted applications into review and record review notes.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "admissions.application.decide"),
+        code="admissions.application.decide",
+        scope_category="institutional",
+        description="Approve or reject reviewed applications within authorized scope.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
+    *ADMISSIONS_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -473,8 +525,41 @@ ACADEMIC_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+ADMISSIONS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "admissions.cycle.view",
+        "admissions.cycle.manage",
+        "admissions.applicant.view",
+        "admissions.applicant.manage",
+        "admissions.application.view",
+        "admissions.application.create",
+        "admissions.application.review",
+        "admissions.application.decide",
+    ),
+    RoleKey.REGISTRAR: (
+        "admissions.cycle.view",
+        "admissions.cycle.manage",
+        "admissions.applicant.view",
+        "admissions.applicant.manage",
+        "admissions.application.view",
+        "admissions.application.create",
+        "admissions.application.review",
+        "admissions.application.decide",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "admissions.cycle.view",
+        "admissions.application.view",
+        "admissions.application.review",
+        "admissions.application.decide",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
-    rk: (*BASE_ROLE_PERMISSION_MATRIX[rk], *ACADEMIC_ROLE_PERMISSION_MATRIX.get(rk, ()))
+    rk: (
+        *BASE_ROLE_PERMISSION_MATRIX[rk],
+        *ACADEMIC_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *ADMISSIONS_ROLE_PERMISSION_MATRIX.get(rk, ()),
+    )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }
 

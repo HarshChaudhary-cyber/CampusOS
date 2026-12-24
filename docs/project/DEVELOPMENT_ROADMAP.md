@@ -3,7 +3,7 @@
 This roadmap translates the [MVP & Product Roadmap](../product/MVP_AND_ROADMAP.md) and [System Architecture](../architecture/SYSTEM_ARCHITECTURE.md) into concrete engineering milestones with strict **verification gates**.
 
 > [!NOTE]
-> **Current Milestone**: `M0 — Blueprint, Discovery & Architecture Validation` (`CAMPUSOS-001` & `CAMPUSOS-002`, documentation only). Application coding begins only after Gate 0 sign-off. For the vertical-slice release sequence (`R0–R6`) and pre-coding approvals, see [Implementation Readiness](IMPLEMENTATION_READINESS.md).
+> **Current Progress**: Platform Foundation (`CAMPUSOS-004`–`007`), Institutional Academic Foundation (`CAMPUSOS-008`/`008R`–`008V`), and **Admissions Domain Foundation (`CAMPUSOS-009`)** are implemented and verified against PostgreSQL 16 (see [Implementation Status](IMPLEMENTATION_STATUS.md) and [Admissions Foundation](../architecture/ADMISSIONS_FOUNDATION.md)). Next planned work (`CAMPUSOS-010+`) covers Admissions frontend integration, document quarantine uploads, fee-linked confirmation, and SIS Student promotion.
 
 ---
 

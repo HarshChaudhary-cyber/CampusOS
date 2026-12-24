@@ -224,6 +224,17 @@ async def _verify_same_disposable_database(
     return mig_identity, admin_identity
 
 
+def _get_alembic_head_revision() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    script = ScriptDirectory.from_config(cfg)
+    head = script.get_current_head()
+    assert head is not None
+    return head
+
+
 def _run_alembic(migration_url: str, *args: str) -> None:
     safe_url = _assert_disposable_db_url(migration_url, "TEST_MIGRATION_DATABASE_URL")
     env = os.environ.copy()
@@ -498,7 +509,7 @@ async def test_migration_0006_extension_absent_and_present_safety() -> None:
             assert await _get_btree_gist_info(mig_db) is None
 
             # Case 1: Extension absent before upgrade -> 0006 creates it + constraints
-            _run_alembic(migration_url, "upgrade", "head")
+            _run_alembic(migration_url, "upgrade", "20261224_0006")
             ext_after_upgrade = await _get_btree_gist_info(mig_db)
             assert ext_after_upgrade is not None
             constraints, indexes = await _get_hardening_objects(mig_db)
@@ -517,7 +528,7 @@ async def test_migration_0006_extension_absent_and_present_safety() -> None:
             assert ext_retained == ext_after_upgrade
 
             # Case 2: Extension already present before upgrade -> preserved across up/down
-            _run_alembic(migration_url, "upgrade", "head")
+            _run_alembic(migration_url, "upgrade", "20261224_0006")
             ext_case2_up = await _get_btree_gist_info(mig_db)
             assert ext_case2_up == ext_retained
             constraints2, indexes2 = await _get_hardening_objects(mig_db)
@@ -540,10 +551,11 @@ async def test_migration_0006_extension_absent_and_present_safety() -> None:
         if isolation_verified:
             try:
                 _run_alembic(migration_url, "upgrade", "head")
+                expected_head = _get_alembic_head_revision()
                 final_rev = await _get_alembic_revision(mig_db)
-                if final_rev != "20261224_0006":
+                if final_rev != expected_head:
                     cleanup_errors.append(
-                        f"expected final revision '20261224_0006', got {final_rev!r}"
+                        f"expected final revision {expected_head!r}, got {final_rev!r}"
                     )
                 if await _get_btree_gist_info(mig_db) is None:
                     cleanup_errors.append("btree_gist missing after cleanup upgrade to head")
@@ -714,8 +726,8 @@ async def test_migration_0006_dba_owned_preinstalled_extension_compatibility() -
                 migrator_user,
             )
 
-            # 5. Run Alembic upgrade to head using normal campusos_migrator connection
-            _run_alembic(migration_url, "upgrade", "head")
+            # 5. Run Alembic upgrade to 20261224_0006 using normal campusos_migrator connection
+            _run_alembic(migration_url, "upgrade", "20261224_0006")
 
             # 6-8. Verify extension OID/owner/version unchanged and 0006 constraints/indexes exist
             ext_after_upgrade = await _get_btree_gist_info(mig_db)
@@ -798,10 +810,11 @@ async def test_migration_0006_dba_owned_preinstalled_extension_compatibility() -
 
             try:
                 _run_alembic(migration_url, "upgrade", "head")
+                expected_head = _get_alembic_head_revision()
                 final_rev = await _get_alembic_revision(mig_db)
-                if final_rev != "20261224_0006":
+                if final_rev != expected_head:
                     cleanup_errors.append(
-                        f"expected final revision '20261224_0006', got {final_rev!r}"
+                        f"expected final revision {expected_head!r}, got {final_rev!r}"
                     )
                 ext_final = await _get_btree_gist_info(mig_db)
                 if ext_final is None:

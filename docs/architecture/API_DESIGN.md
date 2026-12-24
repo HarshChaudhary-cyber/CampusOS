@@ -107,14 +107,19 @@ Implemented in `CAMPUSOS-006` (global identity + server-side sessions):
 | `POST /admin/support-grants` | Time-bounded JIT support access for platform ops | **Planned (`Future`)** · `university_admin` (`INSTITUTION`) |
 
 ### 4.3 Admissions (`/api/v1/admissions`) — Module 1
-| Method & Path | Purpose | Expected Permissions |
+Staff-operated core foundation implemented in `CAMPUSOS-009` (see [Admissions Foundation](ADMISSIONS_FOUNDATION.md)); public applicant portal, document quarantine uploads, fee confirmation, and SIS student promotion remain planned (`CAMPUSOS-010+`):
+
+| Method & Path | Purpose | Status & Permissions |
 | :--- | :--- | :--- |
-| `GET /admissions/cycles` / `POST /admissions/cycles` | List or configure admission cycles & form JSON schemas | `registrar`, `university_admin` (Public read for open cycles) |
-| `POST /admissions/applications` | Submit/save applicant form | Applicant (`SELF`) / Admissions staff |
-| `POST /admissions/applications/{id}/upload-url` | Request quarantined pre-signed S3 upload URL | Applicant (`SELF`) / Admissions staff |
-| `POST /admissions/applications/{id}/verify-documents` | Mark documents verified or request re-upload | `registrar`, `department_head` (scoped) |
-| `POST /admissions/applications/{id}/approve` | Formal admission approval & offer issuance | `registrar`, `department_head` (scoped) |
-| `POST /admissions/applications/{id}/promote-student` | Idempotently create SIS `Student` + ID after fee confirm | `registrar` (`INSTITUTION`) |
+| `GET /admissions/cycles` / `POST /admissions/cycles` | List or create draft admission cycles (`form_schema`, `programs`) | **Implemented** · `admissions.cycle.view` (`allow_subscope`) / `admissions.cycle.manage` |
+| `GET /admissions/cycles/{id}` / `PATCH ...` / `POST .../status` | Inspect, edit mutable cycle fields, or transition `draft → scheduled → open → closed → archived` | **Implemented** · `admissions.cycle.view` / `admissions.cycle.manage` |
+| `GET /admissions/applicants` / `POST ...` / `GET/PATCH .../{id}` | PII-safe summary list, normalized creation, detail & update (`409` on duplicate email) | **Implemented** · `admissions.applicant.view` / `admissions.applicant.manage` |
+| `GET /admissions/applications` / `POST ...` / `GET/PATCH .../{id}` | Dept-scoped list, draft creation (`ADM-<CODE>-<SEQ>`), detail with history, draft edit | **Implemented** · `admissions.application.view` / `admissions.application.create` |
+| `POST /admissions/applications/{id}/submit` / `/withdraw` | Validate required schema answers & submit `draft → submitted`, or withdraw | **Implemented** · `admissions.application.create` (scoped) |
+| `POST /admissions/applications/{id}/review` | Move `submitted → under_review` with review notes | **Implemented** · `admissions.application.review` (scoped) |
+| `POST /admissions/applications/{id}/decision` | Approve or reject `under_review` application (maker-checker enforced on approval) | **Implemented** · `admissions.application.decide` (scoped) |
+| `POST /admissions/applications/{id}/upload-url` / `.../verify-documents` | Request quarantined pre-signed S3 upload URL & verify applicant documents | **Planned (`M1 Phase 2`)** · `admissions.application.*` |
+| `POST /admissions/applications/{id}/promote-student` | Idempotently create SIS `Student` + ID after fee confirmation | **Planned (`M2`)** · `registrar` (`INSTITUTION`) |
 
 ### 4.4 Student Information System (`/api/v1/students`) — Module 2
 | Method & Path | Purpose | Expected Permissions |

@@ -79,12 +79,16 @@ erDiagram
 | `OutboxEvent` | PK `(id)` | `tenant_id` NOT NULL for tenant events | `status`: `Pending → Processing → Dispatched | FailedPermanent`. |
 
 ### 3.2 Admissions (`admissions` — Module 1)
+Core staff-operated intake tables implemented in `20261224_0007` (`CAMPUSOS-009`) with RLS + `FORCE ROW LEVEL SECURITY` and archive-preserving grants (document upload, merit lists, fee linkage, and SIS promotion remain planned):
+
 | Entity | Primary / Unique Keys | Key Foreign Keys | Special Constraints / Lifecycle |
 | :--- | :--- | :--- | :--- |
-| `AdmissionCycle` | PK `(tenant_id, id)`; UQ `(tenant_id, academic_year_id, code)` | FK `(tenant_id, academic_year_id)` | `open_at < close_at`; `deleted_at` allowed only in `Draft`. |
-| `Applicant` | PK `(tenant_id, id)`; UQ `(tenant_id, email)` | Optional FK `(tenant_id, user_id)` | — |
-| `Application` | PK `(tenant_id, id)`; UQ `(tenant_id, cycle_id, applicant_id, program_id)` | FK `(tenant_id, cycle_id)`, `(tenant_id, applicant_id)`, `(tenant_id, program_id)` | Status transition enforced in service (see Section 4). |
-| `ApplicationDocument` | PK `(tenant_id, id)` | FK `(tenant_id, application_id)` | `scan_status`: `Quarantined → Clean | Infected`; `verification_status`: `Pending | Verified | ReuploadRequired | Rejected`. |
+| `AdmissionCycle` (`admission_cycles`) | PK `id`; UQ `(tenant_id, id)`; UQ `(tenant_id, code)` | Optional FK `(tenant_id, academic_year_id) → academic_years(tenant_id, id)` | `start_date < end_date`, `application_open_date <= application_close_date` inside cycle dates; `draft → scheduled → open → closed → archived`; `SELECT, INSERT, UPDATE` only. |
+| `AdmissionCycleProgram` (`admission_cycle_programs`) | PK `id`; UQ `(tenant_id, cycle_id, program_id)` | FK `(tenant_id, cycle_id)`, `(tenant_id, program_id) → programs(tenant_id, id)` | `intake_capacity IS NULL OR intake_capacity > 0`; `is_active` toggle. |
+| `Applicant` (`applicants`) | PK `id`; UQ `(tenant_id, id)`; UQ `(tenant_id, normalized_email)` | FK `(tenant_id) → tenants(id)` | `active | inactive | archived`; `country_code` ISO-2 check; `SELECT, INSERT, UPDATE` only. |
+| `Application` (`applications`) | PK `id`; UQ `(tenant_id, id)`; UQ `(tenant_id, application_number)`; UQ `(tenant_id, cycle_id, applicant_id, program_id)` | FK `(tenant_id, cycle_id)`, `(tenant_id, applicant_id)`, `(tenant_id, program_id)`, `(tenant_id, cycle_id, program_id) → admission_cycle_programs` | Foundation lifecycle `draft → submitted → under_review → approved | rejected` (+ `withdrawn`); maker-checker approval guard; `SELECT, INSERT, UPDATE` only. |
+| `ApplicationStatusHistory` (`application_status_history`) | PK `id` | FK `(tenant_id, application_id) → applications(tenant_id, id)` | **Append-only** status provenance (`SELECT, INSERT` only). |
+| `ApplicationDocument` *(Planned)* | PK `(tenant_id, id)` | FK `(tenant_id, application_id)` | `scan_status`: `Quarantined → Clean | Infected`; `verification_status`: `Pending | Verified | ReuploadRequired | Rejected`. |
 
 ### 3.3 Student Information System (`sis` — Module 2)
 | Entity | Primary / Unique Keys | Key Foreign Keys | Special Constraints / Lifecycle |
@@ -144,7 +148,8 @@ Planned in subsequent M3/Phase 2 milestones:
 | :--- | :--- | :--- |
 | **`AcademicYear` (M3)** | `draft → active` \| `draft → archived` \| `active → completed` \| `completed → archived` | `archived` (terminal). `completed`/`archived` require zero `active` child terms; partial unique index limits `active` to 1 per tenant. |
 | **`AcademicTerm` (M3)** | `draft → active` *(requires parent year `active`)* \| `draft → archived` \| `active → completed` \| `completed → archived` | `archived` (terminal). Non-archived overlap prevented per `(tenant_id, academic_year_id)` via GiST exclusion. |
-| **`Application` (M1)** | `Draft → Submitted → DocsVerified → Approved → Offered → FeePaid → Enrolled` *(or `Rejected` / `Withdrawn`)* | `Enrolled` (locked; linked `Student` created). |
+| **`AdmissionCycle` (M1)** | `draft → scheduled → open → closed → archived` \| `draft → archived` \| `scheduled → closed / archived` | `closed`, `archived` immutable (`archived` terminal). Requires `>= 1` active program to schedule/open. |
+| **`Application` (M1)** | *Foundation (`009`)*: `draft → submitted → under_review → approved \| rejected` (+ `withdrawn`) · *Full MVP target*: `→ Offered → FeePaid → Enrolled` | `rejected`, `withdrawn`, and future `Enrolled` terminal; maker-checker blocks self-approval. |
 | **`Student.lifecycle_status` (M2)** | `Enrolled → Active ↔ Leave / Suspended → Graduated → Alumni` *(or `Active → Transferred / Withdrawn`)* | `Graduated`, `Alumni`, `Withdrawn` (require Registrar approval + reason to reopen). |
 | **`TimetableVersion` (M3)** | `Draft → Reviewed → Approved → Published → Superseded` | `Published`, `Superseded` (immutable; edits spawn `version_no + 1`). |
 | **`MarksEntry.workflow_state` (M5)** | `Draft → Verified → Moderated → Approved → Published` | `Published` (no direct overwrite; revaluation creates `ResultVersion` `v+1`). |

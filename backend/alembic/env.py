@@ -26,6 +26,13 @@ from app.modules.access.models import (  # noqa: F401 — register membership & 
     Role,
     RolePermission,
 )
+from app.modules.admissions.models import (  # noqa: F401 — register admissions metadata
+    AdmissionCycle,
+    AdmissionCycleProgram,
+    Applicant,
+    Application,
+    ApplicationStatusHistory,
+)
 from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     AuthAuditEvent,
     User,
