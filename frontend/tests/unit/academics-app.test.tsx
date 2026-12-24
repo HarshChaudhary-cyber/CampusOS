@@ -380,6 +380,8 @@ describe("AcademicsApp unit tests (mocked backend HTTP boundary)", () => {
     );
 
     expect(await screen.findByText("AY-2027-28")).toBeInTheDocument();
+    // Explicit lifecycle rule: draft years only show Activate / Archive (no invalid Complete button)
+    expect(screen.queryByRole("button", { name: /^Complete$/i })).not.toBeInTheDocument();
 
     // Reject invalid start_date >= end_date locally
     fireEvent.change(screen.getByLabelText("Academic year code"), { target: { value: "AY-2028-29" } });

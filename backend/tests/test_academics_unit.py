@@ -13,7 +13,11 @@ from app.modules.academics.schemas import (
     ProgramCreateRequest,
 )
 from app.modules.access.catalog import ACADEMIC_ROLE_PERMISSION_MATRIX, PERMISSION_CATALOG
-from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
+from app.modules.access.evaluator import (
+    ResourceTarget,
+    evaluate_institutional_authorization,
+    resolve_institutional_scope_filter,
+)
 
 
 def test_academic_schema_validations_reject_invalid_ranges_and_values() -> None:
@@ -59,6 +63,24 @@ def test_academic_schema_validations_reject_invalid_ranges_and_values() -> None:
             title="Algorithms",
             credits=0,
             course_type="core",
+        )
+
+    valid_course = CourseCreateRequest(
+        department_id=uuid.uuid4(),
+        code="CS499",
+        title="Capstone Research",
+        credits=40,
+        course_type="project",
+    )
+    assert valid_course.credits == 40
+
+    with pytest.raises(ValidationError):
+        CourseCreateRequest(
+            department_id=uuid.uuid4(),
+            code="CS500",
+            title="Excess Credits",
+            credits=40.5,
+            course_type="project",
         )
 
     with pytest.raises(ValidationError):
@@ -204,3 +226,43 @@ def test_academic_department_scope_and_role_authorization() -> None:
         permission="academic.program.view",
         target=ResourceTarget(tenant_id=tid),
     ).allowed
+
+    # SQL scope pushdown resolver matches evaluator rules
+    hod_scope = resolve_institutional_scope_filter(
+        identity=hod,
+        permission="academic.program.view",
+    )
+    assert hod_scope.has_access is True
+    assert hod_scope.institution_wide is False
+    assert hod_scope.department_ids == frozenset({dept_cse})
+
+    student_scope = resolve_institutional_scope_filter(
+        identity=student,
+        permission="academic.program.view",
+    )
+    assert student_scope.has_access is False
+
+    course_faculty = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="adjunct@alpha.edu",
+        roles=(
+            RoleBinding(
+                role=RoleKey.FACULTY,
+                scope_type=PermissionScope.COURSE,
+                scope_id=uuid.UUID("11111111-1111-1111-1111-111111111111"),
+            ),
+        ),
+        membership_status="active",
+    )
+    cf_prog_scope = resolve_institutional_scope_filter(
+        identity=course_faculty,
+        permission="academic.program.view",
+    )
+    assert cf_prog_scope.department_ids == frozenset()
+    cf_course_scope = resolve_institutional_scope_filter(
+        identity=course_faculty,
+        permission="academic.course.view",
+    )
+    assert cf_course_scope.has_access is True
+    assert len(cf_course_scope.course_ids) == 1

@@ -69,6 +69,16 @@ const STATUS_BADGE_CLASSES: Record<string, string> = {
   archived: "bg-slate-500/15 text-[var(--campus-muted)] border-slate-500/30",
 };
 
+const ALLOWED_LIFECYCLE_TRANSITIONS: Record<
+  AcademicLifecycleStatus,
+  readonly AcademicLifecycleStatus[]
+> = {
+  draft: ["active", "archived"],
+  active: ["completed"],
+  completed: ["archived"],
+  archived: [],
+};
+
 function StatusBadge({ status }: { status: string }) {
   const cls = STATUS_BADGE_CLASSES[status] ?? STATUS_BADGE_CLASSES.draft;
   return (
@@ -498,8 +508,8 @@ export function AcademicsApp() {
   const handleSaveCourse = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsedCredits = Number(courseCredits);
-    if (!Number.isFinite(parsedCredits) || parsedCredits <= 0 || parsedCredits > 30) {
-      setErrorMsg("Course credits must be greater than 0 and at most 30.");
+    if (!Number.isFinite(parsedCredits) || parsedCredits <= 0 || parsedCredits > 40) {
+      setErrorMsg("Course credits must be greater than 0 and at most 40.");
       return;
     }
     if (editingCourseId) {
@@ -903,34 +913,32 @@ export function AcademicsApp() {
                               <span>Edit</span>
                             </button>
                           )}
-                          {(["active", "completed", "archived"] as AcademicLifecycleStatus[])
-                            .filter((target) => target !== year.status)
-                            .map((target) => (
-                              <button
-                                key={target}
-                                type="button"
-                                onClick={() =>
-                                  setPendingConfirm({
-                                    label: `Transition ${year.code} to ${target}?`,
-                                    detail:
-                                      target === "archived"
-                                        ? "Archiving freezes further edits and requires all child terms to be completed or archived."
-                                        : `Sets academic year ${year.code} status to ${target}.`,
-                                    run: async () =>
-                                      runMutation(async () => {
-                                        await transitionAcademicYearStatus(year.id, target);
-                                      }, `Academic year ${year.code} transitioned to ${target}.`),
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg border border-[var(--campus-border)] text-[11px] font-semibold capitalize cursor-pointer hover:border-[#2864E8]"
-                              >
-                                {target === "active"
-                                  ? "Activate"
-                                  : target === "completed"
-                                    ? "Complete"
-                                    : "Archive"}
-                              </button>
-                            ))}
+                          {(ALLOWED_LIFECYCLE_TRANSITIONS[year.status] ?? []).map((target) => (
+                            <button
+                              key={target}
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirm({
+                                  label: `Transition ${year.code} to ${target}?`,
+                                  detail:
+                                    target === "archived"
+                                      ? "Archiving freezes further edits and requires all child terms to be completed or archived."
+                                      : `Sets academic year ${year.code} status to ${target}.`,
+                                  run: async () =>
+                                    runMutation(async () => {
+                                      await transitionAcademicYearStatus(year.id, target);
+                                    }, `Academic year ${year.code} transitioned to ${target}.`),
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-[var(--campus-border)] text-[11px] font-semibold capitalize cursor-pointer hover:border-[#2864E8]"
+                            >
+                              {target === "active"
+                                ? "Activate"
+                                : target === "completed"
+                                  ? "Complete"
+                                  : "Archive"}
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -1073,31 +1081,29 @@ export function AcademicsApp() {
                               <span>Edit</span>
                             </button>
                           )}
-                          {(["active", "completed", "archived"] as AcademicLifecycleStatus[])
-                            .filter((target) => target !== term.status)
-                            .map((target) => (
-                              <button
-                                key={target}
-                                type="button"
-                                onClick={() =>
-                                  setPendingConfirm({
-                                    label: `Transition term ${term.code} to ${target}?`,
-                                    detail: `Updates term ${term.code} inside ${term.academic_year_code} to ${target}.`,
-                                    run: async () =>
-                                      runMutation(async () => {
-                                        await transitionAcademicTermStatus(term.id, target);
-                                      }, `Academic term ${term.code} transitioned to ${target}.`),
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg border border-[var(--campus-border)] text-[11px] font-semibold capitalize cursor-pointer hover:border-[#2864E8]"
-                              >
-                                {target === "active"
-                                  ? "Activate"
-                                  : target === "completed"
-                                    ? "Complete"
-                                    : "Archive"}
-                              </button>
-                            ))}
+                          {(ALLOWED_LIFECYCLE_TRANSITIONS[term.status] ?? []).map((target) => (
+                            <button
+                              key={target}
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirm({
+                                  label: `Transition term ${term.code} to ${target}?`,
+                                  detail: `Updates term ${term.code} inside ${term.academic_year_code} to ${target}.`,
+                                  run: async () =>
+                                    runMutation(async () => {
+                                      await transitionAcademicTermStatus(term.id, target);
+                                    }, `Academic term ${term.code} transitioned to ${target}.`),
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-[var(--campus-border)] text-[11px] font-semibold capitalize cursor-pointer hover:border-[#2864E8]"
+                            >
+                              {target === "active"
+                                ? "Activate"
+                                : target === "completed"
+                                  ? "Complete"
+                                  : "Archive"}
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -1341,7 +1347,7 @@ export function AcademicsApp() {
                       type="number"
                       step="0.5"
                       min="0.5"
-                      max="30"
+                      max="40"
                       required
                       aria-label="Course credits"
                       placeholder="Credits (e.g. 4)"

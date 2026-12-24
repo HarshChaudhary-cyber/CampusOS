@@ -95,12 +95,12 @@ erDiagram
 | `StudentDocument` | PK `(tenant_id, id)` | FK `(tenant_id, student_id)` | `is_immutable_intake_copy = true` blocks deletion/overwrite. |
 
 ### 3.4 Academic Management (`academics` — Module 3)
-Implemented in `20261224_0005` (`CAMPUSOS-008`):
-- `AcademicYear`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, check `start_date < end_date`, status `draft | active | completed | archived`, non-overlapping checks in service, RLS + `SELECT/INSERT/UPDATE` only (no `DELETE`).
-- `AcademicTerm`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, academic_year_id, code)`, composite FK `(tenant_id, academic_year_id) -> academic_years(tenant_id, id)`, check `start_date < end_date`, bounded inside parent year dates, RLS + `SELECT/INSERT/UPDATE` only.
-- `Program`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `duration_semesters BETWEEN 1 AND 16`, status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
-- `Course`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `credits > 0 AND credits <= 30`, status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
-- `ProgramCurriculum`: PK `id`, UQ `(tenant_id, id)`, composite FKs to `programs(tenant_id, id)`, `courses(tenant_id, id)`, and optional `academic_years(tenant_id, id)` (`ON DELETE SET NULL`), UQ `(tenant_id, program_id, curriculum_version, semester_number, course_id)`, check `curriculum_version >= 1` and `semester_number BETWEEN 1 AND 16`, RLS + `SELECT/INSERT/UPDATE/DELETE`.
+Implemented in `20261224_0005` (`CAMPUSOS-008`) & hardened in `20261224_0006` (`CAMPUSOS-008R`):
+- `AcademicYear`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, check `start_date < end_date`, status `draft | active | completed | archived`, PostgreSQL GiST exclusion `excl_academic_years_no_overlap` (`tenant_id WITH =, daterange(start_date, end_date, '[]') WITH && WHERE status <> 'archived'`), partial unique index `uq_academic_years_one_active_per_tenant` (`ON (tenant_id) WHERE status = 'active'`), RLS + `SELECT/INSERT/UPDATE` only (no `DELETE`).
+- `AcademicTerm`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, academic_year_id, code)`, composite FK `(tenant_id, academic_year_id) -> academic_years(tenant_id, id)`, check `start_date < end_date`, bounded inside parent year dates, PostgreSQL GiST exclusion `excl_academic_terms_no_overlap` (`tenant_id WITH =, academic_year_id WITH =, daterange(start_date, end_date, '[]') WITH && WHERE status <> 'archived'`), RLS + `SELECT/INSERT/UPDATE` only.
+- `Program`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `duration_semesters BETWEEN 1 AND 16`, cannot reduce duration below existing curriculum `MAX(semester_number)`, status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
+- `Course`: PK `id`, UQ `(tenant_id, id)`, UQ `(tenant_id, code)`, composite FK `(tenant_id, department_id) -> departments(tenant_id, id)`, check `credits > 0 AND credits <= 40` (aligned across DB, Pydantic, and UI), status `draft | active | archived`, RLS + `SELECT/INSERT/UPDATE` only (archive-preserved).
+- `ProgramCurriculum`: PK `id`, UQ `(tenant_id, id)`, composite FKs to `programs(tenant_id, id)`, `courses(tenant_id, id)`, and optional `academic_years(tenant_id, id)` (`ON DELETE RESTRICT`), **UQ `(tenant_id, program_id, curriculum_version, course_id)`** (`uq_curricula_program_version_course` — enforces at most one slot per course within a curriculum version to preserve credit sums across semesters), check `curriculum_version >= 1` and `semester_number BETWEEN 1 AND 16`, RLS + `SELECT/INSERT/UPDATE/DELETE`.
 
 Planned in subsequent M3/Phase 2 milestones:
 - `Campus` (multi-campus extension).
@@ -142,6 +142,8 @@ Planned in subsequent M3/Phase 2 milestones:
 
 | Entity | Valid State Machine Transitions | Terminal / Protected States |
 | :--- | :--- | :--- |
+| **`AcademicYear` (M3)** | `draft → active` \| `draft → archived` \| `active → completed` \| `completed → archived` | `archived` (terminal). `completed`/`archived` require zero `active` child terms; partial unique index limits `active` to 1 per tenant. |
+| **`AcademicTerm` (M3)** | `draft → active` *(requires parent year `active`)* \| `draft → archived` \| `active → completed` \| `completed → archived` | `archived` (terminal). Non-archived overlap prevented per `(tenant_id, academic_year_id)` via GiST exclusion. |
 | **`Application` (M1)** | `Draft → Submitted → DocsVerified → Approved → Offered → FeePaid → Enrolled` *(or `Rejected` / `Withdrawn`)* | `Enrolled` (locked; linked `Student` created). |
 | **`Student.lifecycle_status` (M2)** | `Enrolled → Active ↔ Leave / Suspended → Graduated → Alumni` *(or `Active → Transferred / Withdrawn`)* | `Graduated`, `Alumni`, `Withdrawn` (require Registrar approval + reason to reopen). |
 | **`TimetableVersion` (M3)** | `Draft → Reviewed → Approved → Published → Superseded` | `Published`, `Superseded` (immutable; edits spawn `version_no + 1`). |

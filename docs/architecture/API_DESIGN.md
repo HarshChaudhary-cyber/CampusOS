@@ -125,21 +125,21 @@ Implemented in `CAMPUSOS-006` (global identity + server-side sessions):
 | `GET /students/{id}/documents` | List metadata & generate 60s pre-signed download URLs | Scoped staff / `student` (`SELF`) |
 
 ### 4.5 Academic Management (`/api/v1/academics`) — Module 3
-Implemented in `CAMPUSOS-008` (Institutional Academic Foundation; timetables, offerings, sections, and course registrations remain planned):
+Implemented in `CAMPUSOS-008` and concurrency/lifecycle-hardened in `CAMPUSOS-008R` (timetables, offerings, sections, and course registrations remain planned):
 
 | Method & Path | Purpose | Status & Permissions |
 | :--- | :--- | :--- |
 | `GET /academics/years` | List/search academic years (`status`, `q`, `limit`, `offset`) | **Implemented** · `academic.structure.view` |
-| `POST /academics/years` | Create academic year (`draft`) with overlap validation | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
-| `PATCH /academics/years/{id}` / `POST .../status` | Update non-archived academic year or transition `draft`/`active`/`completed`/`archived` | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
+| `POST /academics/years` | Create academic year (`draft`) with DB-enforced GiST overlap exclusion (`409` on conflict) | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
+| `PATCH /academics/years/{id}` / `POST .../status` | Update non-archived academic year or transition `draft → active → completed → archived` / `draft → archived` (partial unique `active` index + active-term guard) | **Implemented** · `academic.year.manage` + `X-CSRF-Token` |
 | `GET /academics/terms` | List/filter academic terms (`academic_year_id`, `status`, `q`) | **Implemented** · `academic.structure.view` |
-| `POST /academics/terms` / `PATCH ...` / `POST .../status` | Manage academic terms bounded inside parent academic year dates | **Implemented** · `academic.term.manage` + `X-CSRF-Token` |
-| `GET /academics/programs` | Scope-filtered degree programs (`DEPARTMENT` users restricted to assigned dept) | **Implemented** · `academic.program.view` |
-| `POST /academics/programs` / `PATCH ...` / `POST .../archive` | Create, update, or non-destructively archive programs in authorized department | **Implemented** · `academic.program.manage` + `X-CSRF-Token` |
-| `GET /academics/courses` | Scope-filtered course catalog (`credit > 0`, `course_type`, search) | **Implemented** · `academic.course.view` |
+| `POST /academics/terms` / `PATCH ...` / `POST .../status` | Manage academic terms bounded inside parent year with DB GiST overlap exclusion & `draft → active` (requires active parent year) → `completed` → `archived` lifecycle | **Implemented** · `academic.term.manage` + `X-CSRF-Token` |
+| `GET /academics/programs` | SQL scope-pushed degree programs (`DEPARTMENT` users filtered in SQL; preserves pagination `total`) | **Implemented** · `academic.program.view` |
+| `POST /academics/programs` / `PATCH ...` / `POST .../archive` | Create, update (validates source/target dept scope + prevents reducing duration below curriculum), or archive programs | **Implemented** · `academic.program.manage` + `X-CSRF-Token` |
+| `GET /academics/courses` | SQL scope-pushed course catalog (`0 < credits <= 40`, `course_type`, search) | **Implemented** · `academic.course.view` |
 | `POST /academics/courses` / `PATCH ...` / `POST .../archive` | Create, update, or archive courses (`DELETE` disallowed by DB grants) | **Implemented** · `academic.course.manage` + `X-CSRF-Token` |
-| `GET /academics/curricula` | Scope-filtered versioned curriculum mappings (`program_id`, `curriculum_version`, `semester_number`) | **Implemented** · `academic.curriculum.view` |
-| `POST /academics/curricula` / `PATCH ...` / `DELETE ...` | Map/update/remove courses in versioned program curricula within authorized department | **Implemented** · `academic.curriculum.manage` + `X-CSRF-Token` |
+| `GET /academics/curricula` | SQL scope-pushed versioned curriculum mappings (`program_id`, `curriculum_version`, `semester_number`) | **Implemented** · `academic.curriculum.view` |
+| `POST /academics/curricula` / `PATCH ...` / `DELETE ...` | Map/update/remove courses once per `(program_id, curriculum_version, course_id)` (rejects archived programs/courses) | **Implemented** · `academic.curriculum.manage` + `X-CSRF-Token` |
 | `POST /academics/course-registrations` | Student course enrollment / add-drop against prereqs & capacity | **Planned (`M3 Phase 2`)** · `student` (`SELF`), `registrar`, `department_head` |
 | `POST /academics/timetables` / `.../publish` | Create draft timetable version, clash check & immutable publish | **Planned (`M3 Phase 2`)** · `department_head`, `registrar` |
 | `GET /academics/timetables/my-schedule` | Fast summary endpoint for Desktop widget / mobile view | **Planned (`M3 Phase 2`)** · `student`, `faculty` (`SELF`) |

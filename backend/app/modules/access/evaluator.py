@@ -30,6 +30,71 @@ class AuthorizationDecision:
     matched_binding: RoleBinding | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class InstitutionalScopeFilter:
+    """
+    SQL pushdown scope descriptor derived from `evaluate_institutional_authorization` rules.
+    """
+
+    has_access: bool
+    institution_wide: bool
+    department_ids: frozenset[UUID] = frozenset()
+    course_ids: frozenset[UUID] = frozenset()
+
+
+def resolve_institutional_scope_filter(
+    *,
+    identity: UserIdentity,
+    permission: str,
+    role_permissions_map: dict[RoleKey, frozenset[str]] | None = None,
+) -> InstitutionalScopeFilter:
+    """
+    Resolves the SQL query filter boundary matching the exact scope rules of
+    `evaluate_institutional_authorization`, eliminating Python-side filtering.
+    """
+    if identity.tenant_id is None or identity.membership_status != "active":
+        return InstitutionalScopeFilter(has_access=False, institution_wide=False)
+
+    perm_lookup = role_permissions_map or ROLE_PERMISSIONS_LOOKUP
+    dept_ids: set[UUID] = set()
+    course_ids: set[UUID] = set()
+
+    for binding in identity.roles:
+        if binding.scope_type == PermissionScope.PLATFORM:
+            continue
+
+        granted_perms = perm_lookup.get(binding.role, frozenset())
+        if permission not in granted_perms:
+            continue
+
+        if binding.scope_type == PermissionScope.INSTITUTION:
+            return InstitutionalScopeFilter(has_access=True, institution_wide=True)
+
+        if binding.scope_type == PermissionScope.DEPARTMENT:
+            if permission in ("institution.view", "academic.structure.view"):
+                return InstitutionalScopeFilter(has_access=True, institution_wide=True)
+            if binding.scope_id is not None:
+                dept_ids.add(binding.scope_id)
+            continue
+
+        if binding.scope_type == PermissionScope.COURSE:
+            if permission in ("institution.view", "academic.structure.view"):
+                return InstitutionalScopeFilter(has_access=True, institution_wide=True)
+            if binding.scope_id is not None:
+                course_ids.add(binding.scope_id)
+            continue
+
+    if not dept_ids and not course_ids:
+        return InstitutionalScopeFilter(has_access=False, institution_wide=False)
+
+    return InstitutionalScopeFilter(
+        has_access=True,
+        institution_wide=False,
+        department_ids=frozenset(dept_ids),
+        course_ids=frozenset(course_ids),
+    )
+
+
 def evaluate_institutional_authorization(
     *,
     identity: UserIdentity,

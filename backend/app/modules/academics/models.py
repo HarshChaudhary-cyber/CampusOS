@@ -14,8 +14,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
+    text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base, TimestampMixin
@@ -37,6 +39,19 @@ class AcademicYear(Base, TimestampMixin):
         CheckConstraint(
             "status IN ('draft', 'active', 'completed', 'archived')",
             name="status_valid",
+        ),
+        ExcludeConstraint(
+            ("tenant_id", "="),
+            (func.daterange("start_date", "end_date", "[]"), "&&"),
+            name="excl_academic_years_no_overlap",
+            where=text("status <> 'archived'"),
+            using="gist",
+        ),
+        Index(
+            "uq_academic_years_one_active_per_tenant",
+            "tenant_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
         ),
         Index("ix_academic_years_tenant_status", "tenant_id", "status"),
     )
@@ -91,6 +106,14 @@ class AcademicTerm(Base, TimestampMixin):
         CheckConstraint(
             "status IN ('draft', 'active', 'completed', 'archived')",
             name="status_valid",
+        ),
+        ExcludeConstraint(
+            ("tenant_id", "="),
+            ("academic_year_id", "="),
+            (func.daterange("start_date", "end_date", "[]"), "&&"),
+            name="excl_academic_terms_no_overlap",
+            where=text("status <> 'archived'"),
+            using="gist",
         ),
         Index("ix_academic_terms_tenant_year", "tenant_id", "academic_year_id"),
     )
