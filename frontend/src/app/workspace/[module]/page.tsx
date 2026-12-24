@@ -6,6 +6,7 @@ import { AUTH_BOUNDARY_NOTICE } from "@/lib/demo-workspaces";
 import { DemoBoundaryBanner, EmptyState } from "@/components/ui/StatusStates";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
+import { AccessControlApp } from "@/apps/AccessControlApp";
 
 export default async function ModuleRoutePage({
   params,
@@ -42,7 +43,9 @@ export default async function ModuleRoutePage({
               <p className="text-xs text-[var(--campus-muted)] mt-1">{mod.description}</p>
             </div>
 
-            {mod.id === "account" ? (
+            {mod.id === "access" ? (
+              <AccessControlApp />
+            ) : mod.id === "account" ? (
               <AccountSecurityApp />
             ) : (
               <EmptyState

@@ -62,7 +62,9 @@ async def auth_app_and_dbs() -> AsyncIterator[tuple[object, DatabaseManager, Dat
     )
     async with migrator_db.unscoped_session() as session:
         await session.execute(
-            text("TRUNCATE TABLE auth_audit_events, user_sessions, user_credentials, users;")
+            text(
+                "TRUNCATE TABLE auth_audit_events, user_sessions, user_credentials, users CASCADE;"
+            )
         )
 
     app_settings = Settings(

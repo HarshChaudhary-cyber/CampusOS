@@ -2,18 +2,25 @@
 
 import React, { useState } from "react";
 import { Home, LayoutGrid, Search, Sun, Moon, ArrowLeft, LogOut } from "lucide-react";
-import { ApiProbeState, AuthUserResponse } from "@/types/api";
+import { ApiProbeState, AuthUserResponse, UserMembershipSummary } from "@/types/api";
 import { DemoPersonaConfig, DemoPersonaId, ModuleKey } from "@/types/desktop";
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
-import { MODULE_REGISTRY, getModuleByKey } from "@/apps/registry";
+import {
+  MODULE_REGISTRY,
+  getModuleByKey,
+  isModuleVisibleForPermissions,
+} from "@/apps/registry";
 import { useCampusTheme } from "@/components/ui/ThemeProvider";
 import { ModuleIcon } from "@/shell/Dock";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
+import { AccessControlApp } from "@/apps/AccessControlApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 interface MobileShellProps {
   user: AuthUserResponse | null;
+  memberships: UserMembershipSummary[];
+  onSelectInstitution: (membershipId: string) => void;
   persona: DemoPersonaConfig;
   onSelectPersona: (id: DemoPersonaId) => void;
   apiProbe: ApiProbeState;
@@ -25,6 +32,8 @@ type MobileTab = "home" | "modules" | "search";
 
 export function MobileShell({
   user,
+  memberships,
+  onSelectInstitution,
   persona,
   onSelectPersona,
   apiProbe,
@@ -36,8 +45,11 @@ export function MobileShell({
   const [activeModule, setActiveModule] = useState<ModuleKey | null>(null);
   const [query, setQuery] = useState("");
 
-  const visibleModules = MODULE_REGISTRY.filter((m) =>
-    m.demoVisibleTo.includes(persona.id)
+  const effectivePerms = user?.effective_permissions ?? [];
+  const visibleModules = MODULE_REGISTRY.filter(
+    (m) =>
+      m.demoVisibleTo.includes(persona.id) &&
+      isModuleVisibleForPermissions(m, effectivePerms)
   );
 
   const selectedModDef = activeModule ? getModuleByKey(activeModule) : undefined;
@@ -112,13 +124,41 @@ export function MobileShell({
       <main className="flex-1 overflow-auto p-3 pb-20">
         {activeModule === "overview" || (!activeModule && tab === "home") ? (
           <div className="space-y-3">
-            <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
+            <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-2">
               <h1 className="text-sm font-bold">{persona.displayName}</h1>
               <p className="text-xs text-[var(--campus-muted)] mt-0.5">
                 {user
-                  ? `Signed in as ${user.full_name} (${user.email})`
+                  ? `Signed in as ${user.full_name} (${user.email}) · ${
+                      user.tenant_name
+                        ? `${user.tenant_name} (${user.active_roles[0]?.role_key ?? "member"})`
+                        : "No active institution selected"
+                    }`
                   : persona.subtitle}
               </p>
+              {memberships.length > 0 && (
+                <div className="pt-1">
+                  <label htmlFor="mobile-institution-select" className="sr-only">
+                    Select Active Institution
+                  </label>
+                  <select
+                    id="mobile-institution-select"
+                    value={user?.active_membership_id ?? ""}
+                    onChange={(e) => {
+                      if (e.target.value) onSelectInstitution(e.target.value);
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-canvas)] text-xs"
+                  >
+                    <option value="">Select active institution...</option>
+                    {memberships
+                      .filter((m) => m.status === "active")
+                      .map((m) => (
+                        <option key={m.membership_id} value={m.membership_id}>
+                          {m.tenant_name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
             </div>
             <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]">
               <WorkspaceOverviewApp
@@ -130,6 +170,8 @@ export function MobileShell({
               />
             </div>
           </div>
+        ) : activeModule === "access" ? (
+          <AccessControlApp />
         ) : activeModule === "account" ? (
           <AccountSecurityApp />
         ) : activeModule && selectedModDef ? (

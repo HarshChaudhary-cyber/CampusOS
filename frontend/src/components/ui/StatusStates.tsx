@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { AlertCircle, Info, Loader2, Inbox } from "lucide-react";
+import { AlertCircle, Info, Loader2, Inbox, ShieldX } from "lucide-react";
 
 export function DemoBoundaryBanner({ message }: { message: string }) {
   return (
@@ -74,6 +74,34 @@ export function EmptyState({
       <Inbox className="w-5 h-5 text-[var(--campus-muted)]" aria-hidden="true" />
       <h3 className="text-xs font-bold">{title}</h3>
       <p className="text-xs text-[var(--campus-muted)] max-w-md">{description}</p>
+    </div>
+  );
+}
+
+export function AccessDeniedState({
+  title = "Institutional Access Denied",
+  detail,
+  requiredPermission,
+}: {
+  title?: string;
+  detail: string;
+  requiredPermission?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className="p-5 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col gap-2"
+    >
+      <div className="flex items-center gap-2 text-xs font-bold text-amber-700 dark:text-amber-300">
+        <ShieldX className="w-4 h-4 shrink-0" aria-hidden="true" />
+        <span>{title}</span>
+      </div>
+      <p className="text-xs text-[var(--campus-muted)]">{detail}</p>
+      {requiredPermission && (
+        <div className="text-[11px] font-mono text-[var(--campus-muted)]">
+          Required permission: {requiredPermission} (enforced by backend RBAC &amp; PostgreSQL RLS)
+        </div>
+      )}
     </div>
   );
 }

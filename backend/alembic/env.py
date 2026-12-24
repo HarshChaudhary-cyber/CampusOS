@@ -8,6 +8,17 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.database.base import Base
+from app.modules.access.models import (  # noqa: F401 — register membership & RBAC metadata
+    AuthzAuditEvent,
+    Department,
+    InstitutionalMembership,
+    MembershipInvitation,
+    MembershipRoleAssignment,
+    Permission,
+    PlatformRoleAssignment,
+    Role,
+    RolePermission,
+)
 from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     AuthAuditEvent,
     User,

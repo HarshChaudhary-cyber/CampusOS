@@ -3,12 +3,13 @@
 import React, { useState } from "react";
 import { Search, X } from "lucide-react";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
-import { MODULE_REGISTRY } from "@/apps/registry";
+import { MODULE_REGISTRY, isModuleVisibleForPermissions } from "@/apps/registry";
 import { ModuleIcon } from "@/shell/Dock";
 
 interface AppLauncherProps {
   open: boolean;
   persona: DemoPersonaConfig;
+  effectivePermissions?: string[];
   onClose: () => void;
   onOpenModule: (moduleId: ModuleKey) => void;
 }
@@ -16,6 +17,7 @@ interface AppLauncherProps {
 export function AppLauncher({
   open,
   persona,
+  effectivePermissions = [],
   onClose,
   onOpenModule,
 }: AppLauncherProps) {
@@ -25,6 +27,7 @@ export function AppLauncher({
   const visibleModules = MODULE_REGISTRY.filter(
     (m) =>
       m.demoVisibleTo.includes(persona.id) &&
+      isModuleVisibleForPermissions(m, effectivePermissions) &&
       (m.title.toLowerCase().includes(query.toLowerCase()) ||
         m.category.toLowerCase().includes(query.toLowerCase()))
   );

@@ -9,6 +9,7 @@ export type WorkspaceId =
 
 export type ModuleKey =
   | "overview"
+  | "access"
   | "account"
   | "admissions"
   | "sis"
@@ -32,6 +33,7 @@ export interface ModuleManifest {
   description: string;
   implementedInFoundation: boolean;
   demoVisibleTo: DemoPersonaId[];
+  requiredPermissions?: string[];
 }
 
 export interface DesktopWindow {

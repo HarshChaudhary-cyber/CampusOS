@@ -3,12 +3,13 @@
 import React, { useEffect, useState } from "react";
 import { Search, X } from "lucide-react";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
-import { MODULE_REGISTRY } from "@/apps/registry";
+import { MODULE_REGISTRY, isModuleVisibleForPermissions } from "@/apps/registry";
 import { ModuleIcon } from "@/shell/Dock";
 
 interface UniversalSearchProps {
   open: boolean;
   persona: DemoPersonaConfig;
+  effectivePermissions?: string[];
   onClose: () => void;
   onOpenModule: (moduleId: ModuleKey) => void;
 }
@@ -16,6 +17,7 @@ interface UniversalSearchProps {
 export function UniversalSearch({
   open,
   persona,
+  effectivePermissions = [],
   onClose,
   onOpenModule,
 }: UniversalSearchProps) {
@@ -31,6 +33,7 @@ export function UniversalSearch({
   const matches = MODULE_REGISTRY.filter(
     (m) =>
       m.demoVisibleTo.includes(persona.id) &&
+      isModuleVisibleForPermissions(m, effectivePermissions) &&
       (m.title.toLowerCase().includes(query.toLowerCase()) ||
         m.workspace.toLowerCase().includes(query.toLowerCase()) ||
         m.description.toLowerCase().includes(query.toLowerCase()))

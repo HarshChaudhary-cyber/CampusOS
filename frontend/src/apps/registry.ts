@@ -9,7 +9,19 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     workspace: "General",
     category: "Workspace",
     description:
-      "Authenticated workspace overview showing layout previews and backend API readiness.",
+      "Authenticated workspace overview showing active institutional context and API readiness.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+  },
+  {
+    id: "access",
+    title: "Institutions & Access Control",
+    shortTitle: "Institutions",
+    routeSlug: "access",
+    workspace: "General",
+    category: "Workspace",
+    description:
+      "Switch active university memberships, accept invitations, and manage scoped RBAC roles.",
     implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
   },
@@ -35,6 +47,7 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     description: "Planned intake forms, document quarantine verification, and SIS promotion.",
     implementedInFoundation: false,
     demoVisibleTo: ["admin"],
+    requiredPermissions: ["institution.manage"],
   },
   {
     id: "sis",
@@ -46,6 +59,7 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     description: "Planned canonical student master profiles, progression, and status transitions.",
     implementedInFoundation: false,
     demoVisibleTo: ["admin", "faculty"],
+    requiredPermissions: ["department.view", "institution.manage"],
   },
   {
     id: "academics",
@@ -110,4 +124,17 @@ export function getModuleByKey(key: ModuleKey): ModuleManifest | undefined {
 
 export function getModuleBySlug(slug: string): ModuleManifest | undefined {
   return MODULE_REGISTRY.find((m) => m.routeSlug === slug);
+}
+
+/**
+ * Usability-only navigation visibility filter; backend enforces every permission independently.
+ */
+export function isModuleVisibleForPermissions(
+  mod: ModuleManifest,
+  effectivePermissions: string[]
+): boolean {
+  if (!mod.requiredPermissions || mod.requiredPermissions.length === 0) {
+    return true;
+  }
+  return mod.requiredPermissions.some((perm) => effectivePermissions.includes(perm));
 }

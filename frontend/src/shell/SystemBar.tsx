@@ -6,9 +6,10 @@ import {
   SlidersHorizontal,
   Layers,
   ShieldCheck,
+  Building2,
   LogOut,
 } from "lucide-react";
-import { AuthUserResponse } from "@/types/api";
+import { AuthUserResponse, UserMembershipSummary } from "@/types/api";
 import {
   DemoPersonaConfig,
   DemoPersonaId,
@@ -20,6 +21,8 @@ import { DEMO_PERSONAS, WORKSPACES } from "@/lib/demo-workspaces";
 
 interface SystemBarProps {
   user: AuthUserResponse | null;
+  memberships: UserMembershipSummary[];
+  onSelectInstitution: (membershipId: string) => void;
   persona: DemoPersonaConfig;
   onSelectPersona: (id: DemoPersonaId) => void;
   activeWorkspace: WorkspaceId;
@@ -33,6 +36,8 @@ interface SystemBarProps {
 
 export function SystemBar({
   user,
+  memberships,
+  onSelectInstitution,
   persona,
   onSelectPersona,
   activeWorkspace,
@@ -64,10 +69,27 @@ export function SystemBar({
               onClick={() => onOpenModule("account")}
               title={`${user.email} · Institutional membership: ${user.membership_status}`}
               aria-label={`Current signed-in user ${user.full_name}`}
-              className="hidden sm:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 hover:bg-emerald-500/30 cursor-pointer max-w-44 truncate"
+              className="hidden sm:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 hover:bg-emerald-500/30 cursor-pointer max-w-36 truncate"
             >
               <ShieldCheck className="w-3 h-3 shrink-0" aria-hidden="true" />
               <span className="truncate">{user.full_name}</span>
+            </button>
+          )}
+          {user && (
+            <button
+              type="button"
+              onClick={() => onOpenModule("access")}
+              aria-label="Current institutional context and role"
+              className="hidden md:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-[#2864E8]/25 text-blue-100 border border-blue-400/30 hover:bg-[#2864E8]/40 cursor-pointer max-w-52 truncate"
+            >
+              <Building2 className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {user.tenant_name
+                  ? `${user.tenant_name} · ${user.active_roles[0]?.role_key ?? "member"}`
+                  : user.membership_status === "none_selected"
+                    ? "Select Institution"
+                    : "No Institution"}
+              </span>
             </button>
           )}
         </div>
@@ -139,6 +161,34 @@ export function SystemBar({
       </button>
 
       <div className="flex items-center gap-2 shrink-0">
+        {memberships.length > 0 && (
+          <>
+            <label htmlFor="prod-institution-select" className="sr-only">
+              Select Active Institution
+            </label>
+            <select
+              id="prod-institution-select"
+              value={user?.active_membership_id ?? ""}
+              onChange={(e) => {
+                if (e.target.value) onSelectInstitution(e.target.value);
+              }}
+              aria-label="Select Active Institution"
+              className="hidden xl:block bg-white/10 text-white text-xs rounded-lg px-2 py-1 border border-white/15 cursor-pointer max-w-40"
+            >
+              <option value="" className="bg-[#10182B]">
+                Select institution...
+              </option>
+              {memberships
+                .filter((m) => m.status === "active")
+                .map((m) => (
+                  <option key={m.membership_id} value={m.membership_id} className="bg-[#10182B]">
+                    {m.tenant_name}
+                  </option>
+                ))}
+            </select>
+          </>
+        )}
+
         <label htmlFor="prod-persona-select" className="sr-only">
           Select Demonstration Workspace Layout
         </label>

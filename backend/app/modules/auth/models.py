@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -95,6 +96,12 @@ class UserSession(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_user_sessions_user_id", "user_id"),
         Index("ix_user_sessions_expires_at", "expires_at"),
+        ForeignKeyConstraint(
+            ["active_tenant_id", "active_membership_id"],
+            ["institutional_memberships.tenant_id", "institutional_memberships.id"],
+            name="fk_user_sessions_active_tenant_membership",
+            ondelete="SET NULL",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -102,6 +109,18 @@ class UserSession(Base, TimestampMixin):
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
+    )
+    active_tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    active_membership_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+    context_selected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     csrf_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)

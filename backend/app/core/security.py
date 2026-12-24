@@ -82,6 +82,11 @@ class UserIdentity:
     email: str
     roles: tuple[RoleBinding, ...]
     mfa_verified: bool = False
+    membership_id: UUID | None = None
+    membership_status: str = "none_assigned"
+    permissions: frozenset[str] = frozenset()
+    platform_roles: tuple[RoleKey, ...] = ()
+    platform_permissions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)

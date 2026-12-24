@@ -52,8 +52,9 @@ India's **Digital Personal Data Protection (DPDP) Act, 2023** and **DPDP Rules, 
 
 No real university pilot may run with live student data until **all** controls below are implemented and verified:
 - [x] **Foundational Identity & Session Security (`CAMPUSOS-006`)**: Global `users`, separated Argon2id `user_credentials`, server-side HMAC-SHA256 hashed `user_sessions` in `HttpOnly` cookies, CSRF header enforcement, session fixation/rotation on login & password change, and append-only `auth_audit_events` (`campusos_app` has `SELECT, INSERT` only).
-- [ ] PostgreSQL **RLS active and tested** on 100% of tenant-owned domain tables *(implemented & verified on foundational tenant tables in `CAMPUSOS-005R`; pending M1–M12 domain tables)*.
-- [ ] Automated **RBAC & Scope authorization test suite** passing across all implemented endpoints (`CAMPUSOS-007+`).
+- [x] **Institutional Membership & Scope-Aware RBAC Foundation (`CAMPUSOS-007`)**: `institutional_memberships`, single-use hashed `membership_invitations`, composite-FK `membership_role_assignments` (`INSTITUTION`, `DEPARTMENT`, `COURSE`, `SELF`), isolated `platform_role_assignments`, server-side `active_tenant_id`/`active_membership_id` binding with immediate suspension/revocation cleanup, and append-only `authz_audit_events` (`SELECT, INSERT` only for `campusos_app`), verified by live PostgreSQL RBAC/RLS security tests.
+- [ ] PostgreSQL **RLS active and tested** on 100% of domain module tables *(active & verified on `tenant_profiles`, `tenant_settings`, `departments`, `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, and `authz_audit_events`; pending `M1–M12` tables)*.
+- [ ] Automated **RBAC & Scope authorization coverage** across future `M1–M12` endpoints *(baseline RBAC/scope tests passing on foundation endpoints)*.
 - [ ] **MFA enforced** for `platform_super_admin`, `university_admin`, `registrar`, `exam_controller`, and `finance_staff` (`CAMPUSOS-007+`).
 - [ ] **OIDC/SSO provider integration** and transactional **email verification / password reset delivery** configured.
 - [ ] **Distributed rate limiting** (e.g., Redis/edge proxy) replacing the single-process in-memory limiter before multi-worker deployment.

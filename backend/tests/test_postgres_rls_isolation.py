@@ -81,7 +81,9 @@ async def live_db_pair() -> AsyncIterator[tuple[DatabaseManager, DatabaseManager
     )
     try:
         async with migrator_db.unscoped_session() as session:
-            await session.execute(text("TRUNCATE TABLE tenant_settings, tenant_profiles, tenants;"))
+            await session.execute(
+                text("TRUNCATE TABLE tenant_settings, tenant_profiles, tenants CASCADE;")
+            )
         yield migrator_db, app_db
     finally:
         await app_db.dispose()

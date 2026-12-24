@@ -1,0 +1,357 @@
+import uuid
+from dataclasses import dataclass
+
+from app.core.security import PermissionScope, RoleKey
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionDef:
+    id: uuid.UUID
+    code: str
+    scope_category: str  # "institutional" | "platform"
+    description: str
+
+
+@dataclass(frozen=True, slots=True)
+class RoleDef:
+    id: uuid.UUID
+    key: RoleKey
+    name: str
+    scope_category: str  # "institutional" | "platform"
+    max_scope: PermissionScope
+    description: str
+
+
+def _stable_uuid(kind: str, key: str) -> uuid.UUID:
+    return uuid.uuid5(uuid.NAMESPACE_DNS, f"campusos.in/{kind}/{key}")
+
+
+PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    # Institutional permissions
+    PermissionDef(
+        id=_stable_uuid("perm", "institution.view"),
+        code="institution.view",
+        scope_category="institutional",
+        description="View active university tenant profile and overview.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "institution.manage"),
+        code="institution.manage",
+        scope_category="institutional",
+        description="Manage institutional profile and tenant configuration settings.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "membership.view"),
+        code="membership.view",
+        scope_category="institutional",
+        description="List memberships and invitations within the active university.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "membership.invite"),
+        code="membership.invite",
+        scope_category="institutional",
+        description="Create and revoke single-use institutional membership invitations.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "membership.approve"),
+        code="membership.approve",
+        scope_category="institutional",
+        description="Approve pending memberships or reactivate suspended memberships.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "membership.revoke"),
+        code="membership.revoke",
+        scope_category="institutional",
+        description="Suspend or revoke active institutional memberships.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "role.view"),
+        code="role.view",
+        scope_category="institutional",
+        description="View available roles and active membership role assignments.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "role.assign"),
+        code="role.assign",
+        scope_category="institutional",
+        description="Assign or revoke scoped institutional role bindings.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "role.manage"),
+        code="role.manage",
+        scope_category="institutional",
+        description="Inspect role permission definitions and governance metadata.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "department.view"),
+        code="department.view",
+        scope_category="institutional",
+        description="View departments within authorized tenant/department scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "department.manage"),
+        code="department.manage",
+        scope_category="institutional",
+        description="Create or update departments within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "audit.view"),
+        code="audit.view",
+        scope_category="institutional",
+        description="Read tenant-scoped security and authorization audit events.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "course.resource.view"),
+        code="course.resource.view",
+        scope_category="institutional",
+        description="Foundation permission for course-scoped resources (M3/M4 anchor).",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student.self.view"),
+        code="student.self.view",
+        scope_category="institutional",
+        description=(
+            "Foundation permission for student self-owned institutional resources (M2 anchor)."
+        ),
+    ),
+    # Platform-only permissions (strictly isolated from institutional data)
+    PermissionDef(
+        id=_stable_uuid("perm", "platform.tenant.view"),
+        code="platform.tenant.view",
+        scope_category="platform",
+        description="List tenant registry metadata without accessing institutional PII.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "platform.tenant.manage"),
+        code="platform.tenant.manage",
+        scope_category="platform",
+        description="Provision or update university tenant lifecycle status.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "platform.role.assign"),
+        code="platform.role.assign",
+        scope_category="platform",
+        description="Assign or revoke platform-level super administrator bindings.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "platform.audit.view"),
+        code="platform.audit.view",
+        scope_category="platform",
+        description="View platform-level audit events (never private tenant records).",
+    ),
+)
+
+ROLE_CATALOG: tuple[RoleDef, ...] = (
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.PLATFORM_SUPER_ADMIN),
+        key=RoleKey.PLATFORM_SUPER_ADMIN,
+        name="Platform Super Administrator",
+        scope_category="platform",
+        max_scope=PermissionScope.PLATFORM,
+        description=(
+            "SaaS tenant registry and platform operations; zero default access to university data."
+        ),
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.UNIVERSITY_ADMIN),
+        key=RoleKey.UNIVERSITY_ADMIN,
+        name="University Administrator",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Institution-wide governance, memberships, role assignments, and settings.",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.REGISTRAR),
+        key=RoleKey.REGISTRAR,
+        name="Registrar / Academic Administrator",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description=(
+            "Institutional academic administration, membership onboarding, and audit oversight."
+        ),
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.DEPARTMENT_HEAD),
+        key=RoleKey.DEPARTMENT_HEAD,
+        name="Department Head",
+        scope_category="institutional",
+        max_scope=PermissionScope.DEPARTMENT,
+        description="Department-scoped management strictly bound to assigned department IDs.",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.FACULTY),
+        key=RoleKey.FACULTY,
+        name="Faculty Member",
+        scope_category="institutional",
+        max_scope=PermissionScope.COURSE,
+        description="Faculty access scoped to assigned courses or departments.",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.EXAM_CONTROLLER),
+        key=RoleKey.EXAM_CONTROLLER,
+        name="Examination Controller",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Institutional examination governance (future M5 module permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.FINANCE_STAFF),
+        key=RoleKey.FINANCE_STAFF,
+        name="Finance Officer",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Institutional finance governance (future M6 module permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.HR_STAFF),
+        key=RoleKey.HR_STAFF,
+        name="HR Officer",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Human resources governance (future M7 module permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.PLACEMENT_STAFF),
+        key=RoleKey.PLACEMENT_STAFF,
+        name="Placement Officer",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Career and placement coordination (future M9 module permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.STUDENT),
+        key=RoleKey.STUDENT,
+        name="Student",
+        scope_category="institutional",
+        max_scope=PermissionScope.SELF,
+        description="Student institutional membership strictly scoped to self-owned resources.",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.PARENT_GUARDIAN),
+        key=RoleKey.PARENT_GUARDIAN,
+        name="Parent / Guardian",
+        scope_category="institutional",
+        max_scope=PermissionScope.ASSIGNED,
+        description="Optional parent/guardian role scoped to assigned wards (future modules).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.LIBRARIAN),
+        key=RoleKey.LIBRARIAN,
+        name="Librarian",
+        scope_category="institutional",
+        max_scope=PermissionScope.CAMPUS,
+        description="Library operations role (future M8 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.HOSTEL_WARDEN),
+        key=RoleKey.HOSTEL_WARDEN,
+        name="Hostel Warden",
+        scope_category="institutional",
+        max_scope=PermissionScope.CAMPUS,
+        description="Hostel administration role (future M8 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.TRANSPORT_ADMIN),
+        key=RoleKey.TRANSPORT_ADMIN,
+        name="Transport Administrator",
+        scope_category="institutional",
+        max_scope=PermissionScope.CAMPUS,
+        description="Campus transport role (future M8 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.LAB_MANAGER),
+        key=RoleKey.LAB_MANAGER,
+        name="Laboratory Manager",
+        scope_category="institutional",
+        max_scope=PermissionScope.DEPARTMENT,
+        description="Laboratory equipment and booking role (future M8 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.RESEARCH_COORDINATOR),
+        key=RoleKey.RESEARCH_COORDINATOR,
+        name="Research Coordinator",
+        scope_category="institutional",
+        max_scope=PermissionScope.INSTITUTION,
+        description="Research and IP administration role (future M11 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.STUDENT_SUPPORT_STAFF),
+        key=RoleKey.STUDENT_SUPPORT_STAFF,
+        name="Student Support Staff",
+        scope_category="institutional",
+        max_scope=PermissionScope.CAMPUS,
+        description="Student helpdesk and welfare support role (future M10 permissions).",
+    ),
+    RoleDef(
+        id=_stable_uuid("role", RoleKey.MAINTENANCE_STAFF),
+        key=RoleKey.MAINTENANCE_STAFF,
+        name="Maintenance Staff",
+        scope_category="institutional",
+        max_scope=PermissionScope.ASSIGNED,
+        description="Campus maintenance work-order role (future M8 permissions).",
+    ),
+)
+
+# Explicit least-privilege mappings for CampusOS-007 foundation permissions.
+# Module-specific business permissions (admissions, marks, fees, HR, etc.) are deferred.
+ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.PLATFORM_SUPER_ADMIN: (
+        "platform.tenant.view",
+        "platform.tenant.manage",
+        "platform.role.assign",
+        "platform.audit.view",
+        "role.view",
+    ),
+    RoleKey.UNIVERSITY_ADMIN: (
+        "institution.view",
+        "institution.manage",
+        "membership.view",
+        "membership.invite",
+        "membership.approve",
+        "membership.revoke",
+        "role.view",
+        "role.assign",
+        "role.manage",
+        "department.view",
+        "department.manage",
+        "audit.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "institution.view",
+        "membership.view",
+        "membership.invite",
+        "membership.approve",
+        "role.view",
+        "department.view",
+        "audit.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "institution.view",
+        "membership.view",
+        "role.view",
+        "department.view",
+        "department.manage",
+        "course.resource.view",
+    ),
+    RoleKey.FACULTY: (
+        "institution.view",
+        "department.view",
+        "course.resource.view",
+    ),
+    RoleKey.EXAM_CONTROLLER: ("institution.view", "department.view"),
+    RoleKey.FINANCE_STAFF: ("institution.view", "department.view"),
+    RoleKey.HR_STAFF: ("institution.view", "department.view"),
+    RoleKey.PLACEMENT_STAFF: ("institution.view", "department.view"),
+    RoleKey.STUDENT: ("institution.view", "student.self.view"),
+    RoleKey.PARENT_GUARDIAN: ("institution.view",),
+    RoleKey.LIBRARIAN: ("institution.view",),
+    RoleKey.HOSTEL_WARDEN: ("institution.view",),
+    RoleKey.TRANSPORT_ADMIN: ("institution.view",),
+    RoleKey.LAB_MANAGER: ("institution.view", "department.view"),
+    RoleKey.RESEARCH_COORDINATOR: ("institution.view", "department.view"),
+    RoleKey.STUDENT_SUPPORT_STAFF: ("institution.view",),
+    RoleKey.MAINTENANCE_STAFF: ("institution.view",),
+}
+
+PERM_BY_CODE: dict[str, PermissionDef] = {p.code: p for p in PERMISSION_CATALOG}
+ROLE_BY_KEY: dict[RoleKey, RoleDef] = {r.key: r for r in ROLE_CATALOG}

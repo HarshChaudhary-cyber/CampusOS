@@ -81,6 +81,8 @@ class AuthenticatedSessionContext:
     identity: UserIdentity
     user: User
     session: UserSession
+    tenant_slug: str | None = None
+    tenant_name: str | None = None
 
 
 async def require_authenticated_session(
@@ -92,12 +94,19 @@ async def require_authenticated_session(
 
     async with db_manager.unscoped_session() as db_session:
         service = AuthService(db_session, settings)
-        identity, user, user_session = await service.authenticate_session_token(raw_token)
-        # Detach values cleanly after transaction commits last_seen_at
+        (
+            identity,
+            user,
+            user_session,
+            tenant_slug,
+            tenant_name,
+        ) = await service.authenticate_session_token(raw_token)
         return AuthenticatedSessionContext(
             identity=identity,
             user=user,
             session=user_session,
+            tenant_slug=tenant_slug,
+            tenant_name=tenant_name,
         )
 
 

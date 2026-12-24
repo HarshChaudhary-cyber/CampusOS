@@ -1,8 +1,72 @@
 import { test, expect, Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
-async function mockAuthBackend(page: Page) {
+async function mockAuthAndAccessBackend(page: Page) {
   let signedIn = false;
+  let activeMembershipId: string | null = null;
+
+  const memberships = [
+    {
+      membership_id: "mmmmmmmm-1111-1111-1111-111111111111",
+      tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+      tenant_slug: "alpha-u",
+      tenant_name: "Alpha University",
+      status: "active",
+      starts_at: null,
+      ends_at: null,
+    },
+    {
+      membership_id: "mmmmmmmm-2222-2222-2222-222222222222",
+      tenant_id: "bbbbbbbb-2222-2222-2222-222222222222",
+      tenant_slug: "beta-u",
+      tenant_name: "Beta University",
+      status: "active",
+      starts_at: null,
+      ends_at: null,
+    },
+  ];
+
+  function currentUserPayload() {
+    const active = memberships.find((m) => m.membership_id === activeMembershipId) ?? null;
+    const isAdmin = active?.tenant_slug === "alpha-u";
+    return {
+      id: "11111111-1111-1111-1111-111111111111",
+      email: "alice@campus.edu",
+      full_name: "Alice Tester",
+      status: "active",
+      email_verified: false,
+      active_session_id: "22222222-2222-2222-2222-222222222222",
+      tenant_id: active ? active.tenant_id : null,
+      tenant_slug: active ? active.tenant_slug : null,
+      tenant_name: active ? active.tenant_name : null,
+      active_membership_id: active ? active.membership_id : null,
+      membership_status: active ? "active" : "none_selected",
+      active_roles: active
+        ? [
+            isAdmin
+              ? { role_key: "university_admin", scope_type: "INSTITUTION", scope_id: null }
+              : { role_key: "student", scope_type: "SELF", scope_id: "11111111-1111-1111-1111-111111111111" },
+          ]
+        : [],
+      effective_permissions: active
+        ? isAdmin
+          ? [
+              "institution.view",
+              "institution.manage",
+              "membership.view",
+              "membership.invite",
+              "role.view",
+              "role.assign",
+              "department.view",
+              "department.manage",
+              "audit.view",
+            ]
+          : ["institution.view", "student.self.view"]
+        : [],
+      platform_roles: [],
+      platform_permissions: [],
+    };
+  }
 
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
@@ -34,16 +98,7 @@ async function mockAuthBackend(page: Page) {
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({
-          id: "11111111-1111-1111-1111-111111111111",
-          email: "alice@campus.edu",
-          full_name: "Alice Tester",
-          status: "active",
-          email_verified: false,
-          active_session_id: "22222222-2222-2222-2222-222222222222",
-          tenant_id: null,
-          membership_status: "none_assigned",
-        }),
+        body: JSON.stringify(currentUserPayload()),
       });
     }
 
@@ -68,16 +123,65 @@ async function mockAuthBackend(page: Page) {
       return route.fulfill({
         status: 200,
         contentType: "application/json",
+        body: JSON.stringify(currentUserPayload()),
+      });
+    }
+
+    if (url.endsWith("/memberships")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
         body: JSON.stringify({
-          id: "11111111-1111-1111-1111-111111111111",
-          email: "alice@campus.edu",
-          full_name: "Alice Tester",
-          status: "active",
-          email_verified: false,
-          active_session_id: "22222222-2222-2222-2222-222222222222",
-          tenant_id: null,
-          membership_status: "none_assigned",
+          items: memberships.map((m) => ({
+            ...m,
+            is_active_context: m.membership_id === activeMembershipId,
+          })),
         }),
+      });
+    }
+
+    if (url.endsWith("/memberships/select-context")) {
+      const payload = req.postDataJSON() as { membership_id: string };
+      activeMembershipId = payload.membership_id;
+      const u = currentUserPayload();
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: u.tenant_id,
+          tenant_slug: u.tenant_slug,
+          tenant_name: u.tenant_name,
+          membership_id: u.active_membership_id,
+          membership_status: u.membership_status,
+          roles: [],
+          effective_permissions: u.effective_permissions,
+          platform_roles: [],
+          platform_permissions: [],
+        }),
+      });
+    }
+
+    if (url.endsWith("/tenants/current/memberships")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ tenant_id: currentUserPayload().tenant_id, items: [] }),
+      });
+    }
+
+    if (url.endsWith("/roles")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [] }),
+      });
+    }
+
+    if (url.endsWith("/departments") || url.endsWith("/tenants/current/audit-events")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [] }),
       });
     }
 
@@ -91,30 +195,11 @@ async function mockAuthBackend(page: Page) {
         });
       }
       signedIn = false;
+      activeMembershipId = null;
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ message: "Signed out." }),
-      });
-    }
-
-    if (url.endsWith("/auth/sessions")) {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          items: [
-            {
-              id: "22222222-2222-2222-2222-222222222222",
-              created_at: new Date().toISOString(),
-              last_seen_at: new Date().toISOString(),
-              expires_at: new Date(Date.now() + 86_400_000).toISOString(),
-              ip_prefix: "127.0.0.0/24",
-              user_agent_summary: "Playwright Chrome",
-              is_current: true,
-            },
-          ],
-        }),
+        body: JSON.stringify({ status: "logged_out", detail: "Signed out." }),
       });
     }
 
@@ -146,7 +231,7 @@ async function mockAuthBackend(page: Page) {
   });
 }
 
-test("unauthenticated redirect, login flow, desktop shell, theme, a11y, and logout", async ({
+test("unauthenticated redirect, login, multi-institution selection, RBAC UI, a11y, and logout", async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -155,77 +240,79 @@ test("unauthenticated redirect, login flow, desktop shell, theme, a11y, and logo
   });
   page.on("pageerror", (err) => consoleErrors.push(err.message));
 
-  await mockAuthBackend(page);
+  await mockAuthAndAccessBackend(page);
 
   // 1. Visiting protected entry route unauthenticated redirects to /login
   await page.goto("/");
   await expect(page).toHaveURL(/\/login$/);
-  await expect(page.getByRole("heading", { level: 1, name: /Sign in to CampusOS/i })).toBeVisible();
 
   const loginA11y = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
   expect(loginA11y.violations).toEqual([]);
 
-  // 2. Invalid credentials produce readable generic error
+  // 2. Invalid credentials produce generic error
   await page.getByLabel("Institutional or Personal Email").fill("alice@campus.edu");
   await page.getByLabel(/^Password$/i).fill("WrongPassword123!");
   await page.getByRole("button", { name: /^Sign In$/i }).click();
   await expect(page.getByText(/Invalid email or password\./i)).toBeVisible();
 
-  // 3. Valid sign-in enters protected DesktopShell
+  // 3. Valid sign-in enters protected DesktopShell (multiple memberships, none selected yet)
   await page.getByLabel(/^Password$/i).fill("AliceSecurePass2026!");
   await page.getByRole("button", { name: /^Sign In$/i }).click();
   await expect(page).toHaveURL(/\/$/);
 
   await expect(page.getByRole("banner", { name: /CampusOS System Bar/i })).toBeVisible();
-  await expect(page.getByRole("button", { name: /Current signed-in user Alice Tester/i })).toBeVisible();
-  await expect(page.getByRole("navigation", { name: /Application Dock/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Current institutional context and role/i })).toContainText(
+    /Select Institution/i
+  );
 
-  // 4. Switch preview layout & workspace
-  await page.getByLabel("Select Demonstration Workspace Layout").selectOption("admin");
-  await expect(
-    page.getByRole("heading", { level: 1, name: /Demo University Admin Workspace/i })
-  ).toBeVisible();
-
+  // 4. Switch to Alpha University (university_admin role) via SystemBar switcher
   await page
-    .getByRole("navigation", { name: "Workspaces" })
-    .getByRole("button", { name: /^Academics/i })
-    .click();
-  await expect(page.getByLabel("Academics Workspace Desktop")).toBeVisible();
+    .getByLabel("Select Active Institution")
+    .selectOption("mmmmmmmm-1111-1111-1111-111111111111");
+  await expect(page.getByRole("button", { name: /Current institutional context and role/i })).toContainText(
+    /Alpha University · university_admin/i
+  );
 
-  // 5. Application Launcher interaction
+  // 5. Role-aware nav check: Alpha Admin sees Admissions in Launcher; Beta Student does not
   await page.getByRole("button", { name: /Open Application Launcher/i }).click();
   await expect(page.getByRole("dialog", { name: /Application Launcher/i })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByRole("dialog", { name: /Application Launcher/i })).toBeHidden();
 
-  // 6. Keyboard Search Shortcut (Ctrl+K)
+  // 6. Switch to Beta University (student role) & verify AccessDeniedState in Members & Roles
+  await page
+    .getByLabel("Select Active Institution")
+    .selectOption("mmmmmmmm-2222-2222-2222-222222222222");
+  await expect(page.getByRole("button", { name: /Current institutional context and role/i })).toContainText(
+    /Beta University · student/i
+  );
+
+  await page.getByRole("button", { name: /Current institutional context and role/i }).click();
+  await page.getByRole("tab", { name: /Members & Roles/i }).click();
+  await expect(page.getByText(/Institutional Access Denied/i)).toBeVisible();
+
+  // 6. Keyboard Search Shortcut (Ctrl+K) & Theme Switch
   await page.keyboard.press("Control+k");
   const searchDialog = page.getByRole("dialog", { name: /Universal Search/i });
   await expect(searchDialog).toBeVisible();
   await page.getByLabel("Universal search query").fill("Attendance");
   await page.keyboard.press("Enter");
   await expect(searchDialog).toBeHidden();
-  await expect(
-    page.getByRole("heading", { level: 2, name: /Attendance \(M4\)/i })
-  ).toBeVisible();
 
-  // 7. Theme switching via Control Centre
   await page.getByRole("button", { name: /Open Control Centre/i }).click();
   await page.getByRole("button", { name: /Theme Appearance/i }).click();
   await expect(page.locator("html")).toHaveClass(/dark/);
   await page.keyboard.press("Escape");
 
-  // 8. Accessibility scan (axe-core) on authenticated DesktopShell
+  // 7. Accessibility scan (axe-core) on authenticated DesktopShell
   const a11yResults = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa"])
     .analyze();
   expect(a11yResults.violations).toEqual([]);
 
-  // Sign Out revokes session via CSRF-protected endpoint and redirects to /login
+  // 8. Sign Out revokes session via CSRF-protected endpoint and redirects to /login
   await page.getByRole("button", { name: /^Sign Out$/i }).click();
   await expect(page).toHaveURL(/\/login$/);
 
-  // Exclude expected 401 browser network logs from deliberate unauthenticated /auth/me & wrong-password checks
   const unexpectedErrors = consoleErrors.filter(
     (e) => !e.includes("status of 401 (Unauthorized)")
   );

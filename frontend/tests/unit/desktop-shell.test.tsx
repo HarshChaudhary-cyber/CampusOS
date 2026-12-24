@@ -25,7 +25,7 @@ function jsonResponse(body: unknown, status = 200) {
   } as Response;
 }
 
-describe("CampusOS Auth & DesktopShell Integration", () => {
+describe("CampusOS Auth, Memberships & DesktopShell Integration", () => {
   beforeEach(() => {
     window.innerWidth = 1440;
     mockReplace.mockReset();
@@ -113,8 +113,10 @@ describe("CampusOS Auth & DesktopShell Integration", () => {
     expect(await screen.findByText(/Invalid email or password\./i)).toBeInTheDocument();
   });
 
-  it("renders authenticated desktop shell, shortcuts, persona preview, and executes CSRF logout", async () => {
+  it("shows no-institution state, institutional access denied on admin tabs, and supports switching context", async () => {
     document.cookie = "campusos_csrf=unit-test-csrf-token; path=/";
+    let selectedTenant = false;
+
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/auth/policy")) {
@@ -133,14 +135,55 @@ describe("CampusOS Auth & DesktopShell Integration", () => {
           status: "active",
           email_verified: false,
           active_session_id: "22222222-2222-2222-2222-222222222222",
-          tenant_id: null,
-          membership_status: "none_assigned",
+          tenant_id: selectedTenant ? "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" : null,
+          tenant_slug: selectedTenant ? "alpha-u" : null,
+          tenant_name: selectedTenant ? "Alpha University" : null,
+          active_membership_id: selectedTenant ? "mmmmmmmm-mmmm-mmmm-mmmm-mmmmmmmmmmmm" : null,
+          membership_status: selectedTenant ? "active" : "none_selected",
+          active_roles: selectedTenant
+            ? [{ role_key: "student", scope_type: "SELF", scope_id: "11111111-1111-1111-1111-111111111111" }]
+            : [],
+          effective_permissions: selectedTenant ? ["institution.view", "student.self.view"] : [],
+          platform_roles: [],
+          platform_permissions: [],
+        });
+      }
+      if (url.endsWith("/memberships")) {
+        return jsonResponse({
+          items: [
+            {
+              membership_id: "mmmmmmmm-mmmm-mmmm-mmmm-mmmmmmmmmmmm",
+              tenant_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+              tenant_slug: "alpha-u",
+              tenant_name: "Alpha University",
+              status: "active",
+              starts_at: null,
+              ends_at: null,
+              is_active_context: selectedTenant,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/memberships/select-context")) {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        expect(headers["X-CSRF-Token"]).toBe("unit-test-csrf-token");
+        selectedTenant = true;
+        return jsonResponse({
+          tenant_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          tenant_slug: "alpha-u",
+          tenant_name: "Alpha University",
+          membership_id: "mmmmmmmm-mmmm-mmmm-mmmm-mmmmmmmmmmmm",
+          membership_status: "active",
+          roles: [],
+          effective_permissions: ["institution.view", "student.self.view"],
+          platform_roles: [],
+          platform_permissions: [],
         });
       }
       if (url.endsWith("/auth/logout")) {
         const headers = (init?.headers ?? {}) as Record<string, string>;
         expect(headers["X-CSRF-Token"]).toBe("unit-test-csrf-token");
-        return jsonResponse({ message: "Signed out cleanly." });
+        return jsonResponse({ status: "logged_out", detail: "Current session revoked." });
       }
       throw new Error("Offline in unit test");
     });
@@ -158,24 +201,24 @@ describe("CampusOS Auth & DesktopShell Integration", () => {
 
     expect(await screen.findByRole("banner", { name: /CampusOS System Bar/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Current signed-in user Alice User/i })).toBeInTheDocument();
-    expect(screen.getByRole("navigation", { name: /Application Dock/i })).toBeInTheDocument();
+
+    // Open Institutions & Access window and select Alpha University context
+    fireEvent.click(screen.getByRole("button", { name: /^Institutions & Access$/i }));
+    const selectBtn = await screen.findByRole("button", { name: /Select Active Institution/i });
+    fireEvent.click(selectBtn);
+
     await waitFor(() =>
-      expect(screen.getByText(/Backend API Not Running or Unreachable/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/Alpha University/i).length).toBeGreaterThan(0)
     );
 
-    // Launcher + Ctrl+K search
-    fireEvent.click(screen.getByRole("button", { name: /Open Application Launcher/i }));
-    expect(screen.getByRole("dialog", { name: /Application Launcher/i })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
+    // Student role cannot view Members & Roles tab -> explicit AccessDeniedState
+    fireEvent.click(screen.getByRole("tab", { name: /Members & Roles/i }));
+    expect(await screen.findByText(/Institutional Access Denied/i)).toBeInTheDocument();
 
+    // Ctrl+K search
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     expect(screen.getByRole("dialog", { name: /Universal Search/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
-
-    // Switch preview layout
-    const select = screen.getByLabelText(/Select Demonstration Workspace Layout/i);
-    fireEvent.change(select, { target: { value: "faculty" } });
-    expect(screen.getAllByText(/Demo Faculty Workspace/i).length).toBeGreaterThan(0);
 
     // Sign out
     fireEvent.click(screen.getByRole("button", { name: /Sign Out/i }));

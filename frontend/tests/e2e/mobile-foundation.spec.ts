@@ -1,10 +1,11 @@
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
-test("mobile shell redirects when unauthenticated, signs in cleanly, navigates, and signs out", async ({
+test("mobile shell enforces auth, renders institutional selector, navigates, and signs out", async ({
   page,
 }) => {
   let signedIn = false;
+  let activeMembershipId: string | null = null;
 
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
@@ -39,8 +40,55 @@ test("mobile shell redirects when unauthenticated, signs in cleanly, navigates, 
           status: "active",
           email_verified: false,
           active_session_id: "22222222-2222-2222-2222-222222222222",
-          tenant_id: null,
-          membership_status: "none_assigned",
+          tenant_id: activeMembershipId ? "aaaaaaaa-1111-1111-1111-111111111111" : null,
+          tenant_slug: activeMembershipId ? "alpha-u" : null,
+          tenant_name: activeMembershipId ? "Alpha University" : null,
+          active_membership_id: activeMembershipId,
+          membership_status: activeMembershipId ? "active" : "none_selected",
+          active_roles: activeMembershipId
+            ? [{ role_key: "student", scope_type: "SELF", scope_id: "11111111-1111-1111-1111-111111111111" }]
+            : [],
+          effective_permissions: activeMembershipId ? ["institution.view", "student.self.view"] : [],
+          platform_roles: [],
+          platform_permissions: [],
+        }),
+      });
+    }
+    if (url.endsWith("/memberships")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: [
+            {
+              membership_id: "mmmmmmmm-1111-1111-1111-111111111111",
+              tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+              tenant_slug: "alpha-u",
+              tenant_name: "Alpha University",
+              status: "active",
+              starts_at: null,
+              ends_at: null,
+              is_active_context: activeMembershipId !== null,
+            },
+          ],
+        }),
+      });
+    }
+    if (url.endsWith("/memberships/select-context")) {
+      activeMembershipId = "mmmmmmmm-1111-1111-1111-111111111111";
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          tenant_id: "aaaaaaaa-1111-1111-1111-111111111111",
+          tenant_slug: "alpha-u",
+          tenant_name: "Alpha University",
+          membership_id: activeMembershipId,
+          membership_status: "active",
+          roles: [],
+          effective_permissions: ["institution.view", "student.self.view"],
+          platform_roles: [],
+          platform_permissions: [],
         }),
       });
     }
@@ -65,16 +113,24 @@ test("mobile shell redirects when unauthenticated, signs in cleanly, navigates, 
           email_verified: false,
           active_session_id: "22222222-2222-2222-2222-222222222222",
           tenant_id: null,
-          membership_status: "none_assigned",
+          tenant_slug: null,
+          tenant_name: null,
+          active_membership_id: null,
+          membership_status: "none_selected",
+          active_roles: [],
+          effective_permissions: [],
+          platform_roles: [],
+          platform_permissions: [],
         }),
       });
     }
     if (url.endsWith("/auth/logout")) {
       signedIn = false;
+      activeMembershipId = null;
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ message: "Signed out." }),
+        body: JSON.stringify({ status: "logged_out", detail: "Signed out." }),
       });
     }
     if (url.endsWith("/health") || url.endsWith("/ready")) {
@@ -97,6 +153,11 @@ test("mobile shell redirects when unauthenticated, signs in cleanly, navigates, 
 
   await expect(page.getByRole("navigation", { name: /Mobile Navigation/i })).toBeVisible();
   await expect(page.getByText("CampusOS Mobile")).toBeVisible();
+
+  await page
+    .getByLabel("Select Active Institution")
+    .selectOption("mmmmmmmm-1111-1111-1111-111111111111");
+  await expect(page.getByText(/Alpha University \(student\)/i)).toBeVisible();
 
   // Navigate to Modules tab and open Academics module
   await page.getByRole("button", { name: /^Modules$/i }).click();

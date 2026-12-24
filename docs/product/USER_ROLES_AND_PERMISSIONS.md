@@ -132,3 +132,13 @@ The following operations require elevated controls beyond basic role checks:
 | **Admin Reading Counseling Notes** | `university_admin` (`INSTITUTION`) | `GET /api/v1/support/counseling/{case_id}` | **DENY (`403`)** — Confidential counseling partition permits assigned `counselor` sub-role only. |
 | **Platform Admin Viewing Student PII** | `platform_super_admin` (`PLATFORM`) without grant | `GET /api/v1/students/{id}` on Tenant A | **DENY (`403`)** — Zero default tenant data access; requires active tenant-approved `SupportAccessGrant`. |
 | **Cross-Tenant ID Forgery** | `registrar` (`Tenant A`) | `GET /api/v1/students/{tenant_b_student_id}` | **DENY / NOT FOUND (`404`)** — Tenant context bound to Tenant A session + PostgreSQL RLS filters out Tenant B rows. |
+
+---
+
+## 8. Implemented Foundation RBAC Model (`CAMPUSOS-007`)
+
+CAMPUSOS-007 implements the foundational membership, scope, and authorization engine in [catalog.py](../../backend/app/modules/access/catalog.py), [models.py](../../backend/app/modules/access/models.py), and [evaluator.py](../../backend/app/modules/access/evaluator.py):
+
+- **Seeded Baseline Catalog (`roles`, `permissions`, `role_permissions`)**: Seeds all 18 canonical roles (`platform_super_admin` under `PLATFORM`; 17 institutional roles) and baseline foundation permissions (`institution.view`, `institution.manage`, `membership.view`, `membership.invite`, `membership.approve`, `membership.revoke`, `role.view`, `role.assign`, `role.manage`, `department.view`, `department.manage`, `audit.view`, `course.resource.view`, `student.self.view`, `platform.tenant.view`, `platform.tenant.manage`, `platform.role.assign`, `platform.audit.view`). Runtime DB role `campusos_app` receives `SELECT`-only access on these catalog tables.
+- **Institutional vs. Platform Separation**: University roles bind exclusively to `(tenant_id, membership_id)` via `membership_role_assignments` (`INSTITUTION`, `DEPARTMENT`, `COURSE`, `SELF` scopes), whereas `platform_role_assignments` stays strictly non-tenant (`PLATFORM` only).
+- **Deferred Module Permissions**: Domain permissions for Admissions, SIS, Attendance, Exams & Results, Finance, HR, Facilities, Placement, Support, Research, and Communications remain intentionally deferred to `CAMPUSOS-008+` when their respective business modules are implemented.

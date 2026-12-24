@@ -140,28 +140,21 @@ Automated CI integration tests running against real PostgreSQL (and PgBouncer in
 
 ## 9. Implementation Status, Security Limitations & Decisions Requiring Approval
 
-### Current Implementation & Live Verification Status (`CAMPUSOS-005R` — **PASSED**)
+### Current Implementation & Live Verification Status (`CAMPUSOS-005R` + `006` + `007`)
 - **Live Database Verified**: `PostgreSQL 16.16` (`postgres:16-alpine` via `docker-compose.yml`, persistent volume `campusos_pgdata`).
 - **Role & Privilege Audit (`campusos` & `campusos_test`)**:
-  - `campusos_migrator`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns `campusos`, `campusos_test`, and migrated tables.
-  - `campusos_app`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns **no** tables; verified via `information_schema.role_table_grants` to hold **zero** privileges on `alembic_version`, `SELECT`-only on `tenants`, and `SELECT/INSERT/UPDATE/DELETE` on `tenant_profiles` and `tenant_settings`.
-  - *Defect Fixed During Verification*: Removed overly broad `ALTER DEFAULT PRIVILEGES ... ON TABLES TO campusos_app` from `01-init-roles-and-dbs.sh` and added explicit `REVOKE ALL` on `alembic_version` and `tenants` before `GRANT SELECT ON TABLE tenants` in migration `20261224_0002`.
+  - `campusos_migrator`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns `campusos`, `campusos_test`, and migrated tables; blocked by `FORCE ROW LEVEL SECURITY` on runtime queries without policy access.
+  - `campusos_app`: `rolsuper = f`, `rolbypassrls = f`, `rolcreatedb = f`, `rolcreaterole = f`; owns **no** tables; verified via `information_schema.role_table_grants` to hold **zero** privileges on `alembic_version`, `SELECT`-only on `tenants`, `roles`, `permissions`, `role_permissions`, `SELECT/INSERT`-only on `auth_audit_events` & `authz_audit_events`, and least-privilege DML on `tenant_profiles`, `tenant_settings`, `departments`, `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, and `platform_role_assignments`.
 - **Migration & RLS Verification (`campusos_test`)**:
-  - Alembic reversibility verified: `upgrade head` (`20261224_0002`) → `downgrade base` → `upgrade head` (`20261224_0002`).
-  - `pg_tables` & `pg_class` confirmed `rowsecurity = t` and `relforcerowsecurity = t` on `tenant_profiles` and `tenant_settings`.
-  - `pg_policies` confirmed `PERMISSIVE` role gate (`CURRENT_USER = 'campusos_app'`) paired with `RESTRICTIVE` tenant isolation (`tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`).
-- **Live PostgreSQL Security Suite (`pytest -m postgres`)**:
-  - Executed against live PostgreSQL as `campusos_app` (`pool_size=1`, `max_overflow=0`): verified Tenant A/B isolation across `SELECT`/`UPDATE`/`DELETE`, missing/invalid tenant fail-closed behavior, pooled connection reuse & rollback cleanup, `NOBYPASSRLS` & non-ownership assertions, `campusos_migrator` zero-row `SELECT` under `FORCE RLS`, inability to `DISABLE ROW LEVEL SECURITY`, and cross-tenant composite FK rejection.
+  - Alembic reversibility verified across `20261223_0001` through `20261224_0004` (`upgrade head` -> `downgrade base` -> `upgrade head`).
+  - `pg_policies` enforces `PERMISSIVE` role gates (`current_user = 'campusos_app'`) paired with `RESTRICTIVE` fail-closed policies (`FORCE ROW LEVEL SECURITY`).
+  - Self-discovery (`app.current_user_id`) and single-use invitation lookup (`app.invitation_token_hash`) remain read-only (`FOR SELECT` only), while every write (`INSERT`/`UPDATE`/`DELETE`) on `institutional_memberships`, `membership_invitations`, `membership_role_assignments`, and `departments` strictly requires `tenant_id = app.current_tenant_id`.
+  - Composite foreign keys `fk_mra_tenant_membership` (`(tenant_id, membership_id) -> institutional_memberships(tenant_id, id)`) and `fk_user_sessions_active_tenant_membership` (`(active_tenant_id, active_membership_id) -> institutional_memberships(tenant_id, id)`) prevent cross-tenant role and session bindings in PostgreSQL.
 
 ### Known Security Limitations (Non-Compliance Disclaimer)
-- Live PostgreSQL verification covers the foundational `tenants`, `tenant_profiles`, and `tenant_settings` schema; future business modules (`M1–M12`) must each enforce composite `(tenant_id, id)` keys, RLS policies, and CI isolation tests.
+- Live PostgreSQL RLS verification covers the foundational tenant, identity, membership, and RBAC schema; future business modules (`M1–M12`) must each enforce composite `(tenant_id, id)` keys, RLS policies, and CI isolation tests.
 - `campusos_migrator` owns tables to execute DDL and could alter RLS if compromised; runtime environments must never hold `MIGRATION_DATABASE_URL` credentials (enforced by `Settings.validate_role_separation`).
-- Live PgBouncer transaction pooling (`statement_cache_size=0` configured) and full user authentication (`Argon2id`/`OIDC`/`MFA`) are not yet tested/implemented; this verification does **not** certify production security or regulatory compliance.
-
-### Known Security Limitations
-- Only `tenant_profiles` and `tenant_settings` exist so far; future domain tables (`M1–M12`) must each include composite `(tenant_id, id)` keys, RLS policies, and CI schema-audit coverage.
-- Full user authentication (`OIDC`, `Argon2id` login, `HttpOnly` rotating sessions, `MFA`) is not yet active; `require_verified_tenant_context` currently fails closed with `401`.
-- Production PgBouncer transaction pooling (`statement_cache_size=0`) is configured in SQLAlchemy connect args but not yet load-tested behind a live PgBouncer container.
+- OIDC/SSO callbacks, privileged-role TOTP MFA, JIT `SupportAccessGrant` workflows, and live PgBouncer load testing are not yet implemented; this verification does **not** certify production security or regulatory compliance.
 
 ### Decisions Requiring Approval
 - **Approval Needed (`ADR-005`)**: Confirm **Shared Schema + PostgreSQL RLS** as the launch multi-tenancy model, with optional single-tenant database deployment reserved only for future enterprise contracts willing to fund dedicated infrastructure.

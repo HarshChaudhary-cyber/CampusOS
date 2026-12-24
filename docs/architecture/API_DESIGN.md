@@ -85,14 +85,26 @@ Implemented in `CAMPUSOS-006` (global identity + server-side sessions):
 | `POST /auth/sso/{provider}/callback` | Google Workspace / Microsoft Entra OIDC login callback | **Planned (`CAMPUSOS-007+`)** · Public (state/nonce/PKCE verified) |
 | `POST /auth/mfa/verify` | Verify TOTP MFA step for privileged institutional roles | **Planned (`CAMPUSOS-007+`)** · Pending MFA session |
 
-### 4.2 Tenants, Roles & Support (`/api/v1/tenants`, `/api/v1/admin`)
-| Method & Path | Purpose | Expected Permissions |
+### 4.2 Memberships, Roles, Context & Departments (`CAMPUSOS-007`)
+| Method & Path | Purpose | Status & Permissions |
 | :--- | :--- | :--- |
-| `POST /tenants` | Provision new university tenant | `platform_super_admin` (`PLATFORM`) |
-| `GET /tenants/current/branding` | Fetch tenant crest, theme defaults, domain config | Public/Tenant |
-| `POST /admin/role-assignments` | Assign role + scope to user (MFA + no upward privilege escalation) | `university_admin` (`INSTITUTION`/`CAMPUS`) |
-| `POST /admin/support-grants` | Approve time-bounded JIT support access for platform ops | `university_admin` (`INSTITUTION`) |
-| `GET /admin/audit-logs` | Query immutable tenant audit logs | `university_admin`, `registrar` (scoped) |
+| `GET /memberships` | List authenticated user's institutional memberships (RLS `user_id` self-scoped) | **Implemented** · Authenticated |
+| `GET /memberships/context` | Return current server-verified active tenant, membership, roles, and effective permissions | **Implemented** · Authenticated |
+| `POST /memberships/select-context` | Verify and bind active institutional membership to server session | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /memberships/clear-context` | Clear active institutional context from server session | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /memberships/invitations/accept` | Accept single-use hashed invitation matching authenticated user's email | **Implemented** · Authenticated + `X-CSRF-Token` |
+| `POST /memberships/invitations` | Create tenant-scoped single-use invitation (`INSTITUTION` / `DEPARTMENT` / `COURSE` / `SELF`) | **Implemented** · `membership.invite` + `X-CSRF-Token` |
+| `GET /tenants/current/memberships` / `/{id}` | List or inspect institutional memberships in active university | **Implemented** · `membership.view` |
+| `POST /tenants/current/memberships/{id}/approve` | Approve or reactivate a non-self membership | **Implemented** · `membership.approve` + `X-CSRF-Token` |
+| `POST /tenants/current/memberships/{id}/suspend` / `revoke` | Suspend/revoke membership and immediately clear active session context | **Implemented** · `membership.revoke` + `X-CSRF-Token` |
+| `GET /roles` | View canonical 18 roles and baseline permission mappings | **Implemented** · `role.view` |
+| `POST /tenants/current/memberships/{id}/roles` / `DELETE /tenants/current/role-assignments/{id}` | Assign or revoke scoped role bindings (blocks self-escalation and scope widening) | **Implemented** · `role.assign` + `X-CSRF-Token` |
+| `GET /departments` / `/{id}` / `POST /departments` | Scope-filtered department catalog (`DEPARTMENT` vs `INSTITUTION` enforcement) | **Implemented** · `department.view` / `department.manage` |
+| `POST /authz/check` | Evaluate caller's effective permission against a scope target descriptor | **Implemented** · Authenticated |
+| `GET /tenants/current/audit-events` | Query append-only tenant authorization audit log | **Implemented** · `audit.view` |
+| `GET /tenants/current/settings` / `PUT .../settings/{key}` | Tenant settings scoped by `institution.view` / `institution.manage` + RLS | **Implemented** · `institution.view` / `institution.manage` |
+| `GET /platform/tenants` / `GET /platform/audit-events` | Non-tenant platform registry & platform audit log (zero tenant PII) | **Implemented** · `platform_super_admin` (`platform.*`) |
+| `POST /admin/support-grants` | Time-bounded JIT support access for platform ops | **Planned (`Future`)** · `university_admin` (`INSTITUTION`) |
 
 ### 4.3 Admissions (`/api/v1/admissions`) — Module 1
 | Method & Path | Purpose | Expected Permissions |

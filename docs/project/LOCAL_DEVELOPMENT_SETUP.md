@@ -100,7 +100,7 @@ cd "D:\Personal project\CampusOS\backend"
 .\.venv\Scripts\python.exe -m compileall -q app tests alembic
 .\.venv\Scripts\ruff.exe format --check app tests alembic
 .\.venv\Scripts\ruff.exe check app tests alembic
-# Full backend suite (all 28 tests including live PostgreSQL RLS, auth security lifecycle & Alembic reversibility):
+# Full backend suite (all 32 tests including live PostgreSQL RLS, auth, RBAC & Alembic reversibility):
 $env:APP_ENV = "test"
 $env:TEST_DATABASE_URL = "postgresql+asyncpg://campusos_app:campusos_local_app_pw@127.0.0.1:5432/campusos_test"
 $env:TEST_MIGRATION_DATABASE_URL = "postgresql+asyncpg://campusos_migrator:campusos_local_migrator_pw@127.0.0.1:5432/campusos_test"
@@ -120,6 +120,16 @@ cd "D:\Personal project\CampusOS\backend"
 ```
 3. Start the Next.js frontend on `http://localhost:3000` (`npm run dev` inside `frontend\`).
 4. Visit `http://localhost:3000` (redirects to `/login`), click **Create account →** (`/register`), and register a user (minimum 12-character password). Visit `/account` or click **Account & Security** to inspect active sessions and change your password.
+5. **Bootstrap First Tenant & Institutional Admin (Restricted CLI, No Open Endpoint)**:
+   With `DATABASE_URL` and `MIGRATION_DATABASE_URL` set in `backend\.env`, run:
+```powershell
+cd "D:\Personal project\CampusOS\backend"
+.\.venv\Scripts\python.exe -m app.cli.bootstrap create-tenant --slug sample-uni --name "Sample University"
+.\.venv\Scripts\python.exe -m app.cli.bootstrap grant-university-admin --email admin@sample.edu --slug sample-uni
+# Optional platform super-admin assignment (isolated from university tenant data):
+.\.venv\Scripts\python.exe -m app.cli.bootstrap grant-platform-super-admin --email ops@campusos.in
+```
+   Refresh the UI (or open **Institutions & Access**), select **Sample University**, and invite additional users (outbound email delivery is not configured yet, so development returns `invitation_token_dev_preview` once on creation).
 
 ---
 

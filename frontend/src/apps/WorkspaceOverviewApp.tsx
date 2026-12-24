@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { Activity, ArrowRight, ShieldAlert } from "lucide-react";
+import { Activity, ArrowRight, Building2, ShieldAlert } from "lucide-react";
 import { ApiProbeState, AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
 import { AUTH_BOUNDARY_NOTICE } from "@/lib/demo-workspaces";
@@ -25,12 +25,38 @@ export function WorkspaceOverviewApp({
   onOpenModule,
 }: WorkspaceOverviewAppProps) {
   const boundaryMessage = user
-    ? `Signed in as ${user.full_name} (${user.email}) · Membership: ${user.membership_status}. ${AUTH_BOUNDARY_NOTICE.note}`
+    ? user.tenant_id
+      ? `Signed in as ${user.full_name} (${user.email}) · Active Institution: ${user.tenant_name} · Roles: ${
+          user.active_roles.map((r) => `${r.role_key} (${r.scope_type})`).join(", ") || "None"
+        }.`
+      : `Signed in as ${user.full_name} (${user.email}) · ${
+          user.membership_status === "none_selected"
+            ? "Select an active university membership to enter institutional context."
+            : "No university membership assigned yet. Global login never grants automatic university access."
+        }`
     : AUTH_BOUNDARY_NOTICE.note;
 
   return (
     <div className="space-y-4">
       <DemoBoundaryBanner message={boundaryMessage} />
+
+      {user && !user.tenant_id && (
+        <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span>
+            {user.membership_status === "none_selected"
+              ? "Multiple or active institutional memberships exist on your account."
+              : "Need university access? Paste a single-use institutional invitation token."}
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenModule("access")}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2864E8] text-white font-semibold cursor-pointer"
+          >
+            <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Open Institutions &amp; Access</span>
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {persona.summaryCards.map((card) => (
@@ -149,9 +175,9 @@ export function WorkspaceOverviewApp({
       <div className="flex items-center gap-2 text-[11px] text-[var(--campus-muted)] pt-1">
         <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" aria-hidden="true" />
         <span>
-          PostgreSQL RLS tenant isolation and Argon2id server-side session authentication are
-          active. Institutional memberships, RBAC scopes, and OIDC SSO remain scheduled for
-          upcoming milestones.
+          PostgreSQL RLS tenant isolation, Argon2id session authentication, and scope-aware
+          institutional RBAC are active. Domain modules (M1–M12), OIDC SSO, and MFA remain
+          scheduled for subsequent milestones.
         </span>
       </div>
     </div>

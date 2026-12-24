@@ -66,7 +66,7 @@ function extractErrorMessage(body: unknown, fallback: string): { message: string
 async function authFetch<T>(
   path: string,
   options: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "PUT" | "DELETE";
     body?: unknown;
     requireCsrf?: boolean;
   } = {}
@@ -122,6 +122,17 @@ async function authFetch<T>(
   }
 
   return parsedBody as T;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "PUT" | "DELETE";
+    body?: unknown;
+    requireCsrf?: boolean;
+  } = {}
+): Promise<T> {
+  return authFetch<T>(path, options);
 }
 
 export async function fetchAuthPolicy(): Promise<AuthPolicyResponse> {

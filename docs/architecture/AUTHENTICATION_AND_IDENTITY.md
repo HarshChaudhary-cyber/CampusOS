@@ -1,7 +1,7 @@
 # CampusOS — Authentication & User Identity Architecture
 
-> **Milestone**: `CAMPUSOS-006 — Secure Authentication and User Identity Foundation`  
-> **Scope Boundary**: Global identity verification and server-side sessions only. Institutional membership, tenant assignment, departmental RBAC, OIDC SSO callbacks, and MFA live in dedicated upcoming milestones (`CAMPUSOS-007+`).
+> **Milestone**: `CAMPUSOS-006 + CAMPUSOS-007`  
+> **Scope Boundary**: Global identity verification (`CAMPUSOS-006`) and institutional membership, active context, and scope-aware RBAC (`CAMPUSOS-007`) are implemented. OIDC SSO callbacks, TOTP MFA, JIT support impersonation, outbound email delivery, and domain business modules (`M1–M12`) remain planned.
 
 ---
 
@@ -15,12 +15,12 @@ CampusOS separates **who the actor is** (Authentication) from **which university
 | **`UserCredential`** (`user_credentials`) | **Yes** | Separated credential record (`provider_type="local_password"`, `password_hash` via Argon2id, `failed_attempts`, `locked_until`, `password_updated_at`). |
 | **`UserSession`** (`user_sessions`) | **Yes** | Stateful server-side session (`token_hash`, `csrf_token_hash`, `expires_at`, `idle_expires_at`, `last_seen_at`, `revoked_at`, `revocation_reason`, truncated `ip_prefix`, `user_agent_summary`). |
 | **`AuthAuditEvent`** (`auth_audit_events`) | **Yes** | Append-only privacy-conscious authentication audit log (`campusos_app` granted `SELECT, INSERT` only). |
-| **Institutional Membership & RBAC** | **No (`CAMPUSOS-007+`)** | Binding a `User` to a `Tenant` (`tenant_id`) with scoped `RoleKey` assignments. |
+| **Institutional Membership & RBAC** | **Yes (`CAMPUSOS-007`)** | `InstitutionalMembership`, single-use `MembershipInvitation`, scoped `MembershipRoleAssignment`, isolated `PlatformRoleAssignment`, and append-only `AuthzAuditEvent`. |
 
-Because institutional memberships are not implemented yet:
-- Signing in globally sets `tenant_id = None` and `membership_status = "none_assigned"` on `/api/v1/auth/me`.
-- Verified global login **never** grants access to tenant-scoped API routes (such as `GET/PUT /api/v1/tenants/current/settings`, which continue to fail closed with `403 TENANT_CONTEXT_REQUIRED`).
-- Arbitrary client-supplied `role`, `tenant_id`, or `X-Tenant-ID` headers are ignored or rejected by Pydantic (`extra="forbid"`) and backend dependencies.
+Global login creates an authenticated `UserSession` with `active_tenant_id = NULL` (`membership_status = "none_assigned"` or `"none_selected"`):
+- Verified global login **never** grants automatic access to any university tenant; the user must explicitly accept a matching invitation and select an active institutional membership via `POST /api/v1/memberships/select-context`.
+- Active tenant context (`active_tenant_id`, `active_membership_id`) is persisted server-side on `user_sessions` (backed by a composite foreign key to `institutional_memberships(tenant_id, id)`) and re-verified on every authenticated request; suspended or revoked memberships lose context immediately.
+- Arbitrary client-supplied `role`, `tenant_id`, or mismatched `X-Tenant-ID` headers are rejected by Pydantic (`extra="forbid"`) and backend dependencies.
 
 ---
 

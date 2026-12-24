@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowUpRight, ShieldCheck } from "lucide-react";
+import { ArrowUpRight, Building2, ShieldCheck } from "lucide-react";
 import { ApiProbeState } from "@/types/api";
 import {
   DemoPersonaId,
@@ -13,7 +13,7 @@ import {
 } from "@/types/desktop";
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import { probeBackendFoundation } from "@/lib/api-client";
-import { getModuleByKey } from "@/apps/registry";
+import { getModuleByKey, isModuleVisibleForPermissions } from "@/apps/registry";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { SystemBar } from "@/shell/SystemBar";
 import { Dock, ModuleIcon } from "@/shell/Dock";
@@ -24,11 +24,12 @@ import { WindowHost } from "@/shell/WindowHost";
 import { MobileShell } from "@/shell/MobileShell";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
+import { AccessControlApp } from "@/apps/AccessControlApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
   const router = useRouter();
-  const { user, logout } = useAuth();
+  const { user, memberships, selectInstitution, logout } = useAuth();
   const [personaId, setPersonaId] = useState<DemoPersonaId>("student");
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>("General");
   const [isMobile, setIsMobile] = useState(false);
@@ -192,6 +193,8 @@ export function DesktopShell() {
     return (
       <MobileShell
         user={user}
+        memberships={memberships}
+        onSelectInstitution={(id) => void selectInstitution(id)}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         apiProbe={apiProbe}
@@ -202,11 +205,14 @@ export function DesktopShell() {
   }
 
   const workspaceWindows = windows.filter((w) => w.workspace === activeWorkspace);
+  const effectivePermissions = user?.effective_permissions ?? [];
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--campus-canvas)] text-[var(--campus-text)]">
       <SystemBar
         user={user}
+        memberships={memberships}
+        onSelectInstitution={(id) => void selectInstitution(id)}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         activeWorkspace={activeWorkspace}
@@ -233,23 +239,39 @@ export function DesktopShell() {
                 <h1 className="text-base font-bold">{persona.displayName}</h1>
                 <p className="text-xs text-[var(--campus-muted)] mt-0.5">
                   {user
-                    ? `Signed in as ${user.full_name} (${user.email}) · Membership: ${user.membership_status}`
+                    ? `Signed in as ${user.full_name} (${user.email}) · ${
+                        user.tenant_name
+                          ? `${user.tenant_name} (${user.active_roles.map((r) => r.role_key).join(", ") || "member"})`
+                          : user.membership_status === "none_selected"
+                            ? "Multiple/active memberships available — select institution"
+                            : "No institutional membership assigned"
+                      }`
                     : persona.subtitle}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => openModule("account")}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-[#2864E8]" aria-hidden="true" />
-                <span>Account & Security</span>
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => openModule("access")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
+                >
+                  <Building2 className="w-3.5 h-3.5 text-[#8264E8]" aria-hidden="true" />
+                  <span>Institutions &amp; Access</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openModule("account")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#2864E8]" aria-hidden="true" />
+                  <span>Account &amp; Security</span>
+                </button>
+              </div>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               {persona.pinnedModules.map((modId) => {
                 const mod = getModuleByKey(modId);
-                if (!mod) return null;
+                if (!mod || !isModuleVisibleForPermissions(mod, effectivePermissions)) return null;
                 return (
                   <button
                     key={modId}
@@ -289,6 +311,8 @@ export function DesktopShell() {
                   onRefreshApi={() => refreshBackendProbe().catch(() => {})}
                   onOpenModule={openModule}
                 />
+              ) : win.moduleId === "access" ? (
+                <AccessControlApp />
               ) : win.moduleId === "account" ? (
                 <AccountSecurityApp />
               ) : (
@@ -314,6 +338,7 @@ export function DesktopShell() {
       <AppLauncher
         open={launcherOpen}
         persona={persona}
+        effectivePermissions={effectivePermissions}
         onClose={() => setLauncherOpen(false)}
         onOpenModule={openModule}
       />
@@ -321,6 +346,7 @@ export function DesktopShell() {
       <UniversalSearch
         open={searchOpen}
         persona={persona}
+        effectivePermissions={effectivePermissions}
         onClose={() => setSearchOpen(false)}
         onOpenModule={openModule}
       />

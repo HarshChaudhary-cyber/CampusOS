@@ -32,6 +32,14 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(min_length=12, max_length=128)
 
 
+class ActiveRoleDescriptor(BaseModel):
+    """Sanitized active scoped role attached to the verified institutional context."""
+
+    role_key: str
+    scope_type: str
+    scope_id: UUID | None = None
+
+
 class AuthUserResponse(BaseModel):
     """Sanitized authenticated user response (never exposes hashes or internal secrets)."""
 
@@ -42,7 +50,14 @@ class AuthUserResponse(BaseModel):
     email_verified: bool
     active_session_id: UUID
     tenant_id: UUID | None = None
+    tenant_slug: str | None = None
+    tenant_name: str | None = None
+    active_membership_id: UUID | None = None
     membership_status: str = "none_assigned"
+    active_roles: list[ActiveRoleDescriptor] = []
+    effective_permissions: list[str] = []
+    platform_roles: list[str] = []
+    platform_permissions: list[str] = []
 
 
 class SessionSummaryResponse(BaseModel):

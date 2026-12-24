@@ -8,22 +8,39 @@ from typing import Protocol
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import CampusOSError
 from app.core.logging import correlation_id_ctx
-from app.core.security import Argon2PasswordService, UserIdentity
+from app.core.security import (
+    Argon2PasswordService,
+    PermissionScope,
+    RoleBinding,
+    RoleKey,
+    UserIdentity,
+)
+from app.modules.access.catalog import ROLE_PERMISSION_MATRIX
+from app.modules.access.models import (
+    InstitutionalMembership,
+    MembershipRoleAssignment,
+    Permission,
+    PlatformRoleAssignment,
+    Role,
+    RolePermission,
+)
 from app.modules.auth.models import AuthAuditEvent, User, UserCredential, UserSession
 from app.modules.auth.schemas import (
+    ActiveRoleDescriptor,
     AuthUserResponse,
     ChangePasswordRequest,
     LoginRequest,
     RegisterRequest,
     SessionSummaryResponse,
 )
+from app.modules.tenants.models import Tenant
 
 EMAIL_REGEX = re.compile(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
 _PASSWORD_HASHER = Argon2PasswordService()
@@ -329,11 +346,200 @@ class AuthService:
             ip_address=ip_address,
             user_agent=user_agent,
         )
-        return _to_auth_user_response(user, db_session.id), raw_token, raw_csrf
+        identity, tenant_slug, tenant_name = await self.resolve_identity_context(
+            user=user,
+            session_row=db_session,
+        )
+        return (
+            self.build_auth_user_response(
+                user=user,
+                session_id=db_session.id,
+                identity=identity,
+                tenant_slug=tenant_slug,
+                tenant_name=tenant_name,
+            ),
+            raw_token,
+            raw_csrf,
+        )
+
+    async def resolve_identity_context(
+        self,
+        *,
+        user: User,
+        session_row: UserSession,
+    ) -> tuple[UserIdentity, str | None, str | None]:
+        """
+        Resolve verified platform roles and active institutional context for a validated
+        session without trusting any client headers. Immediately clears context if the
+        underlying membership or tenant is no longer active.
+        """
+        now = datetime.now(UTC)
+
+        # 1. Load non-tenant platform roles (never grants tenant access)
+        platform_rows = (
+            (
+                await self._session.execute(
+                    select(Role.key)
+                    .join(PlatformRoleAssignment, PlatformRoleAssignment.role_id == Role.id)
+                    .where(
+                        PlatformRoleAssignment.user_id == user.id,
+                        PlatformRoleAssignment.revoked_at.is_(None),
+                        Role.scope_category == "platform",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        platform_roles = tuple(RoleKey(k) for k in platform_rows)
+        platform_perms: set[str] = set()
+        for pr in platform_roles:
+            platform_perms.update(ROLE_PERMISSION_MATRIX.get(pr, ()))
+
+        # 2. Check if user has any active institutional memberships (via user_id RLS)
+        await self._session.execute(
+            text("SELECT set_config('app.current_user_id', :uid, true)"),
+            {"uid": str(user.id)},
+        )
+        has_any_membership = (
+            await self._session.execute(
+                select(InstitutionalMembership.id)
+                .where(
+                    InstitutionalMembership.user_id == user.id,
+                    InstitutionalMembership.status == "active",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        await self._session.execute(text("SELECT set_config('app.current_user_id', '', true)"))
+
+        resolved_tenant_id: UUID | None = None
+        resolved_tenant_slug: str | None = None
+        resolved_tenant_name: str | None = None
+        resolved_membership_id: UUID | None = None
+        resolved_status = "none_selected" if has_any_membership is not None else "none_assigned"
+        bindings: list[RoleBinding] = []
+        inst_perms: set[str] = set()
+
+        if (
+            session_row.active_tenant_id is not None
+            and session_row.active_membership_id is not None
+        ):
+            target_tid = session_row.active_tenant_id
+            await self._session.execute(
+                text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+                {"tid": str(target_tid)},
+            )
+            try:
+                m_row = (
+                    await self._session.execute(
+                        select(InstitutionalMembership, Tenant)
+                        .join(Tenant, Tenant.id == InstitutionalMembership.tenant_id)
+                        .where(
+                            InstitutionalMembership.id == session_row.active_membership_id,
+                            InstitutionalMembership.tenant_id == target_tid,
+                            InstitutionalMembership.user_id == user.id,
+                        )
+                    )
+                ).one_or_none()
+
+                membership_valid = False
+                if m_row is not None:
+                    membership_obj, tenant_obj = m_row
+                    starts_ok = membership_obj.starts_at is None or membership_obj.starts_at <= now
+                    ends_ok = membership_obj.ends_at is None or membership_obj.ends_at > now
+                    membership_valid = (
+                        membership_obj.status == "active"
+                        and tenant_obj.status == "active"
+                        and starts_ok
+                        and ends_ok
+                    )
+
+                if membership_valid and m_row is not None:
+                    membership_obj, tenant_obj = m_row
+                    resolved_tenant_id = tenant_obj.id
+                    resolved_tenant_slug = tenant_obj.slug
+                    resolved_tenant_name = tenant_obj.name
+                    resolved_membership_id = membership_obj.id
+                    resolved_status = "active"
+
+                    role_rows = (
+                        await self._session.execute(
+                            select(
+                                Role.key,
+                                MembershipRoleAssignment.scope_type,
+                                MembershipRoleAssignment.scope_id,
+                            )
+                            .join(
+                                MembershipRoleAssignment,
+                                MembershipRoleAssignment.role_id == Role.id,
+                            )
+                            .where(
+                                MembershipRoleAssignment.tenant_id == target_tid,
+                                MembershipRoleAssignment.membership_id == membership_obj.id,
+                                MembershipRoleAssignment.revoked_at.is_(None),
+                                Role.scope_category == "institutional",
+                            )
+                        )
+                    ).all()
+
+                    perm_rows = (
+                        (
+                            await self._session.execute(
+                                select(Permission.code)
+                                .join(RolePermission, RolePermission.permission_id == Permission.id)
+                                .join(Role, Role.id == RolePermission.role_id)
+                                .join(
+                                    MembershipRoleAssignment,
+                                    MembershipRoleAssignment.role_id == Role.id,
+                                )
+                                .where(
+                                    MembershipRoleAssignment.tenant_id == target_tid,
+                                    MembershipRoleAssignment.membership_id == membership_obj.id,
+                                    MembershipRoleAssignment.revoked_at.is_(None),
+                                    Role.scope_category == "institutional",
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    inst_perms.update(perm_rows)
+
+                    for rk, st, sid in role_rows:
+                        bindings.append(
+                            RoleBinding(
+                                role=RoleKey(rk),
+                                scope_type=PermissionScope(st),
+                                scope_id=sid,
+                            )
+                        )
+                else:
+                    session_row.active_tenant_id = None
+                    session_row.active_membership_id = None
+                    session_row.context_selected_at = None
+            finally:
+                await self._session.execute(
+                    text("SELECT set_config('app.current_tenant_id', '', true)")
+                )
+
+        identity = UserIdentity(
+            user_id=user.id,
+            tenant_id=resolved_tenant_id,
+            email=user.email,
+            roles=tuple(bindings),
+            mfa_verified=False,
+            membership_id=resolved_membership_id,
+            membership_status=resolved_status,
+            permissions=frozenset(inst_perms),
+            platform_roles=platform_roles,
+            platform_permissions=frozenset(platform_perms),
+        )
+        return identity, resolved_tenant_slug, resolved_tenant_name
 
     async def authenticate_session_token(
         self, raw_token: str | None, *, touch: bool = True
-    ) -> tuple[UserIdentity, User, UserSession]:
+    ) -> tuple[UserIdentity, User, UserSession, str | None, str | None]:
         if not raw_token:
             raise CampusOSError(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -381,14 +587,47 @@ class AuthService:
             new_idle = now + timedelta(seconds=self._settings.SESSION_IDLE_TIMEOUT_SECONDS)
             db_session.idle_expires_at = min(new_idle, db_session.expires_at)
 
-        identity = UserIdentity(
-            user_id=user.id,
-            tenant_id=None,  # Global identity only; university membership comes in next milestone
-            email=user.email,
-            roles=(),
-            mfa_verified=False,
+        identity, tenant_slug, tenant_name = await self.resolve_identity_context(
+            user=user,
+            session_row=db_session,
         )
-        return identity, user, db_session
+        return identity, user, db_session, tenant_slug, tenant_name
+
+    @staticmethod
+    def build_auth_user_response(
+        *,
+        user: User,
+        session_id: UUID,
+        identity: UserIdentity | None = None,
+        tenant_slug: str | None = None,
+        tenant_name: str | None = None,
+    ) -> AuthUserResponse:
+        if identity is None:
+            return _to_auth_user_response(user, session_id)
+        return AuthUserResponse(
+            id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            status=user.status,
+            email_verified=user.email_verified,
+            active_session_id=session_id,
+            tenant_id=identity.tenant_id,
+            tenant_slug=tenant_slug,
+            tenant_name=tenant_name,
+            active_membership_id=identity.membership_id,
+            membership_status=identity.membership_status,
+            active_roles=[
+                ActiveRoleDescriptor(
+                    role_key=str(r.role),
+                    scope_type=str(r.scope_type),
+                    scope_id=r.scope_id,
+                )
+                for r in identity.roles
+            ],
+            effective_permissions=sorted(identity.permissions),
+            platform_roles=[str(r) for r in identity.platform_roles],
+            platform_permissions=sorted(identity.platform_permissions),
+        )
 
     def verify_csrf_tokens(
         self,

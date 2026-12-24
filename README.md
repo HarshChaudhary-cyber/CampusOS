@@ -10,8 +10,8 @@
 
 | Attribute | Current State |
 | :--- | :--- |
-| **Phase** | Phase 1 — Tenant Isolation & Identity Foundation (`CAMPUSOS-006` complete) |
-| **Code Status** | Production `frontend/` (Next.js/TS + session auth UI) & `backend/` (FastAPI/SQLAlchemy/Alembic + PostgreSQL RLS + Argon2id auth); isolated UX reference preserved in `prototype/` |
+| **Phase** | Phase 1 — Tenant Isolation, Identity & Scope-Aware RBAC Foundation (`CAMPUSOS-007` complete) |
+| **Code Status** | Production `frontend/` (Next.js/TS + auth & institutional context UI) & `backend/` (FastAPI/SQLAlchemy/Alembic + PostgreSQL RLS + Argon2id + scope-aware RBAC); isolated UX reference preserved in `prototype/` |
 | **Target Market (Initial Hypothesis)** | Higher Educational Institutions (HEIs) in India, with multi-country localization readiness |
 | **Architecture Style** | Modular Monolith (Proposed) with multi-tenant isolation |
 | **Repository** | `https://github.com/HarshChaudhary-cyber/CampusOS.git` (`main`) |

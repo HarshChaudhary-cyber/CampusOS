@@ -143,15 +143,12 @@ async def login_user(
 async def get_me(
     auth_ctx: AuthenticatedSessionContext = Depends(require_authenticated_session),  # noqa: B008
 ) -> AuthUserResponse:
-    return AuthUserResponse(
-        id=auth_ctx.user.id,
-        email=auth_ctx.user.email,
-        full_name=auth_ctx.user.full_name,
-        status=auth_ctx.user.status,
-        email_verified=auth_ctx.user.email_verified,
-        active_session_id=auth_ctx.session.id,
-        tenant_id=None,
-        membership_status="none_assigned",
+    return AuthService.build_auth_user_response(
+        user=auth_ctx.user,
+        session_id=auth_ctx.session.id,
+        identity=auth_ctx.identity,
+        tenant_slug=auth_ctx.tenant_slug,
+        tenant_name=auth_ctx.tenant_name,
     )
 
 

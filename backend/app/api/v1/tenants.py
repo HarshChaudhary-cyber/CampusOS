@@ -6,6 +6,8 @@ from app.core.errors import CampusOSError
 from app.core.security import UserIdentity, require_authenticated_identity
 from app.core.tenancy import TenantContext, validate_tenant_header_against_session
 from app.database.session import DatabaseManager
+from app.modules.access.dependencies import record_authz_denial
+from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
 from app.modules.auth.service import AuthService
 from app.modules.tenants.contracts import TenantSettingItem, TenantSettingUpsert
 from app.modules.tenants.service import TenantSettingsService
@@ -31,7 +33,7 @@ async def get_current_identity(request: Request) -> UserIdentity | None:
         return None
     async with db_manager.unscoped_session() as db_session:
         service = AuthService(db_session, settings)
-        identity, _, _ = await service.authenticate_session_token(raw_token, touch=False)
+        identity, _, _, _, _ = await service.authenticate_session_token(raw_token, touch=False)
         return identity
 
 
@@ -70,9 +72,37 @@ def _get_db_manager(request: Request) -> DatabaseManager:
 )
 async def list_current_tenant_settings(
     request: Request,
-    tenant_ctx: TenantContext = Depends(require_verified_tenant_context),  # noqa: B008
+    identity: UserIdentity | None = Depends(get_current_identity),  # noqa: B008
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
 ) -> TenantSettingsListResponse:
+    verified = require_authenticated_identity(identity)
+    tenant_ctx = validate_tenant_header_against_session(
+        session_tenant_id=verified.tenant_id,
+        untrusted_header_tenant_id=x_tenant_id,
+    )
     db_manager = _get_db_manager(request)
+    decision = evaluate_institutional_authorization(
+        identity=verified,
+        permission="institution.view",
+        target=ResourceTarget(tenant_id=tenant_ctx.tenant_id),
+    )
+    if not decision.allowed:
+        await record_authz_denial(
+            db_manager,
+            actor_user_id=verified.user_id,
+            tenant_id=tenant_ctx.tenant_id,
+            membership_id=verified.membership_id,
+            action="authz.denied",
+            resource_type="permission",
+            resource_id="institution.view",
+            reason=decision.reason,
+        )
+        raise CampusOSError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="AUTHORIZATION_DENIED",
+            title="Access Denied",
+            detail=decision.reason,
+        )
     async with db_manager.tenant_session(tenant_ctx) as session:
         service = TenantSettingsService(session, tenant_ctx)
         items = await service.list_settings()
@@ -88,9 +118,37 @@ async def upsert_current_tenant_setting(
     setting_key: str,
     payload: TenantSettingUpsert,
     request: Request,
-    tenant_ctx: TenantContext = Depends(require_verified_tenant_context),  # noqa: B008
+    identity: UserIdentity | None = Depends(get_current_identity),  # noqa: B008
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
 ) -> TenantSettingItem:
+    verified = require_authenticated_identity(identity)
+    tenant_ctx = validate_tenant_header_against_session(
+        session_tenant_id=verified.tenant_id,
+        untrusted_header_tenant_id=x_tenant_id,
+    )
     db_manager = _get_db_manager(request)
+    decision = evaluate_institutional_authorization(
+        identity=verified,
+        permission="institution.manage",
+        target=ResourceTarget(tenant_id=tenant_ctx.tenant_id),
+    )
+    if not decision.allowed:
+        await record_authz_denial(
+            db_manager,
+            actor_user_id=verified.user_id,
+            tenant_id=tenant_ctx.tenant_id,
+            membership_id=verified.membership_id,
+            action="authz.denied",
+            resource_type="permission",
+            resource_id="institution.manage",
+            reason=decision.reason,
+        )
+        raise CampusOSError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="AUTHORIZATION_DENIED",
+            title="Access Denied",
+            detail=decision.reason,
+        )
     async with db_manager.tenant_session(tenant_ctx) as session:
         service = TenantSettingsService(session, tenant_ctx)
         return await service.upsert_setting(setting_key, payload)

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
@@ -65,6 +66,52 @@ class DatabaseManager:
         if self._session_factory is None:
             raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
         async with self._session_factory() as db_session, db_session.begin():
+            yield db_session
+
+    @asynccontextmanager
+    async def user_discovery_session(self, user_id: UUID) -> AsyncIterator[AsyncSession]:
+        """
+        Open a transaction with `app.current_user_id` set transaction-locally so an
+        authenticated global user can list ONLY their own institutional memberships.
+        Does NOT set `app.current_tenant_id` and grants zero tenant write authority.
+        """
+        if self._session_factory is None:
+            raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
+        async with self._session_factory() as db_session, db_session.begin():
+            await db_session.execute(
+                text("SELECT set_config('app.current_user_id', :user_id, true)"),
+                {"user_id": str(user_id)},
+            )
+            yield db_session
+
+    @asynccontextmanager
+    async def invitation_lookup_session(self, token_hash: str) -> AsyncIterator[AsyncSession]:
+        """
+        Open a transaction with `app.invitation_token_hash` set transaction-locally so
+        a specific single-use invitation token can be validated without weakening RLS.
+        """
+        if self._session_factory is None:
+            raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
+        async with self._session_factory() as db_session, db_session.begin():
+            await db_session.execute(
+                text("SELECT set_config('app.invitation_token_hash', :token_hash, true)"),
+                {"token_hash": token_hash},
+            )
+            yield db_session
+
+    @asynccontextmanager
+    async def platform_audit_session(self) -> AsyncIterator[AsyncSession]:
+        """
+        Open a transaction with `app.platform_audit_access='true'` set transaction-locally
+        for explicitly authorized platform_super_admin platform audit queries.
+        Does NOT bypass tenant RLS (`app.current_tenant_id` remains unset).
+        """
+        if self._session_factory is None:
+            raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
+        async with self._session_factory() as db_session, db_session.begin():
+            await db_session.execute(
+                text("SELECT set_config('app.platform_audit_access', 'true', true)")
+            )
             yield db_session
 
     @asynccontextmanager
