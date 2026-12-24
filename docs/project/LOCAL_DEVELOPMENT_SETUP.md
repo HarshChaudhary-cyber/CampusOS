@@ -33,7 +33,38 @@ Never commit real `.env` files or secrets. Copy `.env.example` templates locally
 
 ---
 
-## 3. Backend Setup & Commands (`backend/`)
+## 3. PostgreSQL Setup (Docker Compose Recommended)
+
+CampusOS provides a reproducible local PostgreSQL 16 environment via [docker-compose.yml](../../docker-compose.yml) and [01-init-roles-and-dbs.sh](../../backend/postgres/init/01-init-roles-and-dbs.sh).
+
+### Option A — Docker Desktop (Windows PowerShell)
+Ensure **Docker Desktop** is started and running, then run from the repository root:
+```powershell
+cd "D:\Personal project\CampusOS"
+docker compose up -d postgres
+docker compose ps
+```
+The initialization script automatically provisions:
+- Databases: `campusos` (development) and `campusos_test` (disposable test database).
+- Roles: `campusos_migrator` (owns databases/tables for Alembic) and `campusos_app` (`NOSUPERUSER NOBYPASSRLS` least-privilege runtime role).
+
+Set these local values in `backend/.env` (copy from `backend/.env.example`, never commit `.env`):
+```env
+DATABASE_URL=postgresql+asyncpg://campusos_app:campusos_local_app_pw@127.0.0.1:5432/campusos
+MIGRATION_DATABASE_URL=postgresql+asyncpg://campusos_migrator:campusos_local_migrator_pw@127.0.0.1:5432/campusos
+TEST_DATABASE_URL=postgresql+asyncpg://campusos_app:campusos_local_app_pw@127.0.0.1:5432/campusos_test
+TEST_MIGRATION_DATABASE_URL=postgresql+asyncpg://campusos_migrator:campusos_local_migrator_pw@127.0.0.1:5432/campusos_test
+```
+
+### Option B — Local Native PostgreSQL (If Docker Is Unavailable)
+If Docker Desktop cannot run on your machine:
+1. Install PostgreSQL 16+ locally (Windows installer or `winget install PostgreSQL.PostgreSQL.16`).
+2. Create `campusos_migrator` and `campusos_app` (`NOSUPERUSER NOBYPASSRLS`), plus `campusos` and `campusos_test` databases owned by `campusos_migrator`, mirroring `backend/postgres/init/01-init-roles-and-dbs.sh`.
+3. Configure `backend/.env` using your local passwords and run Alembic + `pytest -m postgres`.
+
+---
+
+## 4. Backend Setup & Commands (`backend/`)
 
 ### Install Dependencies
 ```powershell
@@ -43,33 +74,35 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 ```
 *(Or using standard Python: `py -3.13 -m venv .venv; .\.venv\Scripts\python.exe -m pip install -e ".[dev]"`)*.
 
+### Run Database Migrations (Requires Running PostgreSQL)
+```powershell
+cd "D:\Personal project\CampusOS\backend"
+.\.venv\Scripts\alembic.exe upgrade head
+```
+
 ### Run Backend Server
 ```powershell
 cd "D:\Personal project\CampusOS\backend"
 .\.venv\Scripts\uvicorn.exe app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 - Liveness: `http://127.0.0.1:8000/api/v1/health`
-- Readiness: `http://127.0.0.1:8000/api/v1/ready`
+- Readiness: `http://127.0.0.1:8000/api/v1/ready` (`200 ready` when PostgreSQL is reachable)
 - OpenAPI Docs: `http://127.0.0.1:8000/api/v1/docs`
 
 ### Run Backend Checks & Tests
 ```powershell
 cd "D:\Personal project\CampusOS\backend"
-.\.venv\Scripts\python.exe -m compileall app tests
-.\.venv\Scripts\ruff.exe check app tests
-.\.venv\Scripts\pytest.exe
-```
-
-### Run Database Migrations (When PostgreSQL Is Provisioned)
-```powershell
-cd "D:\Personal project\CampusOS\backend"
-# Ensure MIGRATION_DATABASE_URL (or DATABASE_URL) is set in backend/.env
-.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\python.exe -m compileall -q app tests alembic
+.\.venv\Scripts\ruff.exe check app tests alembic
+# Unit & API boundary tests (no DB required):
+.\.venv\Scripts\pytest.exe -m "not postgres" -v
+# Live PostgreSQL RLS & Alembic reversibility tests (requires running PostgreSQL + TEST_* env vars):
+.\.venv\Scripts\pytest.exe -m postgres -v
 ```
 
 ---
 
-## 4. Production Frontend Setup & Commands (`frontend/`)
+## 5. Production Frontend Setup & Commands (`frontend/`)
 
 ### Install Dependencies
 ```powershell
@@ -96,7 +129,7 @@ npm run test:e2e
 
 ---
 
-## 5. Preserved UX Prototype (`prototype/`)
+## 6. Preserved UX Prototype (`prototype/`)
 
 The `CAMPUSOS-003` desktop UX prototype remains isolated and runnable independently:
 ```powershell

@@ -32,6 +32,9 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "postgres: Live PostgreSQL RLS, role-privilege, and Alembic migration tests requiring TEST_DATABASE_URL and TEST_MIGRATION_DATABASE_URL.",
+]
 
 [tool.ruff]
 target-version = "py312"

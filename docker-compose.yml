@@ -1,0 +1,26 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: campusos-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-campusos_bootstrap}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-campusos_local_dev_bootstrap}
+      POSTGRES_DB: ${POSTGRES_DB:-campusos}
+      CAMPUSOS_MIGRATOR_PASSWORD: ${CAMPUSOS_MIGRATOR_PASSWORD:-campusos_local_migrator_pw}
+      CAMPUSOS_APP_PASSWORD: ${CAMPUSOS_APP_PASSWORD:-campusos_local_app_pw}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - campusos_pgdata:/var/lib/postgresql/data
+      - ./backend/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-campusos_bootstrap} -d ${POSTGRES_DB:-campusos}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  campusos_pgdata:
+    name: campusos_pgdata

@@ -47,17 +47,23 @@ sequenceDiagram
     API->>Pool: COMMIT / ROLLBACK (clears SET LOCAL automatically)
 ```
 
-### Mandatory RLS Policy Template (Fail-Closed)
-Every tenant-scoped table uses a **`RESTRICTIVE`** RLS policy paired with `FORCE ROW LEVEL SECURITY`:
+### Mandatory RLS Policy Template (Fail-Closed — Implemented in Migration `20261224_0002`)
+PostgreSQL requires at least one `PERMISSIVE` policy on an RLS-enabled table for non-bypass roles to access any rows. CampusOS pairs a role-scoped `PERMISSIVE` policy (`current_user = 'campusos_app'`) with a `RESTRICTIVE` tenant-isolation policy (`FORCE ROW LEVEL SECURITY`) so future permissive feature policies can never OR-bypass tenant isolation:
 
 ```sql
-ALTER TABLE sis.students ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sis.students FORCE ROW LEVEL SECURITY;
+ALTER TABLE tenant_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_settings FORCE ROW LEVEL SECURITY;
 
-CREATE POLICY tenant_isolation_students ON sis.students
+CREATE POLICY tenant_allow_app_tenant_settings ON tenant_settings
+  AS PERMISSIVE
+  FOR ALL
+  TO PUBLIC
+  USING (current_user = 'campusos_app')
+  WITH CHECK (current_user = 'campusos_app');
+
+CREATE POLICY tenant_isolation_tenant_settings ON tenant_settings
   AS RESTRICTIVE
   FOR ALL
-  TO campusos_app
   USING (
     tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
   )
@@ -68,6 +74,7 @@ CREATE POLICY tenant_isolation_students ON sis.students
 
 - **Why `current_setting(..., true)` + `NULLIF(..., '')`?**
   If any code path forgets to set `app.current_tenant_id`, PostgreSQL returns `NULL` instead of throwing or reading stale text. Since `tenant_id = NULL` evaluates to `UNKNOWN` (false), **zero rows are returned and writes fail closed**.
+- **Composite Foreign Keys Implemented**: `tenant_profiles` exposes `UNIQUE (tenant_id, id)` and `tenant_settings` enforces `FOREIGN KEY (tenant_id, profile_id) REFERENCES tenant_profiles(tenant_id, id)` (`fk_tenant_settings_tenant_profile`), rejecting cross-tenant links at the database level.
 
 ---
 
@@ -131,7 +138,22 @@ Automated CI integration tests running against real PostgreSQL (and PgBouncer in
 
 ---
 
-## 9. Decisions Requiring Approval
+## 9. Implementation Status, Security Limitations & Decisions Requiring Approval
 
+### Current Implementation & Verification Status (`CAMPUSOS-005`)
+- **Implemented in Code & Migrations**:
+  - `docker-compose.yml` + `backend/postgres/init/01-init-roles-and-dbs.sh` provisioning `campusos_migrator` (table owner) and `campusos_app` (`NOSUPERUSER NOBYPASSRLS`).
+  - `Settings` validation preventing runtime `DATABASE_URL` from reusing `MIGRATION_DATABASE_URL` credentials.
+  - `DatabaseManager.tenant_session()` executing `SELECT set_config('app.current_tenant_id', :tenant_id, true)` inside explicit `db_session.begin()` transactions.
+  - Alembic migration `20261224_0002_tenant_isolation_and_settings.py` creating `tenant_profiles` and `tenant_settings` with `ENABLE/FORCE ROW LEVEL SECURITY`, `PERMISSIVE` + `RESTRICTIVE` policies, and composite `(tenant_id, profile_id)` foreign keys.
+  - Live PostgreSQL security test suite in `backend/tests/test_postgres_rls_isolation.py` (`@pytest.mark.postgres`).
+- **Verification Status**: Live PostgreSQL tests (`pytest -m postgres`) and live Alembic upgrade/downgrade runs are **BLOCKED** in the current environment because the Docker Desktop Linux engine daemon is not running and PostgreSQL is not installed locally. **RLS isolation is NOT claimed as live-verified until `pytest -m postgres` passes against real PostgreSQL.**
+
+### Known Security Limitations
+- Only `tenant_profiles` and `tenant_settings` exist so far; future domain tables (`M1–M12`) must each include composite `(tenant_id, id)` keys, RLS policies, and CI schema-audit coverage.
+- Full user authentication (`OIDC`, `Argon2id` login, `HttpOnly` rotating sessions, `MFA`) is not yet active; `require_verified_tenant_context` currently fails closed with `401`.
+- Production PgBouncer transaction pooling (`statement_cache_size=0`) is configured in SQLAlchemy connect args but not yet load-tested behind a live PgBouncer container.
+
+### Decisions Requiring Approval
 - **Approval Needed (`ADR-005`)**: Confirm **Shared Schema + PostgreSQL RLS** as the launch multi-tenancy model, with optional single-tenant database deployment reserved only for future enterprise contracts willing to fund dedicated infrastructure.
 - **Approval Needed**: Confirm **PgBouncer transaction pooling** + `statement_cache_size=0` as the target production pooling topology.

@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from sqlalchemy import text
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings, get_settings
+from app.core.tenancy import TenantContext
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,7 +21,7 @@ class DatabaseReadiness:
 
 
 class DatabaseManager:
-    """Manages SQLAlchemy async engine lifecycle and safe transaction boundaries."""
+    """Manages SQLAlchemy async engine lifecycle and safe transaction-local tenant context."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -54,16 +56,36 @@ class DatabaseManager:
         if self._engine is not None:
             await self._engine.dispose()
 
-    async def session(self) -> AsyncIterator[AsyncSession]:
+    @asynccontextmanager
+    async def unscoped_session(self) -> AsyncIterator[AsyncSession]:
+        """
+        Open a transaction without setting `app.current_tenant_id`.
+        Used for non-tenant lookups or fail-closed RLS tests (0 rows on tenant tables).
+        """
         if self._session_factory is None:
             raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
-        async with self._session_factory() as db_session:
-            try:
-                yield db_session
-                await db_session.commit()
-            except Exception:
-                await db_session.rollback()
-                raise
+        async with self._session_factory() as db_session, db_session.begin():
+            yield db_session
+
+    @asynccontextmanager
+    async def tenant_session(self, tenant_ctx: TenantContext) -> AsyncIterator[AsyncSession]:
+        """
+        Open an explicit database transaction and apply `app.current_tenant_id` transaction-locally
+        via parameterized `set_config(..., is_local=true)`.
+
+        Guarantees:
+        - `SET LOCAL` / `set_config(..., true)` only takes effect inside an explicit transaction.
+        - On commit or rollback, PostgreSQL automatically clears the setting so pooled
+          connections never leak tenant context.
+        """
+        if self._session_factory is None:
+            raise RuntimeError("Database is not configured (DATABASE_URL is unset).")
+        async with self._session_factory() as db_session, db_session.begin():
+            await db_session.execute(
+                text("SELECT set_config('app.current_tenant_id', :tenant_id, true)"),
+                {"tenant_id": str(tenant_ctx.tenant_id)},
+            )
+            yield db_session
 
     async def check_readiness(self) -> DatabaseReadiness:
         """Probe PostgreSQL connectivity safely without leaking credentials or URLs."""

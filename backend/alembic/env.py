@@ -8,7 +8,11 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.database.base import Base
-from app.modules.tenants.models import Tenant  # noqa: F401 — register foundational metadata
+from app.modules.tenants.models import (  # noqa: F401 — register metadata
+    Tenant,
+    TenantProfile,
+    TenantSetting,
+)
 
 config = context.config
 
@@ -20,16 +24,11 @@ target_metadata = Base.metadata
 
 def _resolve_migration_url() -> str:
     settings = get_settings()
-    url = settings.MIGRATION_DATABASE_URL or settings.effective_database_url()
-    if not url:
-        raise RuntimeError(
-            "MIGRATION_DATABASE_URL or DATABASE_URL must be configured before running Alembic."
-        )
-    return url
+    return settings.require_migration_url()
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode using configured URL."""
+    """Run migrations in 'offline' mode using configured migration URL."""
     url = _resolve_migration_url()
     context.configure(
         url=url,
