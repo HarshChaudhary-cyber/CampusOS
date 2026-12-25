@@ -1,8 +1,10 @@
 """
 Seed disposable `campusos_test` PostgreSQL database for live full-stack Admissions E2E tests.
 
-Safety: fails closed unless both `TEST_DATABASE_URL` and PostgreSQL `current_database()`
-strictly equal `campusos_test`. Never runs against the `campusos` development database.
+Safety: fails closed unless BOTH `TEST_MIGRATION_DATABASE_URL` and `TEST_DATABASE_URL`
+target `campusos_test` and report matching PostgreSQL server/database identity fields
+(`current_database`, `db_oid`, `inet_server_addr`, `inet_server_port`,
+`pg_postmaster_start_time`) before any destructive SQL runs. Never runs against `campusos`.
 """
 
 import asyncio
@@ -10,9 +12,10 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Any
 
 from sqlalchemy import text
 
@@ -23,42 +26,42 @@ if str(BACKEND_DIR) not in sys.path:
 from app.core.config import Settings  # noqa: E402
 from app.core.security import Argon2PasswordService  # noqa: E402
 from app.core.tenancy import TenantContext  # noqa: E402
+from app.database.disposable_guard import (  # noqa: E402
+    assert_disposable_db_url,
+    verify_disposable_connection_pair,
+)
 from app.database.session import DatabaseManager  # noqa: E402
 
-DISPOSABLE_DB_NAME = "campusos_test"
 E2E_TEST_PASSWORD = os.getenv("CAMPUSOS_E2E_PASSWORD", "CampusOSLive2026!")
 
 
-async def seed_e2e_data() -> dict[str, object]:
-    runtime_url = os.getenv("TEST_DATABASE_URL", "").strip()
-    migration_url = os.getenv("TEST_MIGRATION_DATABASE_URL", "").strip()
-    if not runtime_url or not migration_url:
-        raise RuntimeError("TEST_DATABASE_URL and TEST_MIGRATION_DATABASE_URL must be set.")
+async def seed_e2e_data(
+    *,
+    runtime_url: str | None = None,
+    migration_url: str | None = None,
+    manager_factory: Callable[[Settings], Any] = DatabaseManager,
+) -> dict[str, object]:
+    raw_runtime = os.getenv("TEST_DATABASE_URL", "") if runtime_url is None else runtime_url
+    raw_migration = (
+        os.getenv("TEST_MIGRATION_DATABASE_URL", "") if migration_url is None else migration_url
+    )
+    safe_runtime_url = assert_disposable_db_url(raw_runtime, "TEST_DATABASE_URL")
+    safe_migration_url = assert_disposable_db_url(raw_migration, "TEST_MIGRATION_DATABASE_URL")
 
-    for label, dsn in (
-        ("TEST_DATABASE_URL", runtime_url),
-        ("TEST_MIGRATION_DATABASE_URL", migration_url),
-    ):
-        db_name = urlparse(dsn).path.lstrip("/")
-        if db_name != DISPOSABLE_DB_NAME:
-            raise RuntimeError(
-                f"SAFETY BLOCK: {label} must target {DISPOSABLE_DB_NAME!r}, got {db_name!r}."
-            )
-
-    migrator_db = DatabaseManager(
+    migrator_db = manager_factory(
         Settings(
             APP_ENV="test",
-            TEST_DATABASE_URL=migration_url,
+            TEST_DATABASE_URL=safe_migration_url,
             TEST_MIGRATION_DATABASE_URL=None,
             DB_POOL_SIZE=1,
             DB_MAX_OVERFLOW=0,
         )
     )
-    app_db = DatabaseManager(
+    app_db = manager_factory(
         Settings(
             APP_ENV="test",
-            TEST_DATABASE_URL=runtime_url,
-            TEST_MIGRATION_DATABASE_URL=migration_url,
+            TEST_DATABASE_URL=safe_runtime_url,
+            TEST_MIGRATION_DATABASE_URL=safe_migration_url,
             DB_POOL_SIZE=2,
             DB_MAX_OVERFLOW=0,
             DB_STATEMENT_CACHE_SIZE=0,
@@ -66,13 +69,15 @@ async def seed_e2e_data() -> dict[str, object]:
     )
 
     try:
-        async with migrator_db.unscoped_session() as mig:
-            actual_db = (await mig.execute(text("SELECT current_database()"))).scalar_one()
-            if actual_db != DISPOSABLE_DB_NAME:
-                raise RuntimeError(
-                    f"SAFETY BLOCK: PostgreSQL reported current_database()={actual_db!r}."
-                )
+        # Must validate and match BOTH real PostgreSQL identities BEFORE any TRUNCATE or INSERT.
+        await verify_disposable_connection_pair(
+            migrator_db,
+            app_db,
+            migration_label="TEST_MIGRATION_DATABASE_URL",
+            runtime_label="TEST_DATABASE_URL",
+        )
 
+        async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
                     "TRUNCATE TABLE application_status_history, applications, applicants, "
