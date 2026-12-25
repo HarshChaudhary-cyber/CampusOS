@@ -6,6 +6,17 @@ import {
   AuthStatusMessage,
   CatalogEntityStatus,
   CourseItem,
+  CourseOfferingCreateRequest,
+  CourseOfferingItem,
+  CourseOfferingStatus,
+  CourseOfferingUpdateRequest,
+  CourseRegistrationCreateRequest,
+  CourseRegistrationDropRequest,
+  CourseRegistrationItem,
+  CourseSectionCreateRequest,
+  CourseSectionItem,
+  CourseSectionListResponse,
+  CourseSectionUpdateRequest,
   CourseType,
   CurriculumCategory,
   CurriculumEntryItem,
@@ -276,6 +287,135 @@ export async function updateCurriculumEntry(
 export async function deleteCurriculumEntry(entryId: string): Promise<AuthStatusMessage> {
   return apiRequest<AuthStatusMessage>(`/academics/curricula/${entryId}`, {
     method: "DELETE",
+    requireCsrf: true,
+  });
+}
+
+// Course Offerings
+export async function fetchCourseOfferings(params?: {
+  academic_term_id?: string;
+  program_id?: string;
+  department_id?: string;
+  status?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<PaginatedResponse<CourseOfferingItem>> {
+  return apiRequest<PaginatedResponse<CourseOfferingItem>>(
+    `/academics/offerings${buildQuery(params ?? {})}`
+  );
+}
+
+export async function fetchCourseOffering(offeringId: string): Promise<CourseOfferingItem> {
+  return apiRequest<CourseOfferingItem>(`/academics/offerings/${offeringId}`);
+}
+
+export async function createCourseOffering(
+  payload: CourseOfferingCreateRequest
+): Promise<CourseOfferingItem> {
+  return apiRequest<CourseOfferingItem>("/academics/offerings", {
+    method: "POST",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function updateCourseOffering(
+  offeringId: string,
+  payload: CourseOfferingUpdateRequest
+): Promise<CourseOfferingItem> {
+  return apiRequest<CourseOfferingItem>(`/academics/offerings/${offeringId}`, {
+    method: "PATCH",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function transitionCourseOfferingStatus(
+  offeringId: string,
+  status: CourseOfferingStatus
+): Promise<CourseOfferingItem> {
+  return apiRequest<CourseOfferingItem>(`/academics/offerings/${offeringId}/status`, {
+    method: "POST",
+    body: { status },
+    requireCsrf: true,
+  });
+}
+
+// Course Sections
+export async function fetchOfferingSections(
+  offeringId: string
+): Promise<CourseSectionListResponse> {
+  return apiRequest<CourseSectionListResponse>(`/academics/offerings/${offeringId}/sections`);
+}
+
+export async function createOfferingSection(
+  offeringId: string,
+  payload: CourseSectionCreateRequest
+): Promise<CourseSectionItem> {
+  return apiRequest<CourseSectionItem>(`/academics/offerings/${offeringId}/sections`, {
+    method: "POST",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function updateCourseSection(
+  sectionId: string,
+  payload: CourseSectionUpdateRequest
+): Promise<CourseSectionItem> {
+  return apiRequest<CourseSectionItem>(`/academics/sections/${sectionId}`, {
+    method: "PATCH",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+// Course Registrations
+export async function fetchSectionRegistrations(
+  sectionId: string,
+  params?: {
+    status?: string;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<PaginatedResponse<CourseRegistrationItem>> {
+  return apiRequest<PaginatedResponse<CourseRegistrationItem>>(
+    `/academics/sections/${sectionId}/registrations${buildQuery(params ?? {})}`
+  );
+}
+
+export async function fetchCourseRegistrations(params?: {
+  student_id?: string;
+  section_id?: string;
+  offering_id?: string;
+  academic_term_id?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<PaginatedResponse<CourseRegistrationItem>> {
+  return apiRequest<PaginatedResponse<CourseRegistrationItem>>(
+    `/academics/registrations${buildQuery(params ?? {})}`
+  );
+}
+
+export async function registerStudentInSection(
+  payload: CourseRegistrationCreateRequest
+): Promise<CourseRegistrationItem> {
+  return apiRequest<CourseRegistrationItem>("/academics/registrations", {
+    method: "POST",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function dropCourseRegistration(
+  registrationId: string,
+  payload: CourseRegistrationDropRequest = {}
+): Promise<CourseRegistrationItem> {
+  return apiRequest<CourseRegistrationItem>(`/academics/registrations/${registrationId}/drop`, {
+    method: "POST",
+    body: payload,
     requireCsrf: true,
   });
 }

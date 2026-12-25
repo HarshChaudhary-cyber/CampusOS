@@ -533,3 +533,127 @@ export interface StudentAcademicAssociationListResponse {
   student_id: string;
   items: StudentAcademicAssociationItem[];
 }
+
+export type CourseOfferingStatus = "draft" | "open" | "closed" | "archived";
+export type CourseSectionStatus = "open" | "closed" | "archived";
+export type CourseRegistrationStatus = "registered" | "dropped";
+
+export interface CourseOfferingItem {
+  id: string;
+  tenant_id: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  course_id: string;
+  course_code: string;
+  course_title: string;
+  course_credits: number;
+  course_type: string;
+  academic_year_id: string;
+  academic_year_code: string;
+  academic_year_name: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  academic_term_status: string;
+  program_id: string | null;
+  program_code: string | null;
+  program_name: string | null;
+  status: CourseOfferingStatus;
+  notes: string | null;
+  section_count: number;
+  total_capacity: number;
+  total_enrolled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourseOfferingCreateRequest {
+  course_id: string;
+  academic_term_id: string;
+  program_id?: string | null;
+  notes?: string | null;
+}
+
+export interface CourseOfferingUpdateRequest {
+  program_id?: string | null;
+  notes?: string | null;
+}
+
+export interface CourseSectionItem {
+  id: string;
+  tenant_id: string;
+  offering_id: string;
+  section_code: string;
+  section_name: string;
+  max_capacity: number;
+  current_enrollment: number;
+  remaining_seats: number;
+  status: CourseSectionStatus;
+  faculty_user_id: string | null;
+  room_reference: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourseSectionListResponse {
+  tenant_id: string;
+  offering_id: string;
+  items: CourseSectionItem[];
+  total: number;
+}
+
+export interface CourseSectionCreateRequest {
+  section_code: string;
+  section_name: string;
+  max_capacity: number;
+  status?: CourseSectionStatus;
+  faculty_user_id?: string | null;
+  room_reference?: string | null;
+}
+
+export interface CourseSectionUpdateRequest {
+  section_name?: string;
+  max_capacity?: number;
+  status?: CourseSectionStatus;
+  faculty_user_id?: string | null;
+  room_reference?: string | null;
+}
+
+export interface CourseRegistrationItem {
+  id: string;
+  tenant_id: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  student_status: string;
+  program_id: string | null;
+  program_code: string | null;
+  cohort_label: string | null;
+  offering_id: string;
+  course_id: string;
+  course_code: string;
+  course_title: string;
+  course_credits: number;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  section_id: string;
+  section_code: string;
+  section_name: string;
+  status: CourseRegistrationStatus;
+  registered_at: string;
+  dropped_at: string | null;
+  drop_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CourseRegistrationCreateRequest {
+  student_id: string;
+  section_id: string;
+}
+
+export interface CourseRegistrationDropRequest {
+  reason?: string | null;
+}

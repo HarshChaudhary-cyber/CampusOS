@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
+from app.modules.academics.offerings_service import AcademicOfferingsService
 from app.modules.academics.schemas import (
     AcademicLifecycleStatusRequest,
     AcademicTermCreateRequest,
@@ -16,6 +17,19 @@ from app.modules.academics.schemas import (
     CourseCreateRequest,
     CourseItem,
     CourseListResponse,
+    CourseOfferingCreateRequest,
+    CourseOfferingItem,
+    CourseOfferingLifecycleRequest,
+    CourseOfferingListResponse,
+    CourseOfferingUpdateRequest,
+    CourseRegistrationCreateRequest,
+    CourseRegistrationDropRequest,
+    CourseRegistrationItem,
+    CourseRegistrationListResponse,
+    CourseSectionCreateRequest,
+    CourseSectionItem,
+    CourseSectionListResponse,
+    CourseSectionUpdateRequest,
     CourseUpdateRequest,
     CurriculumCreateRequest,
     CurriculumEntryItem,
@@ -69,10 +83,43 @@ _DEP_CURRICULUM_MANAGE = Depends(
         "academic.curriculum.manage", require_csrf=True, allow_subscope=True
     )
 )
+_DEP_OFFERING_VIEW = Depends(
+    require_institutional_permission("academic.offering.view", allow_subscope=True)
+)
+_DEP_OFFERING_MANAGE = Depends(
+    require_institutional_permission(
+        "academic.offering.manage", require_csrf=True, allow_subscope=True
+    )
+)
+_DEP_SECTION_VIEW = Depends(
+    require_institutional_permission("academic.section.view", allow_subscope=True)
+)
+_DEP_SECTION_MANAGE = Depends(
+    require_institutional_permission(
+        "academic.section.manage", require_csrf=True, allow_subscope=True
+    )
+)
+_DEP_REGISTRATION_VIEW = Depends(
+    require_institutional_permission("academic.registration.view", allow_subscope=True)
+)
+_DEP_REGISTRATION_MANAGE = Depends(
+    require_institutional_permission(
+        "academic.registration.manage", require_csrf=True, allow_subscope=True
+    )
+)
+_DEP_REGISTRATION_DROP = Depends(
+    require_institutional_permission(
+        "academic.registration.drop", require_csrf=True, allow_subscope=True
+    )
+)
 
 
 def _service(request: Request) -> AcademicFoundationService:
     return AcademicFoundationService(get_db_manager_required(request))
+
+
+def _offerings_service(request: Request) -> AcademicOfferingsService:
+    return AcademicOfferingsService(get_db_manager_required(request))
 
 
 # ---------------------------------------------------------------------------
@@ -515,3 +562,292 @@ async def delete_curriculum_entry(
         entry_id=entry_id,
     )
     return AuthStatusMessage(status="curriculum_removed", detail="Curriculum entry removed.")
+
+
+# ---------------------------------------------------------------------------
+# Course Offerings
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/offerings",
+    response_model=CourseOfferingListResponse,
+    summary="List course offerings",
+)
+async def list_offerings(
+    request: Request,
+    academic_term_id: Annotated[UUID | None, Query()] = None,
+    program_id: Annotated[UUID | None, Query()] = None,
+    department_id: Annotated[UUID | None, Query()] = None,
+    status_filter: str | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    authz: AuthorizedTenantContext = _DEP_OFFERING_VIEW,
+) -> CourseOfferingListResponse:
+    items, total = await _offerings_service(request).list_offerings(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        academic_term_id=academic_term_id,
+        program_id=program_id,
+        department_id=department_id,
+        status_filter=status_filter,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+    return CourseOfferingListResponse(
+        tenant_id=authz.tenant_ctx.tenant_id,
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/offerings",
+    response_model=CourseOfferingItem,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a course offering for an academic term",
+)
+async def create_offering(
+    payload: CourseOfferingCreateRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_OFFERING_MANAGE,
+) -> CourseOfferingItem:
+    return await _offerings_service(request).create_offering(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        payload=payload,
+    )
+
+
+@router.get(
+    "/offerings/{offering_id}",
+    response_model=CourseOfferingItem,
+    summary="Retrieve a course offering",
+)
+async def get_offering(
+    offering_id: UUID,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_OFFERING_VIEW,
+) -> CourseOfferingItem:
+    return await _offerings_service(request).get_offering(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        offering_id=offering_id,
+    )
+
+
+@router.patch(
+    "/offerings/{offering_id}",
+    response_model=CourseOfferingItem,
+    summary="Update a course offering",
+)
+async def update_offering(
+    offering_id: UUID,
+    payload: CourseOfferingUpdateRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_OFFERING_MANAGE,
+) -> CourseOfferingItem:
+    return await _offerings_service(request).update_offering(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        offering_id=offering_id,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/offerings/{offering_id}/status",
+    response_model=CourseOfferingItem,
+    summary="Transition course offering lifecycle status",
+)
+async def transition_offering_status(
+    offering_id: UUID,
+    payload: CourseOfferingLifecycleRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_OFFERING_MANAGE,
+) -> CourseOfferingItem:
+    return await _offerings_service(request).transition_offering_status(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        offering_id=offering_id,
+        payload=payload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Course Sections
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/offerings/{offering_id}/sections",
+    response_model=CourseSectionListResponse,
+    summary="List sections of a course offering",
+)
+async def list_sections(
+    offering_id: UUID,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_SECTION_VIEW,
+) -> CourseSectionListResponse:
+    items = await _offerings_service(request).list_sections(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        offering_id=offering_id,
+    )
+    return CourseSectionListResponse(
+        tenant_id=authz.tenant_ctx.tenant_id,
+        offering_id=offering_id,
+        items=items,
+        total=len(items),
+    )
+
+
+@router.post(
+    "/offerings/{offering_id}/sections",
+    response_model=CourseSectionItem,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a section within a course offering",
+)
+async def create_section(
+    offering_id: UUID,
+    payload: CourseSectionCreateRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_SECTION_MANAGE,
+) -> CourseSectionItem:
+    return await _offerings_service(request).create_section(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        offering_id=offering_id,
+        payload=payload,
+    )
+
+
+@router.patch(
+    "/sections/{section_id}",
+    response_model=CourseSectionItem,
+    summary="Update a course section",
+)
+async def update_section(
+    section_id: UUID,
+    payload: CourseSectionUpdateRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_SECTION_MANAGE,
+) -> CourseSectionItem:
+    return await _offerings_service(request).update_section(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        section_id=section_id,
+        payload=payload,
+    )
+
+
+@router.get(
+    "/sections/{section_id}/registrations",
+    response_model=CourseRegistrationListResponse,
+    summary="List student registrations for a course section",
+)
+async def list_section_registrations(
+    section_id: UUID,
+    request: Request,
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    authz: AuthorizedTenantContext = _DEP_REGISTRATION_VIEW,
+) -> CourseRegistrationListResponse:
+    items, total = await _offerings_service(request).list_registrations(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        section_id=section_id,
+        status_filter=status_filter,
+        limit=limit,
+        offset=offset,
+    )
+    return CourseRegistrationListResponse(
+        tenant_id=authz.tenant_ctx.tenant_id,
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Student Course Registrations
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/registrations",
+    response_model=CourseRegistrationListResponse,
+    summary="List student course registrations",
+)
+async def list_registrations(
+    request: Request,
+    student_id: Annotated[UUID | None, Query()] = None,
+    section_id: Annotated[UUID | None, Query()] = None,
+    offering_id: Annotated[UUID | None, Query()] = None,
+    academic_term_id: Annotated[UUID | None, Query()] = None,
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    authz: AuthorizedTenantContext = _DEP_REGISTRATION_VIEW,
+) -> CourseRegistrationListResponse:
+    items, total = await _offerings_service(request).list_registrations(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        student_id=student_id,
+        section_id=section_id,
+        offering_id=offering_id,
+        academic_term_id=academic_term_id,
+        status_filter=status_filter,
+        limit=limit,
+        offset=offset,
+    )
+    return CourseRegistrationListResponse(
+        tenant_id=authz.tenant_ctx.tenant_id,
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/registrations",
+    response_model=CourseRegistrationItem,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register an eligible student in a course section",
+)
+async def register_student(
+    payload: CourseRegistrationCreateRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_REGISTRATION_MANAGE,
+) -> CourseRegistrationItem:
+    return await _offerings_service(request).register_student(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/registrations/{registration_id}/drop",
+    response_model=CourseRegistrationItem,
+    summary="Drop a student course registration and restore section capacity",
+)
+async def drop_registration(
+    registration_id: UUID,
+    payload: CourseRegistrationDropRequest,
+    request: Request,
+    authz: AuthorizedTenantContext = _DEP_REGISTRATION_DROP,
+) -> CourseRegistrationItem:
+    return await _offerings_service(request).drop_registration(
+        identity=authz.identity,
+        tenant_ctx=authz.tenant_ctx,
+        registration_id=registration_id,
+        payload=payload,
+    )

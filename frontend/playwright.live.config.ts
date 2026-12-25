@@ -35,5 +35,15 @@ export default defineConfig({
       testMatch: /sis-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "academics-registration-live-desktop",
+      testMatch: /academics-registration-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "academics-registration-live-mobile",
+      testMatch: /academics-registration-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

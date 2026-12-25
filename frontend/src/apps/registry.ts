@@ -75,7 +75,7 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     workspace: "Academics",
     category: "Academic Core",
     description:
-      "Academic years, terms, degree programs, course catalog, and versioned program curricula.",
+      "Academic years, terms, degree programs, course catalog, curricula, course offerings, sections, and student registration.",
     implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
   },

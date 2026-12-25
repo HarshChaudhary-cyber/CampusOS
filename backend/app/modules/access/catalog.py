@@ -284,11 +284,57 @@ SIS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+ACADEMIC_REGISTRATION_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.offering.view"),
+        code="academic.offering.view",
+        scope_category="institutional",
+        description="View term-based course offerings within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.offering.manage"),
+        code="academic.offering.manage",
+        scope_category="institutional",
+        description="Create, update, open, close, and archive course offerings within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.section.view"),
+        code="academic.section.view",
+        scope_category="institutional",
+        description="View course sections and enrollment capacity within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.section.manage"),
+        code="academic.section.manage",
+        scope_category="institutional",
+        description="Create and update course section capacity and status within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.registration.view"),
+        code="academic.registration.view",
+        scope_category="institutional",
+        description="View section enrollments and student course registrations within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.registration.manage"),
+        code="academic.registration.manage",
+        scope_category="institutional",
+        description="Register eligible students into open course sections within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.registration.drop"),
+        code="academic.registration.drop",
+        scope_category="institutional",
+        description="Drop student course registrations and restore section capacity within scope.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
     *ADMISSIONS_PERMISSION_CATALOG,
     *SIS_PERMISSION_CATALOG,
+    *ACADEMIC_REGISTRATION_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -614,12 +660,43 @@ SIS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "academic.offering.view",
+        "academic.offering.manage",
+        "academic.section.view",
+        "academic.section.manage",
+        "academic.registration.view",
+        "academic.registration.manage",
+        "academic.registration.drop",
+    ),
+    RoleKey.REGISTRAR: (
+        "academic.offering.view",
+        "academic.offering.manage",
+        "academic.section.view",
+        "academic.section.manage",
+        "academic.registration.view",
+        "academic.registration.manage",
+        "academic.registration.drop",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "academic.offering.view",
+        "academic.offering.manage",
+        "academic.section.view",
+        "academic.section.manage",
+        "academic.registration.view",
+        "academic.registration.manage",
+        "academic.registration.drop",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
         *ACADEMIC_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ADMISSIONS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *SIS_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

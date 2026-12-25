@@ -12,6 +12,9 @@ from app.modules.academics.models import (  # noqa: F401 — register academic m
     AcademicTerm,
     AcademicYear,
     Course,
+    CourseOffering,
+    CourseRegistration,
+    CourseSection,
     Program,
     ProgramCurriculum,
 )

@@ -6,6 +6,7 @@ import {
   BookOpen,
   CalendarDays,
   CheckCircle2,
+  ClipboardList,
   Edit3,
   GraduationCap,
   Layers,
@@ -13,7 +14,9 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  UserPlus,
 } from "lucide-react";
+import { OfferingsRegistrationTab } from "@/apps/academics/OfferingsRegistrationTab";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { fetchDepartments } from "@/lib/access-client";
 import { AuthApiError } from "@/lib/auth-client";
@@ -54,7 +57,14 @@ import {
 } from "@/types/api";
 import { AccessDeniedState, EmptyState, ErrorState, LoadingState } from "@/components/ui/StatusStates";
 
-type AcademicTabId = "years" | "terms" | "programs" | "courses" | "curricula";
+type AcademicTabId =
+  | "years"
+  | "terms"
+  | "programs"
+  | "courses"
+  | "curricula"
+  | "offerings"
+  | "registrations";
 
 interface PendingConfirmation {
   label: string;
@@ -100,6 +110,14 @@ export function AcademicsApp() {
   const canManageCourses = hasPermission("academic.course.manage");
   const canViewCurricula = hasPermission("academic.curriculum.view");
   const canManageCurricula = hasPermission("academic.curriculum.manage");
+  const canViewOfferings = hasPermission("academic.offering.view");
+  const canManageOfferings = hasPermission("academic.offering.manage");
+  const canViewSections = hasPermission("academic.section.view");
+  const canManageSections = hasPermission("academic.section.manage");
+  const canViewRegistrations = hasPermission("academic.registration.view");
+  const canManageRegistrations = hasPermission("academic.registration.manage");
+  const canDropRegistrations = hasPermission("academic.registration.drop");
+  const canViewStudents = hasPermission("sis.student.view");
   const canViewDepartments = hasPermission("department.view");
 
   const availableTabs = useMemo(
@@ -110,8 +128,28 @@ export function AcademicsApp() {
         { id: "programs" as const, label: "Programs", icon: GraduationCap, allowed: canViewPrograms },
         { id: "courses" as const, label: "Course Catalog", icon: BookOpen, allowed: canViewCourses },
         { id: "curricula" as const, label: "Curriculum", icon: Layers, allowed: canViewCurricula },
+        {
+          id: "offerings" as const,
+          label: "Offerings & Sections",
+          icon: ClipboardList,
+          allowed: canViewOfferings || canViewSections,
+        },
+        {
+          id: "registrations" as const,
+          label: "Student Registration",
+          icon: UserPlus,
+          allowed: canViewRegistrations,
+        },
       ].filter((t) => t.allowed),
-    [canViewStructure, canViewPrograms, canViewCourses, canViewCurricula]
+    [
+      canViewStructure,
+      canViewPrograms,
+      canViewCourses,
+      canViewCurricula,
+      canViewOfferings,
+      canViewSections,
+      canViewRegistrations,
+    ]
   );
 
   const [activeTab, setActiveTab] = useState<AcademicTabId>("years");
@@ -691,7 +729,9 @@ export function AcademicsApp() {
       )}
 
       {/* Search & Filter toolbar for catalog/calendar tabs */}
-      {resolvedTab !== "curricula" && (
+      {resolvedTab !== "curricula" &&
+        resolvedTab !== "offerings" &&
+        resolvedTab !== "registrations" && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <div className="relative">
             <Search
@@ -1681,6 +1721,27 @@ export function AcademicsApp() {
                 </div>
               )}
             </div>
+          )}
+
+          {(resolvedTab === "offerings" || resolvedTab === "registrations") && (
+            <OfferingsRegistrationTab
+              mode={resolvedTab}
+              tenantId={user.tenant_id}
+              terms={terms}
+              programs={programs}
+              courses={courses}
+              canViewOfferings={canViewOfferings}
+              canManageOfferings={canManageOfferings}
+              canViewSections={canViewSections}
+              canManageSections={canManageSections}
+              canViewRegistrations={canViewRegistrations}
+              canManageRegistrations={canManageRegistrations}
+              canDropRegistrations={canDropRegistrations}
+              canViewStudents={canViewStudents}
+              onStatus={setStatusMsg}
+              onError={setErrorMsg}
+              onNavigateToRegistrations={() => setActiveTab("registrations")}
+            />
           )}
         </>
       )}
