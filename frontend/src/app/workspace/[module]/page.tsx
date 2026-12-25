@@ -9,6 +9,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { SisApp } from "@/apps/SisApp";
 
 export default async function ModuleRoutePage({
   params,
@@ -53,6 +54,8 @@ export default async function ModuleRoutePage({
               <AcademicsApp />
             ) : mod.id === "admissions" ? (
               <AdmissionsApp />
+            ) : mod.id === "sis" ? (
+              <SisApp />
             ) : (
               <EmptyState
                 title="Module Route Reserved (Foundation Milestone)"

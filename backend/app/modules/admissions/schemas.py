@@ -547,6 +547,8 @@ class ApplicationSummaryItem(BaseModel):
     program_name: str
     department_id: UUID
     status: str
+    converted_student_id: UUID | None = None
+    converted_student_number: str | None = None
     submitted_at: datetime | None
     reviewed_at: datetime | None
     decision_at: datetime | None

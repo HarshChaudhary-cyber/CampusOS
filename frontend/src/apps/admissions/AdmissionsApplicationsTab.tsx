@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   CheckCircle2,
   Clock,
   FileCheck2,
+  GraduationCap,
   Plus,
   Search,
   Send,
@@ -12,6 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  AcademicYearItem,
   AdmissionCycleDetailItem,
   AdmissionCycleSummaryItem,
   ApplicantSummaryItem,
@@ -20,6 +23,7 @@ import {
   ApplicationSummaryItem,
   ProgramItem,
 } from "@/types/api";
+import { convertApprovedApplication, formatSisApiError } from "@/lib/sis-client";
 import {
   createApplication,
   decideApplication,
@@ -53,10 +57,12 @@ export function AdmissionsApplicationsTab({
   cycles,
   applicants,
   programsCatalog,
+  academicYears = [],
   selectedApplicationId,
   canCreateApplications,
   canReviewApplications,
   canDecideApplications,
+  canConvertStudents = false,
   busy,
   onSearchChange,
   onCycleFilterChange,
@@ -83,10 +89,12 @@ export function AdmissionsApplicationsTab({
   cycles: AdmissionCycleSummaryItem[];
   applicants: ApplicantSummaryItem[];
   programsCatalog: ProgramItem[];
+  academicYears?: AcademicYearItem[];
   selectedApplicationId: string | null;
   canCreateApplications: boolean;
   canReviewApplications: boolean;
   canDecideApplications: boolean;
+  canConvertStudents?: boolean;
   busy: boolean;
   onSearchChange: (q: string) => void;
   onCycleFilterChange: (id: string) => void;
@@ -114,13 +122,23 @@ export function AdmissionsApplicationsTab({
   const [createApplicantId, setCreateApplicantId] = useState("");
   const [createAnswers, setCreateAnswers] = useState<Record<string, unknown>>({});
 
-  // Edit / Review / Reject / Withdraw controls inside detail view
+  // Edit / Review / Reject / Withdraw / Convert controls inside detail view
   const [draftAnswers, setDraftAnswers] = useState<Record<string, unknown>>({});
   const [reviewNotes, setReviewNotes] = useState("");
   const [decisionNotes, setDecisionNotes] = useState("");
   const [withdrawReason, setWithdrawReason] = useState("");
+  const [convertAcademicYearId, setConvertAcademicYearId] = useState("");
+  const [convertPreferredName, setConvertPreferredName] = useState("");
+  const [convertInstitutionalEmail, setConvertInstitutionalEmail] = useState("");
+  const [convertNotes, setConvertNotes] = useState("");
 
   const openCycles = useMemo(() => cycles.filter((c) => c.status === "open"), [cycles]);
+  const onErrorRef = useRef(onError);
+  const onSessionExpiredRef = useRef(onSessionExpired);
+  useEffect(() => {
+    onErrorRef.current = onError;
+    onSessionExpiredRef.current = onSessionExpired;
+  }, [onError, onSessionExpired]);
 
   useEffect(() => {
     if (!selectedApplicationId) {
@@ -138,14 +156,18 @@ export function AdmissionsApplicationsTab({
         setReviewNotes("");
         setDecisionNotes("");
         setWithdrawReason("");
+        setConvertAcademicYearId("");
+        setConvertPreferredName("");
+        setConvertInstitutionalEmail("");
+        setConvertNotes("");
         const cycleDet = await fetchAdmissionCycleDetail(detail.cycle_id).catch(() => null);
         if (!cancelled) setSelectedCycleForDetail(cycleDet);
       })
       .catch((err) => {
         if (cancelled) return;
         const parsed = formatAdmissionsApiError(err, "Failed to load application details.");
-        if (parsed.isSessionExpired) onSessionExpired();
-        onError(parsed.message);
+        if (parsed.isSessionExpired) onSessionExpiredRef.current();
+        onErrorRef.current(parsed.message);
       })
       .finally(() => {
         if (!cancelled) setDetailLoading(false);
@@ -153,7 +175,7 @@ export function AdmissionsApplicationsTab({
     return () => {
       cancelled = true;
     };
-  }, [selectedApplicationId, onError, onSessionExpired]);
+  }, [selectedApplicationId]);
 
   const handleSelectCreateCycle = async (cid: string) => {
     setCreateCycleId(cid);
@@ -316,6 +338,32 @@ export function AdmissionsApplicationsTab({
     });
   };
 
+  const handleConvertToStudent = () => {
+    if (!selectedDetail) return;
+    onConfirm({
+      title: `Convert ${selectedDetail.application_number} to Student Record?`,
+      detail: `Allocates a unique institutional student number and enrolls ${selectedDetail.applicant_name} in ${selectedDetail.program_code} — ${selectedDetail.program_name}.`,
+      confirmLabel: "Create Student Record",
+      run: async () => {
+        try {
+          const created = await convertApprovedApplication({
+            application_id: selectedDetail.id,
+            academic_year_id: convertAcademicYearId || undefined,
+            preferred_name: convertPreferredName.trim() || undefined,
+            institutional_email: convertInstitutionalEmail.trim() || undefined,
+            notes: convertNotes.trim() || undefined,
+          });
+          onSuccess(
+            `Created student record ${created.student_number} from application ${selectedDetail.application_number}.`
+          );
+          await reloadDetailAndList(selectedDetail.id);
+        } catch (err) {
+          onError(formatSisApiError(err, "Unable to convert application to student record."));
+        }
+      },
+    });
+  };
+
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const makerCheckerBlocked =
     selectedDetail !== null &&
@@ -330,8 +378,13 @@ export function AdmissionsApplicationsTab({
     selectedDetail?.status === "draft" && canCreateApplications && cycleIsOpenForDetail;
   const canReview = selectedDetail?.status === "submitted" && canReviewApplications;
   const canDecide = selectedDetail?.status === "under_review" && canDecideApplications;
+  const canConvert =
+    selectedDetail?.status === "approved" &&
+    !selectedDetail.converted_student_id &&
+    canConvertStudents;
   const canWithdraw =
     selectedDetail !== null &&
+    !selectedDetail.converted_student_id &&
     canCreateApplications &&
     ["draft", "submitted", "under_review", "approved"].includes(selectedDetail.status);
 
@@ -792,6 +845,103 @@ export function AdmissionsApplicationsTab({
                   <span>Reject Application</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {selectedDetail.converted_student_number && (
+            <div
+              role="status"
+              className="p-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div className="flex items-center gap-2 font-semibold text-emerald-700 dark:text-emerald-300">
+                <GraduationCap className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>
+                  Enrolled Student Record:{" "}
+                  <span className="font-mono">{selectedDetail.converted_student_number}</span>
+                </span>
+              </div>
+              <Link
+                href="/workspace/sis"
+                className="text-xs font-semibold text-[#2864E8] hover:underline"
+              >
+                Open SIS Workspace →
+              </Link>
+            </div>
+          )}
+
+          {canConvert && (
+            <div className="p-3 rounded-lg border border-[#2864E8]/35 bg-[var(--campus-surface)] space-y-2.5">
+              <h4 className="text-xs font-bold flex items-center gap-1.5">
+                <GraduationCap className="w-4 h-4 text-[#2864E8]" aria-hidden="true" />
+                <span>Convert Approved Application to Student Record (SIS)</span>
+              </h4>
+              <p className="text-[11px] text-[var(--campus-muted)]">
+                Allocates a concurrency-safe student number and initializes the canonical student
+                profile and academic program association.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium">
+                    Cohort Academic Year (Optional)
+                  </span>
+                  <select
+                    aria-label="Conversion Academic Year"
+                    value={convertAcademicYearId}
+                    onChange={(e) => setConvertAcademicYearId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-canvas)]"
+                  >
+                    <option value="">Use Admission Cycle Cohort</option>
+                    {academicYears.map((y) => (
+                      <option key={y.id} value={y.id}>
+                        {y.code} — {y.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium">
+                    Institutional Email (Optional)
+                  </span>
+                  <input
+                    type="email"
+                    value={convertInstitutionalEmail}
+                    onChange={(e) => setConvertInstitutionalEmail(e.target.value)}
+                    placeholder="student@university.edu"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-canvas)]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium">
+                    Preferred Name (Optional)
+                  </span>
+                  <input
+                    type="text"
+                    value={convertPreferredName}
+                    onChange={(e) => setConvertPreferredName(e.target.value)}
+                    placeholder="Optional preferred display name"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-canvas)]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium">Enrollment Notes (Optional)</span>
+                  <input
+                    type="text"
+                    value={convertNotes}
+                    onChange={(e) => setConvertNotes(e.target.value)}
+                    placeholder="Initial SIS enrollment notes"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-canvas)]"
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleConvertToStudent}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2864E8] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <GraduationCap className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Convert to Student Record</span>
+              </button>
             </div>
           )}
 

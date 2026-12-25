@@ -61,10 +61,11 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     routeSlug: "sis",
     workspace: "Academics",
     category: "Academic Core",
-    description: "Planned canonical student master profiles, progression, and status transitions.",
-    implementedInFoundation: false,
-    demoVisibleTo: ["admin", "faculty"],
-    requiredPermissions: ["department.view", "institution.manage"],
+    description:
+      "Canonical student directory, approved admission conversions, student profiles, and academic associations.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: ["sis.student.view", "sis.academic.view"],
   },
   {
     id: "academics",

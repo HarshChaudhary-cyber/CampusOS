@@ -165,6 +165,10 @@ test.describe.serial("Admissions Real Full-Stack Integration (FastAPI + PostgreS
     await expect(submitDialog).toBeVisible();
     await submitDialog.getByRole("button", { name: /^Submit Application$/i }).click();
     await expect(page.getByText(/ADM-LIVE27-000001 submitted for review/i)).toBeVisible();
+    // Wait for post-submit table reload to finish before switching active institution context
+    await expect(
+      page.locator("tr", { hasText: "ADM-LIVE27-000001" }).getByText(/Submitted/i)
+    ).toBeVisible();
 
     // 6. Switch institution from Alpha University -> Beta University (student): stale Alpha data must disappear!
     await instSelect.selectOption(betaOption!);

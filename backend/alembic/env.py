@@ -39,6 +39,11 @@ from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     UserCredential,
     UserSession,
 )
+from app.modules.sis.models import (  # noqa: F401 — register SIS metadata
+    Student,
+    StudentAcademicAssociation,
+    StudentNumberCounter,
+)
 from app.modules.tenants.models import (  # noqa: F401 — register tenant metadata
     Tenant,
     TenantProfile,

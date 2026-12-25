@@ -66,6 +66,7 @@ export function AdmissionsApp() {
   const canCreateApplications = hasPermission("admissions.application.create");
   const canReviewApplications = hasPermission("admissions.application.review");
   const canDecideApplications = hasPermission("admissions.application.decide");
+  const canConvertStudents = hasPermission("sis.student.convert");
   const canViewPrograms = hasPermission("academic.program.view");
   const canViewStructure = hasPermission("academic.structure.view");
 
@@ -149,6 +150,16 @@ export function AdmissionsApp() {
   const [appStatusFilter, setAppStatusFilter] = useState("");
   const [appPage, setAppPage] = useState(0);
   const [selectedApplicationId, setSelectedApplicationId] = useState<string | null>(null);
+
+  const handleChildError = useCallback((msg: string) => {
+    setStatusMsg(null);
+    setErrorMsg(msg);
+  }, []);
+
+  const handleChildSuccess = useCallback((msg: string) => {
+    setErrorMsg(null);
+    setStatusMsg(msg);
+  }, []);
 
   const handleSessionExpired = useCallback(() => {
     void refreshAuth();
@@ -565,14 +576,8 @@ export function AdmissionsApp() {
               onStatusFilterChange={setCycleStatusFilter}
               onPageChange={setCyclePage}
               onBusyChange={setBusy}
-              onError={(msg) => {
-                setStatusMsg(null);
-                setErrorMsg(msg);
-              }}
-              onSuccess={(msg) => {
-                setErrorMsg(null);
-                setStatusMsg(msg);
-              }}
+              onError={handleChildError}
+              onSuccess={handleChildSuccess}
               onSessionExpired={handleSessionExpired}
               onConfirm={setPendingConfirm}
               onReload={loadAdmissionsData}
@@ -593,14 +598,8 @@ export function AdmissionsApp() {
               onStatusFilterChange={setApplicantStatusFilter}
               onPageChange={setApplicantPage}
               onBusyChange={setBusy}
-              onError={(msg) => {
-                setStatusMsg(null);
-                setErrorMsg(msg);
-              }}
-              onSuccess={(msg) => {
-                setErrorMsg(null);
-                setStatusMsg(msg);
-              }}
+              onError={handleChildError}
+              onSuccess={handleChildSuccess}
               onSessionExpired={handleSessionExpired}
               onReload={loadAdmissionsData}
             />
@@ -620,10 +619,12 @@ export function AdmissionsApp() {
               cycles={allCyclesForSelect}
               applicants={allApplicantsForSelect}
               programsCatalog={programsCatalog}
+              academicYears={academicYears}
               selectedApplicationId={selectedApplicationId}
               canCreateApplications={canCreateApplications}
               canReviewApplications={canReviewApplications}
               canDecideApplications={canDecideApplications}
+              canConvertStudents={canConvertStudents}
               busy={busy}
               onSearchChange={setAppQuery}
               onCycleFilterChange={setAppCycleFilter}
@@ -632,14 +633,8 @@ export function AdmissionsApp() {
               onPageChange={setAppPage}
               onSelectApplicationId={setSelectedApplicationId}
               onBusyChange={setBusy}
-              onError={(msg) => {
-                setStatusMsg(null);
-                setErrorMsg(msg);
-              }}
-              onSuccess={(msg) => {
-                setErrorMsg(null);
-                setStatusMsg(msg);
-              }}
+              onError={handleChildError}
+              onSuccess={handleChildSuccess}
               onSessionExpired={handleSessionExpired}
               onConfirm={setPendingConfirm}
               onReload={loadAdmissionsData}

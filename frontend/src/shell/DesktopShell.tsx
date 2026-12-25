@@ -27,6 +27,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { SisApp } from "@/apps/SisApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
@@ -321,6 +322,8 @@ export function DesktopShell() {
                 <AcademicsApp />
               ) : win.moduleId === "admissions" ? (
                 <AdmissionsApp />
+              ) : win.moduleId === "sis" ? (
+                <SisApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

@@ -50,6 +50,7 @@ from app.modules.admissions.schemas import (
     FormSchemaDefinition,
     validate_submitted_form_data,
 )
+from app.modules.sis.models import Student
 
 _ALLOWED_CYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
     "draft": frozenset({"scheduled", "open", "archived"}),
@@ -488,6 +489,8 @@ class AdmissionsService:
                     Program.code,
                     Program.name,
                     Program.department_id,
+                    Student.id,
+                    Student.student_number,
                 )
                 .join(
                     AdmissionCycle,
@@ -503,6 +506,11 @@ class AdmissionsService:
                     Program,
                     (Program.tenant_id == Application.tenant_id)
                     & (Program.id == Application.program_id),
+                )
+                .outerjoin(
+                    Student,
+                    (Student.tenant_id == Application.tenant_id)
+                    & (Student.admission_application_id == Application.id),
                 )
                 .where(
                     Application.tenant_id == tenant_id,
@@ -526,6 +534,8 @@ class AdmissionsService:
             program_code,
             program_name,
             department_id,
+            converted_student_id,
+            converted_student_number,
         ) = row
 
         history_rows = (
@@ -558,6 +568,8 @@ class AdmissionsService:
             program_name=program_name,
             department_id=department_id,
             status=app_obj.status,
+            converted_student_id=converted_student_id,
+            converted_student_number=converted_student_number,
             submitted_at=app_obj.submitted_at,
             reviewed_at=app_obj.reviewed_at,
             decision_at=app_obj.decision_at,
@@ -1318,6 +1330,8 @@ class AdmissionsService:
                     Program.code,
                     Program.name,
                     Program.department_id,
+                    Student.id,
+                    Student.student_number,
                 )
                 .join(
                     AdmissionCycle,
@@ -1333,6 +1347,11 @@ class AdmissionsService:
                     Program,
                     (Program.tenant_id == Application.tenant_id)
                     & (Program.id == Application.program_id),
+                )
+                .outerjoin(
+                    Student,
+                    (Student.tenant_id == Application.tenant_id)
+                    & (Student.admission_application_id == Application.id),
                 )
                 .where(Application.tenant_id == tenant_ctx.tenant_id)
             )
@@ -1381,6 +1400,8 @@ class AdmissionsService:
                     program_name=p_name,
                     department_id=dept_id,
                     status=app_obj.status,
+                    converted_student_id=student_id,
+                    converted_student_number=student_number,
                     submitted_at=app_obj.submitted_at,
                     reviewed_at=app_obj.reviewed_at,
                     decision_at=app_obj.decision_at,
@@ -1397,6 +1418,8 @@ class AdmissionsService:
                     p_code,
                     p_name,
                     dept_id,
+                    student_id,
+                    student_number,
                 ) in rows
             ]
             return items, int(total)
@@ -2057,6 +2080,24 @@ class AdmissionsService:
             app_obj, _, _ = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
+            converted_student = (
+                await db.execute(
+                    select(Student.student_number).where(
+                        Student.tenant_id == tenant_ctx.tenant_id,
+                        Student.admission_application_id == app_obj.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if converted_student is not None:
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="APPLICATION_ALREADY_CONVERTED",
+                    title="Application Already Converted",
+                    detail=(
+                        f"Cannot withdraw application {app_obj.application_number} because it has "
+                        f"already been converted to student {converted_student}."
+                    ),
+                )
             if "withdrawn" not in _ALLOWED_APPLICATION_TRANSITIONS[app_obj.status]:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,

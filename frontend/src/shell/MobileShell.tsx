@@ -17,6 +17,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { SisApp } from "@/apps/SisApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 interface MobileShellProps {
@@ -189,6 +190,13 @@ export function MobileShell({
               {selectedModDef?.title ?? "Admissions & Enrollment (M1)"}
             </h1>
             <AdmissionsApp />
+          </div>
+        ) : activeModule === "sis" ? (
+          <div className="space-y-3">
+            <h1 className="text-sm font-bold">
+              {selectedModDef?.title ?? "Student Information System (M2)"}
+            </h1>
+            <SisApp />
           </div>
         ) : activeModule && selectedModDef ? (
           <EmptyState

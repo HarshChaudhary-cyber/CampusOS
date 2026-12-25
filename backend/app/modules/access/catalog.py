@@ -249,10 +249,46 @@ ADMISSIONS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+SIS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "sis.student.view"),
+        code="sis.student.view",
+        scope_category="institutional",
+        description="View student directory and profiles within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "sis.student.convert"),
+        code="sis.student.convert",
+        scope_category="institutional",
+        description=(
+            "Convert eligible approved admission applications into enrolled student records."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "sis.student.manage"),
+        code="sis.student.manage",
+        scope_category="institutional",
+        description="Update permitted student profile details and institutional student status.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "sis.academic.view"),
+        code="sis.academic.view",
+        scope_category="institutional",
+        description="View student program and academic cohort associations within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "sis.academic.manage"),
+        code="sis.academic.manage",
+        scope_category="institutional",
+        description="Manage student academic program, year, term, and status associations.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
     *ADMISSIONS_PERMISSION_CATALOG,
+    *SIS_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -554,11 +590,36 @@ ADMISSIONS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+SIS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "sis.student.view",
+        "sis.student.convert",
+        "sis.student.manage",
+        "sis.academic.view",
+        "sis.academic.manage",
+    ),
+    RoleKey.REGISTRAR: (
+        "sis.student.view",
+        "sis.student.convert",
+        "sis.student.manage",
+        "sis.academic.view",
+        "sis.academic.manage",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "sis.student.view",
+        "sis.student.convert",
+        "sis.student.manage",
+        "sis.academic.view",
+        "sis.academic.manage",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
         *ACADEMIC_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ADMISSIONS_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *SIS_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

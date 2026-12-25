@@ -412,6 +412,8 @@ export interface ApplicationSummaryItem {
   program_name: string;
   department_id: string;
   status: ApplicationStatus;
+  converted_student_id?: string | null;
+  converted_student_number?: string | null;
   submitted_at: string | null;
   reviewed_at: string | null;
   decision_at: string | null;
@@ -432,4 +434,102 @@ export interface ApplicationDetailItem extends ApplicationSummaryItem {
   created_by_user_id: string | null;
   updated_by_user_id: string | null;
   status_history: ApplicationStatusHistoryItem[];
+}
+
+export type StudentStatus = "enrolled" | "on_leave" | "graduated" | "withdrawn" | "suspended";
+export type AcademicAssociationStatus = "active" | "completed" | "deferred" | "discontinued";
+
+export interface StudentAcademicAssociationItem {
+  id: string;
+  student_id: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  program_id: string;
+  program_code: string;
+  program_name: string;
+  academic_year_id: string | null;
+  academic_year_code: string | null;
+  academic_year_name: string | null;
+  academic_term_id: string | null;
+  academic_term_code: string | null;
+  academic_term_name: string | null;
+  cohort_label: string;
+  academic_status: AcademicAssociationStatus;
+  is_primary: boolean;
+  effective_from: string;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudentSummaryItem {
+  id: string;
+  tenant_id: string;
+  student_number: string;
+  full_name: string;
+  preferred_name: string | null;
+  status: StudentStatus;
+  enrolled_at: string;
+  program_id: string;
+  program_code: string;
+  program_name: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  academic_year_id: string | null;
+  academic_year_code: string | null;
+  cohort_label: string;
+  academic_status: AcademicAssociationStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudentDetailItem extends StudentSummaryItem {
+  admission_application_id: string;
+  application_number: string;
+  cycle_id: string;
+  cycle_code: string;
+  cycle_name: string;
+  applicant_id: string;
+  user_id: string | null;
+  institutional_email: string | null;
+  phone_number: string | null;
+  emergency_contact_name: string | null;
+  emergency_contact_phone: string | null;
+  created_by_user_id: string | null;
+  updated_by_user_id: string | null;
+  academic_associations: StudentAcademicAssociationItem[];
+}
+
+export interface StudentConvertRequest {
+  application_id: string;
+  academic_year_id?: string | null;
+  academic_term_id?: string | null;
+  preferred_name?: string | null;
+  institutional_email?: string | null;
+  notes?: string | null;
+}
+
+export interface StudentUpdateRequest {
+  preferred_name?: string | null;
+  institutional_email?: string | null;
+  phone_number?: string | null;
+  emergency_contact_name?: string | null;
+  emergency_contact_phone?: string | null;
+  status?: StudentStatus;
+}
+
+export interface StudentAcademicUpdateRequest {
+  academic_year_id?: string | null;
+  academic_term_id?: string | null;
+  cohort_label?: string | null;
+  academic_status?: AcademicAssociationStatus;
+  notes?: string | null;
+}
+
+export interface StudentAcademicAssociationListResponse {
+  tenant_id: string;
+  student_id: string;
+  items: StudentAcademicAssociationItem[];
 }
