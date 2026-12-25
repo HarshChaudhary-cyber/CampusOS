@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   BookOpen,
+  CalendarClock,
   CalendarDays,
   CheckCircle2,
   ClipboardList,
@@ -17,6 +18,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { OfferingsRegistrationTab } from "@/apps/academics/OfferingsRegistrationTab";
+import { TimetableWorkspaceTab } from "@/apps/academics/TimetableWorkspaceTab";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { fetchDepartments } from "@/lib/access-client";
 import { AuthApiError } from "@/lib/auth-client";
@@ -64,7 +66,8 @@ type AcademicTabId =
   | "courses"
   | "curricula"
   | "offerings"
-  | "registrations";
+  | "registrations"
+  | "timetables";
 
 interface PendingConfirmation {
   label: string;
@@ -117,6 +120,14 @@ export function AcademicsApp() {
   const canViewRegistrations = hasPermission("academic.registration.view");
   const canManageRegistrations = hasPermission("academic.registration.manage");
   const canDropRegistrations = hasPermission("academic.registration.drop");
+  const canViewRooms = hasPermission("academic.room.view");
+  const canManageRooms = hasPermission("academic.room.manage");
+  const canViewTimetables = hasPermission("academic.timetable.view");
+  const canManageTimetables = hasPermission("academic.timetable.manage");
+  const canReviewTimetables = hasPermission("academic.timetable.review");
+  const canApproveTimetables = hasPermission("academic.timetable.approve");
+  const canPublishTimetables = hasPermission("academic.timetable.publish");
+  const canViewConflicts = hasPermission("academic.timetable.conflict.view");
   const canViewStudents = hasPermission("sis.student.view");
   const canViewDepartments = hasPermission("department.view");
 
@@ -140,6 +151,12 @@ export function AcademicsApp() {
           icon: UserPlus,
           allowed: canViewRegistrations,
         },
+        {
+          id: "timetables" as const,
+          label: "Timetables & Rooms",
+          icon: CalendarClock,
+          allowed: canViewTimetables || canViewRooms,
+        },
       ].filter((t) => t.allowed),
     [
       canViewStructure,
@@ -149,6 +166,8 @@ export function AcademicsApp() {
       canViewOfferings,
       canViewSections,
       canViewRegistrations,
+      canViewTimetables,
+      canViewRooms,
     ]
   );
 
@@ -731,7 +750,8 @@ export function AcademicsApp() {
       {/* Search & Filter toolbar for catalog/calendar tabs */}
       {resolvedTab !== "curricula" &&
         resolvedTab !== "offerings" &&
-        resolvedTab !== "registrations" && (
+        resolvedTab !== "registrations" &&
+        resolvedTab !== "timetables" && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <div className="relative">
             <Search
@@ -1741,6 +1761,27 @@ export function AcademicsApp() {
               onStatus={setStatusMsg}
               onError={setErrorMsg}
               onNavigateToRegistrations={() => setActiveTab("registrations")}
+            />
+          )}
+
+          {resolvedTab === "timetables" && (
+            <TimetableWorkspaceTab
+              tenantId={user.tenant_id}
+              terms={terms}
+              programs={programs}
+              departments={departments}
+              manageableDepartments={manageableDepartments}
+              isInstitutionWide={scopedDepartmentIds === null}
+              canViewRooms={canViewRooms}
+              canManageRooms={canManageRooms}
+              canViewTimetables={canViewTimetables}
+              canManageTimetables={canManageTimetables}
+              canReviewTimetables={canReviewTimetables}
+              canApproveTimetables={canApproveTimetables}
+              canPublishTimetables={canPublishTimetables}
+              canViewConflicts={canViewConflicts}
+              onStatus={setStatusMsg}
+              onError={setErrorMsg}
             />
           )}
         </>

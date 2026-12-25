@@ -1,9 +1,9 @@
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 AcademicYearStatus = Literal["draft", "active", "completed", "archived"]
 AcademicTermStatus = Literal["draft", "active", "completed", "archived"]
@@ -14,6 +14,29 @@ CurriculumCategory = Literal["core", "elective", "practical", "project", "audit"
 CourseOfferingStatus = Literal["draft", "open", "closed", "archived"]
 CourseSectionStatus = Literal["open", "closed", "archived"]
 CourseRegistrationStatus = Literal["registered", "dropped"]
+RoomType = Literal["lecture_hall", "classroom", "laboratory", "seminar_room", "auditorium"]
+RoomStatus = Literal["active", "inactive", "maintenance", "archived"]
+TimetableStatus = Literal["draft", "review", "approved", "published"]
+DayOfWeek = Literal[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+]
+SessionType = Literal["lecture", "tutorial", "practical", "laboratory", "seminar"]
+ConflictType = Literal[
+    "ROOM_CONFLICT",
+    "FACULTY_CONFLICT",
+    "SECTION_CONFLICT",
+    "STUDENT_CONFLICT",
+    "ROOM_CAPACITY_EXCEEDED",
+    "ROOM_CAPACITY_WARNING",
+    "ROOM_INACTIVE",
+]
+ConflictSeverity = Literal["blocking", "warning"]
 
 
 class AcademicYearCreateRequest(BaseModel):
@@ -411,3 +434,330 @@ class CourseRegistrationListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+# ---------------------------------------------------------------------------
+# Academic Rooms, Versioned Timetables, Sessions & Conflict Detection
+# ---------------------------------------------------------------------------
+
+
+def _validate_iana_timezone(tz: str | None) -> str | None:
+    if tz is None:
+        return None
+    cleaned = tz.strip()
+    if not cleaned:
+        raise ValueError("Timezone must not be empty.")
+    from app.modules.academics.conflict_service import resolve_iana_tzinfo
+
+    resolve_iana_tzinfo(cleaned)
+    return cleaned
+
+
+class AcademicRoomCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: UUID | None = None
+    room_code: str = Field(min_length=1, max_length=32)
+    room_name: str = Field(min_length=2, max_length=160)
+    building: str | None = Field(default=None, max_length=120)
+    capacity: int = Field(ge=1, le=5000)
+    room_type: RoomType = "classroom"
+
+
+class AcademicRoomUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: UUID | None = None
+    room_name: str | None = Field(default=None, min_length=2, max_length=160)
+    building: str | None = Field(default=None, max_length=120)
+    capacity: int | None = Field(default=None, ge=1, le=5000)
+    room_type: RoomType | None = None
+
+
+class AcademicRoomStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: RoomStatus
+
+
+class AcademicRoomItem(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    department_id: UUID | None
+    department_code: str | None
+    department_name: str | None
+    room_code: str
+    room_name: str
+    building: str | None
+    capacity: int
+    room_type: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class AcademicRoomListResponse(BaseModel):
+    tenant_id: UUID
+    items: list[AcademicRoomItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class TimetableCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    academic_term_id: UUID
+    department_id: UUID
+    program_id: UUID | None = None
+    name: str = Field(min_length=2, max_length=160)
+    timezone: str | None = Field(default=None, max_length=64)
+    effective_start_date: date | None = None
+    effective_end_date: date | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: str | None) -> str | None:
+        return _validate_iana_timezone(v)
+
+    @model_validator(mode="after")
+    def validate_dates(self) -> "TimetableCreateRequest":
+        if (
+            self.effective_start_date is not None
+            and self.effective_end_date is not None
+            and self.effective_start_date > self.effective_end_date
+        ):
+            raise ValueError("effective_start_date must be on or before effective_end_date.")
+        return self
+
+
+class TimetableUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=2, max_length=160)
+    timezone: str | None = Field(default=None, max_length=64)
+    effective_start_date: date | None = None
+    effective_end_date: date | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("timezone")
+    @classmethod
+    def check_timezone(cls, v: str | None) -> str | None:
+        return _validate_iana_timezone(v)
+
+
+class TimetableActionNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class TimetableSessionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    course_section_id: UUID
+    room_id: UUID
+    faculty_user_id: UUID | None = None
+    day_of_week: DayOfWeek
+    start_time: time
+    end_time: time
+    effective_start_date: date | None = None
+    effective_end_date: date | None = None
+    session_type: SessionType = "lecture"
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "TimetableSessionCreateRequest":
+        if self.start_time >= self.end_time:
+            raise ValueError("start_time must be strictly earlier than end_time.")
+        if (
+            self.effective_start_date is not None
+            and self.effective_end_date is not None
+            and self.effective_start_date > self.effective_end_date
+        ):
+            raise ValueError("effective_start_date must be on or before effective_end_date.")
+        return self
+
+
+class TimetableSessionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    course_section_id: UUID | None = None
+    room_id: UUID | None = None
+    faculty_user_id: UUID | None = None
+    day_of_week: DayOfWeek | None = None
+    start_time: time | None = None
+    end_time: time | None = None
+    effective_start_date: date | None = None
+    effective_end_date: date | None = None
+    session_type: SessionType | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class TimetableSessionCheckRequest(TimetableSessionCreateRequest):
+    exclude_session_id: UUID | None = None
+
+
+class ScheduleConflictItem(BaseModel):
+    conflict_type: ConflictType
+    severity: ConflictSeverity
+    day_of_week: str
+    start_time: time
+    end_time: time
+    affected_session_ids: list[UUID]
+    room_id: UUID | None = None
+    room_code: str | None = None
+    faculty_user_id: UUID | None = None
+    faculty_name: str | None = None
+    course_section_id: UUID | None = None
+    section_codes: list[str] = []
+    course_codes: list[str] = []
+    affected_student_count: int | None = None
+    explanation: str
+    suggested_resolution: str
+
+
+class TimetableValidationResponse(BaseModel):
+    timetable_id: UUID
+    tenant_id: UUID
+    status: str
+    checked_at: datetime
+    session_count: int
+    has_blocking_conflicts: bool
+    blocking_count: int
+    warning_count: int
+    conflicts: list[ScheduleConflictItem]
+
+
+class TimetableSessionItem(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    timetable_id: UUID
+    course_offering_id: UUID
+    course_id: UUID
+    course_code: str
+    course_title: str
+    course_credits: Decimal
+    course_section_id: UUID
+    section_code: str
+    section_name: str
+    section_enrollment: int
+    section_max_capacity: int
+    faculty_user_id: UUID | None
+    faculty_name: str | None
+    room_id: UUID
+    room_code: str
+    room_name: str
+    room_capacity: int
+    day_of_week: str
+    start_time: time
+    end_time: time
+    effective_start_date: date
+    effective_end_date: date
+    session_type: str
+    notes: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TimetableSessionWriteResponse(BaseModel):
+    session: TimetableSessionItem
+    validation: TimetableValidationResponse
+
+
+class TimetableItem(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    academic_year_id: UUID
+    academic_year_code: str
+    academic_year_name: str
+    academic_term_id: UUID
+    academic_term_code: str
+    academic_term_name: str
+    academic_term_status: str
+    department_id: UUID
+    department_code: str
+    department_name: str
+    program_id: UUID | None
+    program_code: str | None
+    program_name: str | None
+    version_number: int
+    source_timetable_id: UUID | None
+    name: str
+    status: str
+    timezone: str
+    effective_start_date: date
+    effective_end_date: date
+    notes: str | None
+    session_count: int
+    blocking_conflict_count: int
+    submitted_for_review_at: datetime | None
+    approved_at: datetime | None
+    published_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TimetableDetailItem(TimetableItem):
+    sessions: list[TimetableSessionItem]
+    validation: TimetableValidationResponse
+
+
+class TimetableListResponse(BaseModel):
+    tenant_id: UUID
+    items: list[TimetableItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class TimetableVersionListResponse(BaseModel):
+    tenant_id: UUID
+    items: list[TimetableItem]
+    total: int
+
+
+class TimetableSessionListResponse(BaseModel):
+    tenant_id: UUID
+    timetable_id: UUID
+    items: list[TimetableSessionItem]
+    total: int
+
+
+class EligibleFacultyItem(BaseModel):
+    user_id: UUID
+    full_name: str
+    email: str
+    scope_type: str
+    scope_id: UUID | None
+
+
+class EligibleFacultyListResponse(BaseModel):
+    tenant_id: UUID
+    items: list[EligibleFacultyItem]
+    total: int
+
+
+class RoomAvailabilitySlot(BaseModel):
+    timetable_id: UUID
+    timetable_name: str
+    timetable_status: str
+    timetable_version: int
+    timezone: str
+    session_id: UUID
+    course_code: str
+    section_code: str
+    day_of_week: str
+    start_time: time
+    end_time: time
+    effective_start_date: date
+    effective_end_date: date
+    session_type: str
+
+
+class RoomAvailabilityResponse(BaseModel):
+    room_id: UUID
+    room_code: str
+    room_name: str
+    slots: list[RoomAvailabilitySlot]

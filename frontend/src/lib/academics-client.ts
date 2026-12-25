@@ -1,6 +1,7 @@
 import { apiRequest } from "@/lib/auth-client";
 import {
   AcademicLifecycleStatus,
+  AcademicRoomItem,
   AcademicTermItem,
   AcademicYearItem,
   AuthStatusMessage,
@@ -20,9 +21,20 @@ import {
   CourseType,
   CurriculumCategory,
   CurriculumEntryItem,
+  DayOfWeek,
   DegreeType,
+  EligibleFacultyItem,
   PaginatedResponse,
   ProgramItem,
+  RoomAvailabilityResponse,
+  RoomStatus,
+  RoomType,
+  SessionType,
+  TimetableDetailItem,
+  TimetableItem,
+  TimetableSessionItem,
+  TimetableSessionWriteResponse,
+  TimetableValidationResponse,
 } from "@/types/api";
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -416,6 +428,308 @@ export async function dropCourseRegistration(
   return apiRequest<CourseRegistrationItem>(`/academics/registrations/${registrationId}/drop`, {
     method: "POST",
     body: payload,
+    requireCsrf: true,
+  });
+}
+
+// Academic Rooms
+export async function fetchAcademicRooms(params?: {
+  department_id?: string;
+  room_type?: string;
+  status?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<PaginatedResponse<AcademicRoomItem>> {
+  return apiRequest<PaginatedResponse<AcademicRoomItem>>(
+    `/academics/rooms${buildQuery(params ?? {})}`
+  );
+}
+
+export async function createAcademicRoom(payload: {
+  department_id?: string | null;
+  room_code: string;
+  room_name: string;
+  building?: string | null;
+  capacity: number;
+  room_type: RoomType;
+}): Promise<AcademicRoomItem> {
+  return apiRequest<AcademicRoomItem>("/academics/rooms", {
+    method: "POST",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function updateAcademicRoom(
+  roomId: string,
+  payload: {
+    department_id?: string | null;
+    room_name?: string;
+    building?: string | null;
+    capacity?: number;
+    room_type?: RoomType;
+  }
+): Promise<AcademicRoomItem> {
+  return apiRequest<AcademicRoomItem>(`/academics/rooms/${roomId}`, {
+    method: "PATCH",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function transitionAcademicRoomStatus(
+  roomId: string,
+  status: RoomStatus
+): Promise<AcademicRoomItem> {
+  return apiRequest<AcademicRoomItem>(`/academics/rooms/${roomId}/status`, {
+    method: "POST",
+    body: { status },
+    requireCsrf: true,
+  });
+}
+
+export async function fetchRoomAvailability(
+  roomId: string,
+  academicTermId?: string
+): Promise<RoomAvailabilityResponse> {
+  return apiRequest<RoomAvailabilityResponse>(
+    `/academics/rooms/${roomId}/availability${buildQuery({ academic_term_id: academicTermId })}`
+  );
+}
+
+// Eligible Faculty
+export async function fetchEligibleFaculty(
+  departmentId?: string
+): Promise<{ tenant_id: string; items: EligibleFacultyItem[]; total: number }> {
+  return apiRequest<{ tenant_id: string; items: EligibleFacultyItem[]; total: number }>(
+    `/academics/timetables/eligible-faculty${buildQuery({ department_id: departmentId })}`
+  );
+}
+
+// Versioned Timetables
+export async function fetchTimetables(params?: {
+  academic_term_id?: string;
+  department_id?: string;
+  program_id?: string;
+  status?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<PaginatedResponse<TimetableItem>> {
+  return apiRequest<PaginatedResponse<TimetableItem>>(
+    `/academics/timetables${buildQuery(params ?? {})}`
+  );
+}
+
+export async function createTimetable(payload: {
+  academic_term_id: string;
+  department_id: string;
+  program_id?: string | null;
+  name: string;
+  timezone?: string | null;
+  effective_start_date?: string | null;
+  effective_end_date?: string | null;
+  notes?: string | null;
+}): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>("/academics/timetables", {
+    method: "POST",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function fetchTimetableDetail(timetableId: string): Promise<TimetableDetailItem> {
+  return apiRequest<TimetableDetailItem>(`/academics/timetables/${timetableId}`);
+}
+
+export async function updateTimetableMetadata(
+  timetableId: string,
+  payload: {
+    name?: string;
+    timezone?: string;
+    effective_start_date?: string;
+    effective_end_date?: string;
+    notes?: string | null;
+  }
+): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>(`/academics/timetables/${timetableId}`, {
+    method: "PATCH",
+    body: payload,
+    requireCsrf: true,
+  });
+}
+
+export async function fetchTimetableVersions(
+  timetableId: string
+): Promise<{ tenant_id: string; items: TimetableItem[]; total: number }> {
+  return apiRequest<{ tenant_id: string; items: TimetableItem[]; total: number }>(
+    `/academics/timetables/${timetableId}/versions`
+  );
+}
+
+export async function createNewTimetableVersion(
+  timetableId: string
+): Promise<TimetableDetailItem> {
+  return apiRequest<TimetableDetailItem>(`/academics/timetables/${timetableId}/new-version`, {
+    method: "POST",
+    requireCsrf: true,
+  });
+}
+
+export async function submitTimetableForReview(
+  timetableId: string,
+  notes?: string | null
+): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>(`/academics/timetables/${timetableId}/submit-review`, {
+    method: "POST",
+    body: notes ? { notes } : {},
+    requireCsrf: true,
+  });
+}
+
+export async function returnTimetableToDraft(
+  timetableId: string,
+  notes?: string | null
+): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>(`/academics/timetables/${timetableId}/return-draft`, {
+    method: "POST",
+    body: notes ? { notes } : {},
+    requireCsrf: true,
+  });
+}
+
+export async function approveTimetable(
+  timetableId: string,
+  notes?: string | null
+): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>(`/academics/timetables/${timetableId}/approve`, {
+    method: "POST",
+    body: notes ? { notes } : {},
+    requireCsrf: true,
+  });
+}
+
+export async function publishTimetable(
+  timetableId: string,
+  notes?: string | null
+): Promise<TimetableItem> {
+  return apiRequest<TimetableItem>(`/academics/timetables/${timetableId}/publish`, {
+    method: "POST",
+    body: notes ? { notes } : {},
+    requireCsrf: true,
+  });
+}
+
+// Timetable Sessions & Validation
+export async function fetchTimetableSessions(
+  timetableId: string
+): Promise<{ tenant_id: string; timetable_id: string; items: TimetableSessionItem[]; total: number }> {
+  return apiRequest<{
+    tenant_id: string;
+    timetable_id: string;
+    items: TimetableSessionItem[];
+    total: number;
+  }>(`/academics/timetables/${timetableId}/sessions`);
+}
+
+export async function checkProposedSession(
+  timetableId: string,
+  payload: {
+    course_section_id: string;
+    room_id: string;
+    faculty_user_id?: string | null;
+    day_of_week: DayOfWeek;
+    start_time: string;
+    end_time: string;
+    effective_start_date?: string | null;
+    effective_end_date?: string | null;
+    session_type?: SessionType;
+    notes?: string | null;
+    exclude_session_id?: string | null;
+  }
+): Promise<TimetableValidationResponse> {
+  return apiRequest<TimetableValidationResponse>(
+    `/academics/timetables/${timetableId}/sessions/check`,
+    {
+      method: "POST",
+      body: payload,
+      requireCsrf: true,
+    }
+  );
+}
+
+export async function createTimetableSession(
+  timetableId: string,
+  payload: {
+    course_section_id: string;
+    room_id: string;
+    faculty_user_id?: string | null;
+    day_of_week: DayOfWeek;
+    start_time: string;
+    end_time: string;
+    effective_start_date?: string | null;
+    effective_end_date?: string | null;
+    session_type: SessionType;
+    notes?: string | null;
+  },
+  strictConflicts = false
+): Promise<TimetableSessionWriteResponse> {
+  const qs = strictConflicts ? "?strict_conflicts=true" : "";
+  return apiRequest<TimetableSessionWriteResponse>(
+    `/academics/timetables/${timetableId}/sessions${qs}`,
+    {
+      method: "POST",
+      body: payload,
+      requireCsrf: true,
+    }
+  );
+}
+
+export async function updateTimetableSession(
+  sessionId: string,
+  payload: {
+    course_section_id?: string;
+    room_id?: string;
+    faculty_user_id?: string | null;
+    day_of_week?: DayOfWeek;
+    start_time?: string;
+    end_time?: string;
+    effective_start_date?: string;
+    effective_end_date?: string;
+    session_type?: SessionType;
+    notes?: string | null;
+  },
+  strictConflicts = false
+): Promise<TimetableSessionWriteResponse> {
+  const qs = strictConflicts ? "?strict_conflicts=true" : "";
+  return apiRequest<TimetableSessionWriteResponse>(
+    `/academics/timetable-sessions/${sessionId}${qs}`,
+    {
+      method: "PATCH",
+      body: payload,
+      requireCsrf: true,
+    }
+  );
+}
+
+export async function deleteTimetableSession(
+  sessionId: string
+): Promise<TimetableValidationResponse> {
+  return apiRequest<TimetableValidationResponse>(
+    `/academics/timetable-sessions/${sessionId}`,
+    {
+      method: "DELETE",
+      requireCsrf: true,
+    }
+  );
+}
+
+export async function validateTimetable(
+  timetableId: string
+): Promise<TimetableValidationResponse> {
+  return apiRequest<TimetableValidationResponse>(`/academics/timetables/${timetableId}/validate`, {
+    method: "POST",
     requireCsrf: true,
   });
 }

@@ -45,5 +45,15 @@ export default defineConfig({
       testMatch: /academics-registration-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "academics-timetables-live-desktop",
+      testMatch: /academics-timetables-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "academics-timetables-live-mobile",
+      testMatch: /academics-timetables-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

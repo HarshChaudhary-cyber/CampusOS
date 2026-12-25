@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -15,6 +15,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    Time,
     UniqueConstraint,
     func,
     text,
@@ -569,6 +570,292 @@ class CourseRegistration(Base, TimestampMixin):
         nullable=True,
     )
     drop_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class AcademicRoom(Base, TimestampMixin):
+    """
+    Minimal tenant-owned academic room / facility resource (`academic_rooms` table).
+
+    Prepared for future Campus Facilities (`M8`) integration while keeping room
+    inventories strictly isolated per tenant and optionally scoped to a department.
+    """
+
+    __tablename__ = "academic_rooms"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_academic_rooms_tenant_id_id"),
+        UniqueConstraint("tenant_id", "room_code", name="uq_academic_rooms_tenant_code"),
+        ForeignKeyConstraint(
+            ["tenant_id", "department_id"],
+            ["departments.tenant_id", "departments.id"],
+            name="fk_academic_rooms_tenant_department",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("char_length(btrim(room_code)) >= 1", name="ck_academic_rooms_code"),
+        CheckConstraint("capacity > 0 AND capacity <= 5000", name="ck_academic_rooms_capacity"),
+        CheckConstraint(
+            "room_type IN ('lecture_hall', 'classroom', 'laboratory', "
+            "'seminar_room', 'auditorium')",
+            name="ck_academic_rooms_type_valid",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'inactive', 'maintenance', 'archived')",
+            name="ck_academic_rooms_status_valid",
+        ),
+        Index("ix_academic_rooms_tenant_status", "tenant_id", "status"),
+        Index("ix_academic_rooms_tenant_dept", "tenant_id", "department_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    department_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    room_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    room_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    building: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False)
+    room_type: Mapped[str] = mapped_column(String(32), nullable=False, default="classroom")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class Timetable(Base, TimestampMixin):
+    """
+    Versioned institutional timetable (`timetables` table).
+
+    Lifecycle: `draft -> review -> approved -> published` (with controlled revision
+    back to `draft` before publication). Published versions are immutable; subsequent
+    changes fork a new draft version (`source_timetable_id`) with incremented
+    `version_number` per `(tenant_id, academic_term_id, department_id, program_id)` context.
+    """
+
+    __tablename__ = "timetables"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_timetables_tenant_id_id"),
+        ForeignKeyConstraint(
+            ["tenant_id", "academic_year_id"],
+            ["academic_years.tenant_id", "academic_years.id"],
+            name="fk_timetables_tenant_year",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "academic_term_id"],
+            ["academic_terms.tenant_id", "academic_terms.id"],
+            name="fk_timetables_tenant_term",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "department_id"],
+            ["departments.tenant_id", "departments.id"],
+            name="fk_timetables_tenant_department",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "program_id"],
+            ["programs.tenant_id", "programs.id"],
+            name="fk_timetables_tenant_program",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "source_timetable_id"],
+            ["timetables.tenant_id", "timetables.id"],
+            name="fk_timetables_tenant_source",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("version_number >= 1", name="ck_timetables_version_positive"),
+        CheckConstraint(
+            "effective_start_date <= effective_end_date",
+            name="ck_timetables_effective_dates",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'review', 'approved', 'published')",
+            name="ck_timetables_status_valid",
+        ),
+        Index(
+            "uq_timetables_ctx_prog_ver",
+            "tenant_id",
+            "academic_term_id",
+            "department_id",
+            "program_id",
+            "version_number",
+            unique=True,
+            postgresql_where=text("program_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_timetables_ctx_dept_ver",
+            "tenant_id",
+            "academic_term_id",
+            "department_id",
+            "version_number",
+            unique=True,
+            postgresql_where=text("program_id IS NULL"),
+        ),
+        Index("ix_timetables_tenant_term_dept", "tenant_id", "academic_term_id", "department_id"),
+        Index("ix_timetables_tenant_status", "tenant_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    academic_year_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    academic_term_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    department_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    program_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    source_timetable_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+    )
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Kolkata")
+    effective_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submitted_for_review_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    submitted_for_review_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class TimetableSession(Base, TimestampMixin):
+    """
+    Individual scheduled teaching activity belonging to a Timetable version
+    (`timetable_sessions` table).
+
+    Composite FKs ensure offering, section, room, and parent timetable all reside
+    in the active tenant and that `(course_offering_id, course_section_id)` matches
+    an actual section of that offering.
+    """
+
+    __tablename__ = "timetable_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "timetable_id"],
+            ["timetables.tenant_id", "timetables.id"],
+            name="fk_tt_sessions_tenant_timetable",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "course_offering_id"],
+            ["course_offerings.tenant_id", "course_offerings.id"],
+            name="fk_tt_sessions_tenant_offering",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "course_offering_id", "course_section_id"],
+            [
+                "course_sections.tenant_id",
+                "course_sections.offering_id",
+                "course_sections.id",
+            ],
+            name="fk_tt_sessions_tenant_offering_section",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "room_id"],
+            ["academic_rooms.tenant_id", "academic_rooms.id"],
+            name="fk_tt_sessions_tenant_room",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "day_of_week IN ('monday', 'tuesday', 'wednesday', 'thursday', "
+            "'friday', 'saturday', 'sunday')",
+            name="ck_tt_sessions_day_valid",
+        ),
+        CheckConstraint("start_time < end_time", name="ck_tt_sessions_time_order"),
+        CheckConstraint(
+            "effective_start_date <= effective_end_date",
+            name="ck_tt_sessions_date_order",
+        ),
+        CheckConstraint(
+            "session_type IN ('lecture', 'tutorial', 'practical', 'laboratory', 'seminar')",
+            name="ck_tt_sessions_type_valid",
+        ),
+        Index("ix_tt_sessions_tenant_tt_day", "tenant_id", "timetable_id", "day_of_week"),
+        Index("ix_tt_sessions_tenant_room_day", "tenant_id", "room_id", "day_of_week"),
+        Index("ix_tt_sessions_tenant_faculty_day", "tenant_id", "faculty_user_id", "day_of_week"),
+        Index(
+            "ix_tt_sessions_tenant_section_day",
+            "tenant_id",
+            "course_section_id",
+            "day_of_week",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    timetable_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    course_offering_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    course_section_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    faculty_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    room_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    day_of_week: Mapped[str] = mapped_column(String(16), nullable=False)
+    start_time: Mapped[time] = mapped_column(Time(timezone=False), nullable=False)
+    end_time: Mapped[time] = mapped_column(Time(timezone=False), nullable=False)
+    effective_start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    session_type: Mapped[str] = mapped_column(String(32), nullable=False, default="lecture")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

@@ -657,3 +657,175 @@ export interface CourseRegistrationCreateRequest {
 export interface CourseRegistrationDropRequest {
   reason?: string | null;
 }
+
+export type RoomType =
+  | "lecture_hall"
+  | "classroom"
+  | "laboratory"
+  | "seminar_room"
+  | "auditorium";
+export type RoomStatus = "active" | "inactive" | "maintenance" | "archived";
+export type TimetableStatus = "draft" | "review" | "approved" | "published";
+export type DayOfWeek =
+  | "monday"
+  | "tuesday"
+  | "wednesday"
+  | "thursday"
+  | "friday"
+  | "saturday"
+  | "sunday";
+export type SessionType = "lecture" | "tutorial" | "practical" | "laboratory" | "seminar";
+export type ConflictSeverity = "blocking" | "warning";
+
+export interface AcademicRoomItem {
+  id: string;
+  tenant_id: string;
+  department_id: string | null;
+  department_code: string | null;
+  department_name: string | null;
+  room_code: string;
+  room_name: string;
+  building: string | null;
+  capacity: number;
+  room_type: RoomType;
+  status: RoomStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoomAvailabilitySlot {
+  timetable_id: string;
+  timetable_name: string;
+  timetable_status: TimetableStatus;
+  timetable_version: number;
+  timezone: string;
+  session_id: string;
+  course_code: string;
+  section_code: string;
+  day_of_week: DayOfWeek;
+  start_time: string;
+  end_time: string;
+  effective_start_date: string;
+  effective_end_date: string;
+  session_type: SessionType;
+}
+
+export interface RoomAvailabilityResponse {
+  room_id: string;
+  room_code: string;
+  room_name: string;
+  slots: RoomAvailabilitySlot[];
+}
+
+export interface EligibleFacultyItem {
+  user_id: string;
+  full_name: string;
+  email: string;
+  scope_type: string;
+  scope_id: string | null;
+}
+
+export interface ScheduleConflictItem {
+  conflict_type: string;
+  severity: ConflictSeverity;
+  day_of_week: DayOfWeek;
+  start_time: string;
+  end_time: string;
+  affected_session_ids: string[];
+  room_id: string | null;
+  room_code: string | null;
+  faculty_user_id: string | null;
+  faculty_name: string | null;
+  course_section_id: string | null;
+  section_codes: string[];
+  course_codes: string[];
+  affected_student_count: number | null;
+  explanation: string;
+  suggested_resolution: string;
+}
+
+export interface TimetableValidationResponse {
+  timetable_id: string;
+  tenant_id: string;
+  status: TimetableStatus;
+  checked_at: string;
+  session_count: number;
+  has_blocking_conflicts: boolean;
+  blocking_count: number;
+  warning_count: number;
+  conflicts: ScheduleConflictItem[];
+}
+
+export interface TimetableSessionItem {
+  id: string;
+  tenant_id: string;
+  timetable_id: string;
+  course_offering_id: string;
+  course_id: string;
+  course_code: string;
+  course_title: string;
+  course_credits: number;
+  course_section_id: string;
+  section_code: string;
+  section_name: string;
+  section_enrollment: number;
+  section_max_capacity: number;
+  faculty_user_id: string | null;
+  faculty_name: string | null;
+  room_id: string;
+  room_code: string;
+  room_name: string;
+  room_capacity: number;
+  day_of_week: DayOfWeek;
+  start_time: string;
+  end_time: string;
+  effective_start_date: string;
+  effective_end_date: string;
+  session_type: SessionType;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TimetableSessionWriteResponse {
+  session: TimetableSessionItem;
+  validation: TimetableValidationResponse;
+}
+
+export interface TimetableItem {
+  id: string;
+  tenant_id: string;
+  academic_year_id: string;
+  academic_year_code: string;
+  academic_year_name: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  academic_term_status: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  program_id: string | null;
+  program_code: string | null;
+  program_name: string | null;
+  version_number: number;
+  source_timetable_id: string | null;
+  name: string;
+  status: TimetableStatus;
+  timezone: string;
+  effective_start_date: string;
+  effective_end_date: string;
+  notes: string | null;
+  session_count: number;
+  blocking_conflict_count: number;
+  submitted_for_review_at: string | null;
+  approved_at: string | null;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TimetableDetailItem extends TimetableItem {
+  sessions: TimetableSessionItem[];
+  validation: TimetableValidationResponse;
+}

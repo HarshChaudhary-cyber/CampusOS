@@ -80,7 +80,8 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE course_registrations, course_sections, course_offerings, "
+                    "TRUNCATE TABLE timetable_sessions, timetables, academic_rooms, "
+                    "course_registrations, course_sections, course_offerings, "
                     "student_academic_associations, students, student_number_counters, "
                     "application_status_history, applications, applicants, "
                     "admission_cycle_programs, admission_cycles, program_curricula, courses, "
@@ -106,6 +107,7 @@ async def seed_e2e_data(
 
         reg_id = uuid.uuid4()
         hod_id = uuid.uuid4()
+        faculty_id = uuid.uuid4()
         student_id = uuid.uuid4()
 
         async with migrator_db.unscoped_session() as mig:
@@ -120,6 +122,7 @@ async def seed_e2e_data(
             for uid, email, name in (
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
                 (hod_id, "hod.cs@alpha.edu", "HOD Computer Science"),
+                (faculty_id, "faculty@alpha.edu", "Dr. Priya CS Faculty"),
                 (student_id, "student@alpha.edu", "Student Alpha"),
             ):
                 await mig.execute(
@@ -171,9 +174,10 @@ async def seed_e2e_data(
                     "dme": dept_me,
                 },
             )
-            for mid, uid, rk, stype, sid in (
+            for mid, uid, rk, stype, scid in (
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
                 (uuid.uuid4(), hod_id, "department_head", "DEPARTMENT", dept_cs),
+                (uuid.uuid4(), faculty_id, "faculty", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), student_id, "student", "SELF", student_id),
             ):
                 await s_alpha.execute(
@@ -196,7 +200,7 @@ async def seed_e2e_data(
                         "mid": mid,
                         "rid": roles[rk],
                         "st": stype,
-                        "sid": sid,
+                        "sid": scid,
                     },
                 )
 

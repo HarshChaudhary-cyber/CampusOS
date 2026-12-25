@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
+from app.api.v1.academics_timetables import router as timetables_router
 from app.modules.academics.offerings_service import AcademicOfferingsService
 from app.modules.academics.schemas import (
     AcademicLifecycleStatusRequest,
@@ -49,6 +50,7 @@ from app.modules.auth.dependencies import get_db_manager_required
 from app.modules.auth.schemas import AuthStatusMessage
 
 router = APIRouter(prefix="/academics", tags=["Institutional Academic Foundation"])
+router.include_router(timetables_router)
 
 _DEP_ACAD_STRUCT_VIEW = Depends(
     require_institutional_permission("academic.structure.view", allow_subscope=True)

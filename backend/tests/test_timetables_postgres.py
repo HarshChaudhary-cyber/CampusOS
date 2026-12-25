@@ -1,0 +1,809 @@
+import asyncio
+import os
+import subprocess
+import sys
+import uuid
+from datetime import UTC, date, datetime
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+
+from app.core.config import Settings
+from app.core.tenancy import TenantContext
+from app.database.disposable_guard import verify_disposable_connection_pair
+from app.database.session import DatabaseManager
+from app.main import create_app
+
+pytestmark = pytest.mark.postgres
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+TEST_SECRET = "campusos-timetables-postgres-security-secret-2026"
+
+TIMETABLE_TABLES = (
+    "academic_rooms",
+    "timetables",
+    "timetable_sessions",
+)
+
+
+def _require_live_postgres_settings() -> tuple[str, str]:
+    runtime_url = os.getenv("TEST_DATABASE_URL", "").strip()
+    migration_url = os.getenv("TEST_MIGRATION_DATABASE_URL", "").strip()
+    if not runtime_url or not migration_url:
+        pytest.fail(
+            "BLOCKED: TEST_DATABASE_URL and TEST_MIGRATION_DATABASE_URL must be set for "
+            "live PostgreSQL timetable security tests."
+        )
+    return runtime_url, migration_url
+
+
+def _run_alembic(migration_url: str, *args: str) -> None:
+    env = os.environ.copy()
+    env["APP_ENV"] = "test"
+    env["TEST_MIGRATION_DATABASE_URL"] = migration_url
+    subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        cwd=str(BACKEND_DIR),
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _extract_pg_sqlstate(exc: DBAPIError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    cause = getattr(orig, "__cause__", None)
+    return getattr(cause, "sqlstate", None) or getattr(orig, "sqlstate", None)
+
+
+async def _bootstrap_session(
+    mig_db: DatabaseManager,
+    *,
+    user_id: UUID,
+    tenant_id: UUID,
+    membership_id: UUID,
+    session_token: str,
+    csrf_token: str,
+) -> None:
+    from app.modules.auth.service import hash_secret_token
+
+    now = datetime.now(UTC)
+    async with mig_db.unscoped_session() as s:
+        await s.execute(
+            text(
+                "INSERT INTO user_sessions "
+                "(id, user_id, token_hash, csrf_token_hash, active_tenant_id, "
+                "active_membership_id, expires_at, idle_expires_at, last_seen_at) "
+                "VALUES (:sid, :uid, :th, :ch, :tid, :mid, "
+                "now() + interval '1 day', now() + interval '4 hours', :now)"
+            ),
+            {
+                "sid": uuid.uuid4(),
+                "uid": user_id,
+                "th": hash_secret_token(session_token, TEST_SECRET),
+                "ch": hash_secret_token(csrf_token, TEST_SECRET),
+                "tid": tenant_id,
+                "mid": membership_id,
+                "now": now,
+            },
+        )
+
+
+def _auth_client(app, *, session_token: str, csrf_token: str) -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://testserver",
+        cookies={"campusos_session": session_token, "campusos_csrf": csrf_token},
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+
+async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurrency() -> None:
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=2,
+            DB_MAX_OVERFLOW=0,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app.state.db_manager = app_db
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+
+        # 1. Verify RLS forced & least-privilege grants
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "TRUNCATE TABLE timetable_sessions, timetables, academic_rooms, "
+                    "course_registrations, course_sections, course_offerings, "
+                    "student_academic_associations, students, student_number_counters, "
+                    "application_status_history, applications, applicants, "
+                    "admission_cycle_programs, admission_cycles, program_curricula, courses, "
+                    "programs, academic_terms, academic_years, authz_audit_events, "
+                    "membership_role_assignments, membership_invitations, "
+                    "institutional_memberships, departments, platform_role_assignments, "
+                    "auth_audit_events, user_sessions, user_credentials, users, "
+                    "tenant_settings, tenant_profiles, tenants CASCADE;"
+                )
+            )
+
+            rls_rows = (
+                await s.execute(
+                    text(
+                        "SELECT relname, relrowsecurity, relforcerowsecurity "
+                        "FROM pg_class WHERE relname = ANY(:tbls)"
+                    ),
+                    {"tbls": list(TIMETABLE_TABLES)},
+                )
+            ).all()
+            assert {r[0] for r in rls_rows} == set(TIMETABLE_TABLES)
+            assert all(r[1] and r[2] for r in rls_rows)
+
+            grants = (
+                await s.execute(
+                    text(
+                        "SELECT table_name, privilege_type "
+                        "FROM information_schema.role_table_grants "
+                        "WHERE grantee = 'campusos_app' AND table_name = ANY(:tbls)"
+                    ),
+                    {"tbls": list(TIMETABLE_TABLES)},
+                )
+            ).all()
+            privs_by_table: dict[str, set[str]] = {t: set() for t in TIMETABLE_TABLES}
+            for tbl, priv in grants:
+                privs_by_table[str(tbl)].add(str(priv))
+            assert privs_by_table["academic_rooms"] == {"SELECT", "INSERT", "UPDATE"}
+            assert privs_by_table["timetables"] == {"SELECT", "INSERT", "UPDATE"}
+            assert privs_by_table["timetable_sessions"] == {
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+            }
+
+            tenant_alpha = uuid.uuid4()
+            tenant_beta = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Alpha University', 'alpha-u', 'IN', 'active'), "
+                    "(:tb, 'Beta University', 'beta-u', 'IN', 'active')"
+                ),
+                {"ta": tenant_alpha, "tb": tenant_beta},
+            )
+
+            reg_user = uuid.uuid4()
+            hod_cs_user = uuid.uuid4()
+            fac_cs_user = uuid.uuid4()
+            fac_me_user = uuid.uuid4()
+            student_user = uuid.uuid4()
+            for uid, email, name in (
+                (reg_user, "reg@alpha.edu", "Alpha Registrar"),
+                (hod_cs_user, "hod.cs@alpha.edu", "CS Head"),
+                (fac_cs_user, "fac.cs@alpha.edu", "Dr. Ada CS"),
+                (fac_me_user, "fac.me@alpha.edu", "Dr. Watt ME"),
+                (student_user, "student@alpha.edu", "Student User"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, :em, :fn, 'active', true)"
+                    ),
+                    {"uid": uid, "em": email, "fn": name},
+                )
+
+            role_rows = (await s.execute(text("SELECT key, id FROM roles"))).all()
+            roles = {str(k): v for k, v in role_rows}
+
+        dept_cs = uuid.uuid4()
+        dept_me = uuid.uuid4()
+        dept_beta = uuid.uuid4()
+
+        year_alpha = uuid.uuid4()
+        term_alpha = uuid.uuid4()
+        year_beta = uuid.uuid4()
+        term_beta = uuid.uuid4()
+
+        prog_cs = uuid.uuid4()
+        course_cs1 = uuid.uuid4()
+        course_cs2 = uuid.uuid4()
+        course_me1 = uuid.uuid4()
+
+        off_cs1 = uuid.uuid4()
+        off_cs2 = uuid.uuid4()
+        off_me1 = uuid.uuid4()
+        sec_cs1_a = uuid.uuid4()
+        sec_cs2_a = uuid.uuid4()
+        sec_me1_a = uuid.uuid4()
+        stu_1 = uuid.uuid4()
+
+        now = datetime.now(UTC)
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+        ) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:d1, :t, 'CS', 'Computer Science', 'active'), "
+                    "(:d2, :t, 'ME', 'Mechanical Engineering', 'active')"
+                ),
+                {"d1": dept_cs, "d2": dept_me, "t": tenant_alpha},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:y, :t, '2029-2030', 'AY29', '2029-07-01', '2030-06-30', 'active')"
+                ),
+                {"y": year_alpha, "t": tenant_alpha},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES "
+                    "(:tm, :t, :y, 'Fall 2029', 'FALL29', '2029-08-01', '2029-12-15', 'active')"
+                ),
+                {"tm": term_alpha, "t": tenant_alpha, "y": year_alpha},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) VALUES "
+                    "(:p, :t, :d1, 'B.Tech CSE', 'BTCSE', 'undergraduate', 8, 'active')"
+                ),
+                {"p": prog_cs, "t": tenant_alpha, "d1": dept_cs},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO courses "
+                    "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                    "VALUES "
+                    "(:c1, :t, :d1, 'CS301', 'Operating Systems', 4.0, 'core', 'active'), "
+                    "(:c2, :t, :d1, 'CS302', 'Computer Networks', 4.0, 'core', 'active'), "
+                    "(:c3, :t, :d2, 'ME101', 'Statics', 3.0, 'core', 'active')"
+                ),
+                {
+                    "c1": course_cs1,
+                    "c2": course_cs2,
+                    "c3": course_me1,
+                    "t": tenant_alpha,
+                    "d1": dept_cs,
+                    "d2": dept_me,
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO course_offerings "
+                    "(id, tenant_id, department_id, course_id, academic_year_id, "
+                    "academic_term_id, program_id, status) VALUES "
+                    "(:o1, :t, :d1, :c1, :y, :tm, :p, 'open'), "
+                    "(:o2, :t, :d1, :c2, :y, :tm, :p, 'open'), "
+                    "(:o3, :t, :d2, :c3, :y, :tm, NULL, 'open')"
+                ),
+                {
+                    "o1": off_cs1,
+                    "o2": off_cs2,
+                    "o3": off_me1,
+                    "t": tenant_alpha,
+                    "d1": dept_cs,
+                    "d2": dept_me,
+                    "c1": course_cs1,
+                    "c2": course_cs2,
+                    "c3": course_me1,
+                    "y": year_alpha,
+                    "tm": term_alpha,
+                    "p": prog_cs,
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO course_sections "
+                    "(id, tenant_id, offering_id, section_code, section_name, "
+                    "max_capacity, current_enrollment, status) VALUES "
+                    "(:s1, :t, :o1, 'SEC-A', 'CS301 A', 30, 1, 'open'), "
+                    "(:s2, :t, :o2, 'SEC-A', 'CS302 A', 30, 1, 'open'), "
+                    "(:s3, :t, :o3, 'SEC-A', 'ME101 A', 30, 0, 'open')"
+                ),
+                {
+                    "s1": sec_cs1_a,
+                    "s2": sec_cs2_a,
+                    "s3": sec_me1_a,
+                    "t": tenant_alpha,
+                    "o1": off_cs1,
+                    "o2": off_cs2,
+                    "o3": off_me1,
+                },
+            )
+
+            # Active student registered in BOTH CS301 SEC-A and CS302 SEC-A
+            cyc_id = uuid.uuid4()
+            app_id = uuid.uuid4()
+            appl_id = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, form_schema) "
+                    "VALUES (:cid, :t, :y, 'Intake 29', 'INT29', '2029-01-01', '2029-12-31', "
+                    "'2029-01-01', '2029-12-31', 'open', '{\"fields\": []}')"
+                ),
+                {"cid": cyc_id, "t": tenant_alpha, "y": year_alpha},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) "
+                    "VALUES (:id, :t, :c, :p, 100)"
+                ),
+                {"id": uuid.uuid4(), "t": tenant_alpha, "c": cyc_id, "p": prog_cs},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO applicants (id, tenant_id, full_name, normalized_email, status) "
+                    "VALUES (:aid, :t, 'Student One', 's1@alpha.edu', 'active')"
+                ),
+                {"aid": appl_id, "t": tenant_alpha},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO applications "
+                    "(id, tenant_id, cycle_id, applicant_id, program_id, application_number, "
+                    "status, submitted_data) VALUES "
+                    "(:appid, :t, :cid, :aid, :pid, 'ADM-1', 'approved', '{}')"
+                ),
+                {
+                    "appid": app_id,
+                    "t": tenant_alpha,
+                    "cid": cyc_id,
+                    "aid": appl_id,
+                    "pid": prog_cs,
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO students "
+                    "(id, tenant_id, student_number, admission_application_id, applicant_id, "
+                    "status, enrolled_at) VALUES "
+                    "(:sid, :t, 'STU-2029-000001', :appid, :aid, 'enrolled', :now)"
+                ),
+                {"sid": stu_1, "t": tenant_alpha, "appid": app_id, "aid": appl_id, "now": now},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO course_registrations "
+                    "(id, tenant_id, student_id, offering_id, section_id, status, registered_at) "
+                    "VALUES "
+                    "(:r1, :t, :stu, :o1, :s1, 'registered', :now), "
+                    "(:r2, :t, :stu, :o2, :s2, 'registered', :now)"
+                ),
+                {
+                    "r1": uuid.uuid4(),
+                    "r2": uuid.uuid4(),
+                    "t": tenant_alpha,
+                    "stu": stu_1,
+                    "o1": off_cs1,
+                    "s1": sec_cs1_a,
+                    "o2": off_cs2,
+                    "s2": sec_cs2_a,
+                    "now": now,
+                },
+            )
+
+            memberships: dict[str, UUID] = {}
+            for key, uid, rk, stype, scid in (
+                ("reg", reg_user, "registrar", "INSTITUTION", None),
+                ("hod", hod_cs_user, "department_head", "DEPARTMENT", dept_cs),
+                ("fac_cs", fac_cs_user, "faculty", "DEPARTMENT", dept_cs),
+                ("fac_me", fac_me_user, "faculty", "DEPARTMENT", dept_me),
+                ("stu", student_user, "student", "SELF", student_user),
+            ):
+                mid = uuid.uuid4()
+                memberships[key] = mid
+                await sa.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :t, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "t": tenant_alpha, "uid": uid, "now": now},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:id, :t, :mid, :rid, :st, :sid)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_alpha,
+                        "mid": mid,
+                        "rid": roles[rk],
+                        "st": stype,
+                        "sid": scid,
+                    },
+                )
+
+        # Seed Beta tenant timetable to verify cross-tenant isolation
+        beta_tt_id = uuid.uuid4()
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_beta, tenant_slug="beta-u", source="test")
+        ) as sb:
+            await sb.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) "
+                    "VALUES (:d, :t, 'GEN', 'General', 'active')"
+                ),
+                {"d": dept_beta, "t": tenant_beta},
+            )
+            await sb.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:y, :t, '2029-2030', 'AY29B', '2029-07-01', '2030-06-30', 'active')"
+                ),
+                {"y": year_beta, "t": tenant_beta},
+            )
+            await sb.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES "
+                    "(:tm, :t, :y, 'Beta Fall', 'BFALL', '2029-08-01', '2029-12-15', 'active')"
+                ),
+                {"tm": term_beta, "t": tenant_beta, "y": year_beta},
+            )
+            await sb.execute(
+                text(
+                    "INSERT INTO timetables "
+                    "(id, tenant_id, academic_year_id, academic_term_id, department_id, "
+                    "version_number, name, status, timezone, effective_start_date, "
+                    "effective_end_date) VALUES "
+                    "(:tt, :t, :y, :tm, :d, 1, 'Beta TT', 'draft', 'Asia/Kolkata', "
+                    ":sd, :ed)"
+                ),
+                {
+                    "tt": beta_tt_id,
+                    "t": tenant_beta,
+                    "y": year_beta,
+                    "tm": term_beta,
+                    "d": dept_beta,
+                    "sd": date(2029, 8, 1),
+                    "ed": date(2029, 12, 15),
+                },
+            )
+
+        for key, uid, st, ct in (
+            ("reg", reg_user, "sess-tt-reg", "csrf-tt-reg"),
+            ("hod", hod_cs_user, "sess-tt-hod", "csrf-tt-hod"),
+            ("fac_cs", fac_cs_user, "sess-tt-fac", "csrf-tt-fac"),
+            ("stu", student_user, "sess-tt-stu", "csrf-tt-stu"),
+        ):
+            await _bootstrap_session(
+                mig_db,
+                user_id=uid,
+                tenant_id=tenant_alpha,
+                membership_id=memberships[key],
+                session_token=st,
+                csrf_token=ct,
+            )
+
+        # 2. Unscoped fail-closed & cross-tenant composite FK rejection
+        async with app_db.unscoped_session() as udb:
+            for tbl in TIMETABLE_TABLES:
+                assert (await udb.execute(text(f"SELECT count(*) FROM {tbl}"))).scalar_one() == 0
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+        ) as sa:
+            with pytest.raises(IntegrityError) as fk_exc:
+                await sa.execute(
+                    text(
+                        "INSERT INTO timetables "
+                        "(id, tenant_id, academic_year_id, academic_term_id, department_id, "
+                        "version_number, name, status, timezone, effective_start_date, "
+                        "effective_end_date) VALUES "
+                        "(:tt, :ta, :y, :tm, :db, 1, 'Cross Tenant', 'draft', 'Asia/Kolkata', "
+                        ":sd, :ed)"
+                    ),
+                    {
+                        "tt": uuid.uuid4(),
+                        "ta": tenant_alpha,
+                        "y": year_alpha,
+                        "tm": term_alpha,
+                        "db": dept_beta,
+                        "sd": date(2029, 8, 1),
+                        "ed": date(2029, 12, 15),
+                    },
+                )
+            assert _extract_pg_sqlstate(fk_exc.value) == "23503"
+
+        # 3. Unprivileged Faculty / Student denied
+        async with _auth_client(
+            app, session_token="sess-tt-stu", csrf_token="csrf-tt-stu"
+        ) as stu_c:
+            assert (await stu_c.get("/api/v1/academics/timetables")).status_code == 403
+        async with _auth_client(
+            app, session_token="sess-tt-fac", csrf_token="csrf-tt-fac"
+        ) as fac_c:
+            assert (
+                await fac_c.post(
+                    "/api/v1/academics/rooms",
+                    json={"room_code": "R1", "room_name": "R1", "capacity": 10},
+                )
+            ).status_code == 403
+
+        # 4. Registrar creates rooms & ME timetable (to check HOD department boundary)
+        async with _auth_client(
+            app, session_token="sess-tt-reg", csrf_token="csrf-tt-reg"
+        ) as reg_c:
+            r_rm1 = await reg_c.post(
+                "/api/v1/academics/rooms",
+                json={
+                    "department_id": str(dept_cs),
+                    "room_code": "cs-101",
+                    "room_name": "CS Room 101",
+                    "capacity": 60,
+                    "room_type": "classroom",
+                },
+            )
+            assert r_rm1.status_code == 201
+            room_cs_1 = r_rm1.json()["id"]
+
+            r_rm2 = await reg_c.post(
+                "/api/v1/academics/rooms",
+                json={
+                    "room_code": "AUD-1",
+                    "room_name": "Main Auditorium",
+                    "capacity": 200,
+                    "room_type": "auditorium",
+                },
+            )
+            assert r_rm2.status_code == 201
+            room_shared = r_rm2.json()["id"]
+
+            r_tt_me = await reg_c.post(
+                "/api/v1/academics/timetables",
+                json={
+                    "academic_term_id": str(term_alpha),
+                    "department_id": str(dept_me),
+                    "name": "ME Fall 2029",
+                },
+            )
+            assert r_tt_me.status_code == 201
+            me_tt_id = r_tt_me.json()["id"]
+
+        # 5. HOD CS: cross-tenant/dept isolation, faculty/room checks, conflicts, lifecycle
+        async with _auth_client(
+            app, session_token="sess-tt-hod", csrf_token="csrf-tt-hod"
+        ) as hod_c:
+            assert (
+                await hod_c.get(f"/api/v1/academics/timetables/{beta_tt_id}")
+            ).status_code == 404
+            assert (await hod_c.get(f"/api/v1/academics/timetables/{me_tt_id}")).status_code == 403
+
+            r_tt_cs = await hod_c.post(
+                "/api/v1/academics/timetables",
+                json={
+                    "academic_term_id": str(term_alpha),
+                    "department_id": str(dept_cs),
+                    "program_id": str(prog_cs),
+                    "name": "BTCSE Fall 2029",
+                },
+            )
+            assert r_tt_cs.status_code == 201
+            cs_tt_id = r_tt_cs.json()["id"]
+            assert r_tt_cs.json()["version_number"] == 1
+
+            # Non-faculty member rejected (registrar has no faculty role)
+            r_bad_fac = await hod_c.post(
+                f"/api/v1/academics/timetables/{cs_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_cs1_a),
+                    "room_id": room_cs_1,
+                    "faculty_user_id": str(reg_user),
+                    "day_of_week": "monday",
+                    "start_time": "09:00:00",
+                    "end_time": "10:00:00",
+                },
+            )
+            assert r_bad_fac.status_code == 422
+            assert r_bad_fac.json()["code"] == "USER_NOT_FACULTY_ROLE"
+
+            # ME faculty rejected on CS offering
+            r_me_fac = await hod_c.post(
+                f"/api/v1/academics/timetables/{cs_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_cs1_a),
+                    "room_id": room_cs_1,
+                    "faculty_user_id": str(fac_me_user),
+                    "day_of_week": "monday",
+                    "start_time": "09:00:00",
+                    "end_time": "10:00:00",
+                },
+            )
+            assert r_me_fac.status_code == 422
+            assert r_me_fac.json()["code"] == "FACULTY_SCOPE_MISMATCH"
+
+            # Valid CS301 session on Mon 09:00-10:00
+            r_s1 = await hod_c.post(
+                f"/api/v1/academics/timetables/{cs_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_cs1_a),
+                    "room_id": room_cs_1,
+                    "faculty_user_id": str(fac_cs_user),
+                    "day_of_week": "monday",
+                    "start_time": "09:00:00",
+                    "end_time": "10:00:00",
+                    "session_type": "lecture",
+                },
+            )
+            assert r_s1.status_code == 201
+            assert r_s1.json()["validation"]["has_blocking_conflicts"] is False
+
+            # Conflicting CS302 session (same student + same faculty + room CS-101, 09:30-10:30)
+            r_s2 = await hod_c.post(
+                f"/api/v1/academics/timetables/{cs_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_cs2_a),
+                    "room_id": room_cs_1,
+                    "faculty_user_id": str(fac_cs_user),
+                    "day_of_week": "monday",
+                    "start_time": "09:30:00",
+                    "end_time": "10:30:00",
+                    "session_type": "lecture",
+                },
+            )
+            assert r_s2.status_code == 201
+            s2_id = r_s2.json()["session"]["id"]
+            val_types = {c["conflict_type"] for c in r_s2.json()["validation"]["conflicts"]}
+            assert {"ROOM_CONFLICT", "FACULTY_CONFLICT", "STUDENT_CONFLICT"}.issubset(val_types)
+
+            # Submit for review MUST fail with 409 while conflicts exist
+            r_sub_fail = await hod_c.post(
+                f"/api/v1/academics/timetables/{cs_tt_id}/submit-review", json={}
+            )
+            assert r_sub_fail.status_code == 409
+            assert r_sub_fail.json()["code"] == "TIMETABLE_HAS_CONFLICTS"
+
+            # Resolve by moving CS302 to adjacent slot 10:00-11:00 in AUD-1 (and TBA faculty)
+            r_s2_fix = await hod_c.patch(
+                f"/api/v1/academics/timetable-sessions/{s2_id}",
+                json={
+                    "room_id": room_shared,
+                    "faculty_user_id": None,
+                    "start_time": "10:00:00",
+                    "end_time": "11:00:00",
+                },
+            )
+            assert r_s2_fix.status_code == 200
+            assert r_s2_fix.json()["validation"]["has_blocking_conflicts"] is False
+
+            # Submit -> Return to draft -> Re-submit -> Approve
+            assert (
+                await hod_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/submit-review", json={})
+            ).status_code == 200
+            assert (
+                await hod_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/return-draft", json={})
+            ).status_code == 200
+            assert (
+                await hod_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/submit-review", json={})
+            ).status_code == 200
+            assert (
+                await hod_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/approve", json={})
+            ).status_code == 200
+
+            # HOD cannot publish (403)
+            assert (
+                await hod_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/publish", json={})
+            ).status_code == 403
+
+        # 6. Registrar publishes -> verified immutable in API AND PostgreSQL triggers
+        async with _auth_client(
+            app, session_token="sess-tt-reg", csrf_token="csrf-tt-reg"
+        ) as reg_c:
+            r_pub = await reg_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/publish", json={})
+            assert r_pub.status_code == 200
+            assert r_pub.json()["status"] == "published"
+
+            # Direct mutation attempts rejected with 409
+            r_mut_tt = await reg_c.patch(
+                f"/api/v1/academics/timetables/{cs_tt_id}",
+                json={"name": "Mutated Name"},
+            )
+            assert r_mut_tt.status_code == 409
+            assert r_mut_tt.json()["code"] == "TIMETABLE_PUBLISHED_IMMUTABLE"
+
+            r_mut_sess = await reg_c.delete(f"/api/v1/academics/timetable-sessions/{s2_id}")
+            assert r_mut_sess.status_code == 409
+            assert r_mut_sess.json()["code"] == "TIMETABLE_PUBLISHED_IMMUTABLE"
+
+            # DB trigger also enforces immutability even on raw SQL UPDATE/DELETE
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await sa.execute(
+                        text("UPDATE timetables SET name = 'SQL Hack' WHERE id = :id"),
+                        {"id": UUID(cs_tt_id)},
+                    )
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                with pytest.raises(DBAPIError, match="TIMETABLE_NOT_DRAFT"):
+                    await sa.execute(
+                        text("DELETE FROM timetable_sessions WHERE id = :id"),
+                        {"id": UUID(s2_id)},
+                    )
+
+            # Concurrent new-version forking safely assigns distinct sequential versions
+            v_resp_a, v_resp_b = await asyncio.gather(
+                reg_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/new-version"),
+                reg_c.post(f"/api/v1/academics/timetables/{cs_tt_id}/new-version"),
+            )
+            assert v_resp_a.status_code == 201
+            assert v_resp_b.status_code == 201
+            versions = sorted(
+                [v_resp_a.json()["version_number"], v_resp_b.json()["version_number"]]
+            )
+            assert versions == [2, 3]
+            assert len(v_resp_a.json()["sessions"]) == 2
+            assert len(v_resp_b.json()["sessions"]) == 2
+
+        # 7. Verify audit log & migration 0010 round-trip
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+        ) as sa:
+            actions = {
+                r[0]
+                for r in (
+                    await sa.execute(text("SELECT DISTINCT action FROM authz_audit_events"))
+                ).all()
+            }
+            assert {
+                "academic.room.created",
+                "academic.timetable.created",
+                "academic.timetable.submitted_for_review",
+                "academic.timetable.approved",
+                "academic.timetable.published",
+                "academic.timetable.version_created",
+            }.issubset(actions)
+
+        _run_alembic(migration_url, "downgrade", "20261225_0009")
+        _run_alembic(migration_url, "upgrade", "head")
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()

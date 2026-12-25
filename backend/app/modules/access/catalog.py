@@ -329,12 +329,66 @@ ACADEMIC_REGISTRATION_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+ACADEMIC_TIMETABLE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.room.view"),
+        code="academic.room.view",
+        scope_category="institutional",
+        description="View academic room inventory and schedule availability within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.room.manage"),
+        code="academic.room.manage",
+        scope_category="institutional",
+        description="Create, update, and activate/deactivate academic rooms within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.view"),
+        code="academic.timetable.view",
+        scope_category="institutional",
+        description="View versioned timetables and scheduled sessions within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.manage"),
+        code="academic.timetable.manage",
+        scope_category="institutional",
+        description=(
+            "Create draft timetables, manage draft sessions, fork versions, and submit for review."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.review"),
+        code="academic.timetable.review",
+        scope_category="institutional",
+        description="Review submitted timetables and return revisions to draft within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.approve"),
+        code="academic.timetable.approve",
+        scope_category="institutional",
+        description="Approve conflict-free reviewed timetables for publication within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.publish"),
+        code="academic.timetable.publish",
+        scope_category="institutional",
+        description="Publish approved timetables into immutable institutional schedules.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "academic.timetable.conflict.view"),
+        code="academic.timetable.conflict.view",
+        scope_category="institutional",
+        description="Run and inspect room, faculty, section, and student timetable conflicts.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
     *ADMISSIONS_PERMISSION_CATALOG,
     *SIS_PERMISSION_CATALOG,
     *ACADEMIC_REGISTRATION_PERMISSION_CATALOG,
+    *ACADEMIC_TIMETABLE_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -690,6 +744,38 @@ ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "academic.room.view",
+        "academic.room.manage",
+        "academic.timetable.view",
+        "academic.timetable.manage",
+        "academic.timetable.review",
+        "academic.timetable.approve",
+        "academic.timetable.publish",
+        "academic.timetable.conflict.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "academic.room.view",
+        "academic.room.manage",
+        "academic.timetable.view",
+        "academic.timetable.manage",
+        "academic.timetable.review",
+        "academic.timetable.approve",
+        "academic.timetable.publish",
+        "academic.timetable.conflict.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "academic.room.view",
+        "academic.room.manage",
+        "academic.timetable.view",
+        "academic.timetable.manage",
+        "academic.timetable.review",
+        "academic.timetable.approve",
+        "academic.timetable.conflict.view",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -697,6 +783,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *ADMISSIONS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *SIS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }
