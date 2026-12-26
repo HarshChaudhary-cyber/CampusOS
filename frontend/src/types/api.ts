@@ -1071,3 +1071,424 @@ export interface StudentSelfAttendanceResponse {
   course_summaries: StudentAttendanceSummaryItem[];
   recent_records: StudentSelfRecordItem[];
 }
+
+// ---------------------------------------------------------------------------
+// Examination Management (M5 / CAMPUSOS-015)
+// ---------------------------------------------------------------------------
+
+export type ExamCycleType =
+  | "midterm"
+  | "end_term"
+  | "supplementary"
+  | "internal"
+  | "practical"
+  | "arrear"
+  | "special";
+
+export type ExamCycleStatus =
+  | "draft"
+  | "scheduled"
+  | "open"
+  | "in_progress"
+  | "completed"
+  | "results_processing"
+  | "results_published"
+  | "archived";
+
+export type ExamCategory =
+  | "written"
+  | "practical"
+  | "viva"
+  | "project"
+  | "internal"
+  | "combined";
+
+export type ExamStatus =
+  | "draft"
+  | "scheduled"
+  | "active"
+  | "marks_entry"
+  | "verified"
+  | "approved"
+  | "published"
+  | "archived";
+
+export type ExamComponentType = "theory" | "practical" | "internal" | "viva" | "project";
+export type ExamSessionStatus = "scheduled" | "in_progress" | "completed" | "cancelled";
+export type CandidateEligibilityStatus =
+  | "pending"
+  | "eligible"
+  | "ineligible"
+  | "exempted"
+  | "withdrawn";
+export type CandidateEnrollmentStatus = "enrolled" | "withdrawn" | "barred";
+export type SeatingStatus = "assigned" | "cancelled";
+export type ExamMarkAttendanceStatus = "present" | "absent" | "exempted";
+export type ExamMarkStatus = "draft" | "submitted" | "verified" | "moderated";
+export type ExamResultStatus = "pass" | "fail" | "absent" | "incomplete" | "withheld";
+export type ExamApprovalStatus = "pending" | "approved" | "withheld";
+
+export interface GradingBandInput {
+  grade: string;
+  min_percentage: number;
+  max_percentage: number;
+}
+
+export interface GradingScaleConfig {
+  bands: GradingBandInput[];
+}
+
+export interface ExamCycleItem {
+  id: string;
+  tenant_id: string;
+  academic_year_id: string;
+  academic_year_code: string;
+  academic_year_name: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  name: string;
+  code: string;
+  exam_type: ExamCycleType;
+  start_date: string;
+  end_date: string;
+  eligibility_open_date: string | null;
+  eligibility_close_date: string | null;
+  grading_scale: GradingScaleConfig | null;
+  allow_self_approval: boolean;
+  status: ExamCycleStatus;
+  notes: string | null;
+  exam_count: number;
+  approved_at: string | null;
+  approved_by_user_id: string | null;
+  published_at: string | null;
+  published_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExamCycleCreateRequest {
+  academic_year_id: string;
+  academic_term_id: string;
+  name: string;
+  code: string;
+  exam_type: ExamCycleType;
+  start_date: string;
+  end_date: string;
+  eligibility_open_date?: string | null;
+  eligibility_close_date?: string | null;
+  grading_scale?: GradingScaleConfig | null;
+  allow_self_approval?: boolean;
+  notes?: string | null;
+}
+
+export interface AssessmentComponentInput {
+  code: string;
+  name: string;
+  component_type?: ExamComponentType;
+  max_marks: number;
+  passing_marks: number;
+  display_order?: number;
+  is_required?: boolean;
+}
+
+export interface AssessmentComponentItem {
+  id: string;
+  examination_id: string;
+  code: string;
+  name: string;
+  component_type: ExamComponentType;
+  max_marks: string;
+  passing_marks: string;
+  display_order: number;
+  is_required: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExaminationItem {
+  id: string;
+  tenant_id: string;
+  cycle_id: string;
+  cycle_code: string;
+  cycle_name: string;
+  cycle_status: ExamCycleStatus;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  course_id: string;
+  course_code: string;
+  course_title: string;
+  course_offering_id: string;
+  course_section_id: string;
+  section_code: string;
+  section_name: string;
+  section_faculty_user_id: string | null;
+  code: string;
+  title: string;
+  category: ExamCategory;
+  max_marks: string;
+  passing_marks: string;
+  duration_minutes: number;
+  primary_examiner_user_id: string | null;
+  primary_examiner_name: string | null;
+  instructions: string | null;
+  status: ExamStatus;
+  components: AssessmentComponentItem[];
+  candidate_count: number;
+  eligible_count: number;
+  published_result_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExaminationCreateRequest {
+  cycle_id: string;
+  course_section_id: string;
+  code: string;
+  title: string;
+  category?: ExamCategory;
+  max_marks: number;
+  passing_marks: number;
+  duration_minutes?: number;
+  primary_examiner_user_id?: string | null;
+  instructions?: string | null;
+  components?: AssessmentComponentInput[];
+}
+
+export interface ExamSessionItem {
+  id: string;
+  tenant_id: string;
+  examination_id: string;
+  examination_code: string;
+  examination_title: string;
+  room_id: string;
+  room_code: string;
+  room_name: string;
+  room_capacity: number;
+  invigilator_user_id: string | null;
+  invigilator_name: string | null;
+  session_date: string;
+  start_time: string;
+  end_time: string;
+  timezone: string;
+  allocated_capacity: number;
+  assigned_seats_count: number;
+  status: ExamSessionStatus;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExamSessionCreateRequest {
+  room_id: string;
+  invigilator_user_id?: string | null;
+  session_date: string;
+  start_time: string;
+  end_time: string;
+  timezone: string;
+  allocated_capacity: number;
+  notes?: string | null;
+}
+
+export interface ExamConflictItem {
+  conflict_type: string;
+  severity: "blocking" | "warning";
+  message: string;
+  conflicting_entity_id: string | null;
+  conflicting_code: string | null;
+}
+
+export interface ExamConflictCheckResponse {
+  examination_id: string;
+  has_blocking_conflicts: boolean;
+  conflicts: ExamConflictItem[];
+}
+
+export interface CandidateAttendanceInfo {
+  informational_only: boolean;
+  marked_sessions: number;
+  attended_sessions: number;
+  attendance_rate: string | null;
+}
+
+export interface ExaminationCandidateItem {
+  id: string;
+  tenant_id: string;
+  examination_id: string;
+  course_section_id: string;
+  student_id: string;
+  student_number: string;
+  student_full_name: string;
+  course_registration_id: string;
+  registration_status: string;
+  examination_session_id: string | null;
+  seat_code: string | null;
+  room_code: string | null;
+  hall_ticket_number: string | null;
+  eligibility_status: CandidateEligibilityStatus;
+  eligibility_reason: string | null;
+  eligibility_decided_at: string | null;
+  eligibility_decided_by_user_id: string | null;
+  enrollment_status: CandidateEnrollmentStatus;
+  attendance_visible: boolean;
+  attendance_info: CandidateAttendanceInfo | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExaminationSeatingItem {
+  id: string;
+  examination_id: string;
+  examination_session_id: string;
+  candidate_id: string;
+  student_id: string;
+  student_number: string;
+  student_full_name: string;
+  hall_ticket_number: string | null;
+  room_id: string;
+  room_code: string;
+  room_name: string;
+  seat_code: string;
+  status: SeatingStatus;
+  notes: string | null;
+  assigned_at: string;
+  assigned_by_user_id: string | null;
+}
+
+export interface MarkEntryInput {
+  candidate_id: string;
+  component_id: string;
+  attendance_status: ExamMarkAttendanceStatus;
+  marks_obtained?: number | null;
+  remarks?: string | null;
+}
+
+export interface ExaminationMarkItem {
+  id: string;
+  examination_id: string;
+  component_id: string;
+  component_code: string;
+  component_name: string;
+  candidate_id: string;
+  student_id: string;
+  student_number: string;
+  student_full_name: string;
+  attendance_status: ExamMarkAttendanceStatus;
+  marks_obtained: string | null;
+  max_marks_snapshot: string;
+  status: ExamMarkStatus;
+  moderation_delta: string | null;
+  moderation_reason: string | null;
+  remarks: string | null;
+  entered_by_user_id: string | null;
+  entered_at: string | null;
+  verified_by_user_id: string | null;
+  verified_at: string | null;
+  updated_at: string;
+}
+
+export interface ExaminationResultItem {
+  id: string;
+  examination_id: string;
+  examination_code: string;
+  examination_title: string;
+  cycle_id: string;
+  cycle_code: string;
+  cycle_name: string;
+  course_code: string;
+  course_title: string;
+  section_code: string;
+  candidate_id: string;
+  student_id: string;
+  student_number: string;
+  student_full_name: string;
+  total_marks_obtained: string;
+  max_marks: string;
+  percentage: string;
+  grade: string | null;
+  result_status: ExamResultStatus;
+  approval_status: ExamApprovalStatus;
+  calculated_at: string;
+  approved_at: string | null;
+  is_published: boolean;
+  published_at: string | null;
+  last_corrected_at: string | null;
+  last_correction_reason: string | null;
+}
+
+export interface StudentPublishedResultItem {
+  result_id: string;
+  examination_id: string;
+  examination_code: string;
+  examination_title: string;
+  cycle_code: string;
+  cycle_name: string;
+  exam_type: ExamCycleType;
+  academic_term_code: string;
+  academic_term_name: string;
+  course_code: string;
+  course_title: string;
+  section_code: string;
+  total_marks_obtained: string;
+  max_marks: string;
+  percentage: string;
+  grade: string | null;
+  result_status: ExamResultStatus;
+  published_at: string;
+  last_corrected_at: string | null;
+}
+
+export interface StudentPublishedResultListResponse {
+  student_id: string;
+  student_number: string;
+  student_full_name: string;
+  items: StudentPublishedResultItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ExaminationSummaryReportItem {
+  examination_id: string;
+  examination_code: string;
+  examination_title: string;
+  cycle_code: string;
+  course_code: string;
+  section_code: string;
+  status: ExamStatus;
+  candidate_count: number;
+  eligible_count: number;
+  ineligible_count: number;
+  pending_eligibility_count: number;
+  seated_count: number;
+  marks_verified_count: number;
+  result_approved_count: number;
+  result_published_count: number;
+  pass_count: number;
+  fail_count: number;
+  absent_count: number;
+}
+
+export interface ExaminationAuditEventItem {
+  id: string;
+  tenant_id: string;
+  cycle_id: string | null;
+  examination_id: string | null;
+  examination_session_id: string | null;
+  candidate_id: string | null;
+  mark_id: string | null;
+  result_id: string | null;
+  student_id: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

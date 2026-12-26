@@ -346,6 +346,14 @@ class CourseOffering(Base, TimestampMixin):
     __tablename__ = "course_offerings"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_course_offerings_tenant_id_id"),
+        UniqueConstraint(
+            "tenant_id",
+            "department_id",
+            "academic_term_id",
+            "course_id",
+            "id",
+            name="uq_course_offerings_tenant_ctx",
+        ),
         ForeignKeyConstraint(
             ["tenant_id", "department_id"],
             ["departments.tenant_id", "departments.id"],

@@ -43,6 +43,7 @@ class StudentConvertRequest(BaseModel):
     application_id: UUID
     academic_year_id: UUID | None = None
     academic_term_id: UUID | None = None
+    user_id: UUID | None = None
     preferred_name: str | None = Field(default=None, max_length=200)
     institutional_email: str | None = Field(default=None, max_length=320)
     notes: str | None = Field(default=None, max_length=1000)

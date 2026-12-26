@@ -75,6 +75,7 @@ def resolve_institutional_scope_filter(
                 "institution.view",
                 "academic.structure.view",
                 "admissions.cycle.view",
+                "exams.cycle.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -82,7 +83,7 @@ def resolve_institutional_scope_filter(
             continue
 
         if binding.scope_type == PermissionScope.COURSE:
-            if permission in ("institution.view", "academic.structure.view"):
+            if permission in ("institution.view", "academic.structure.view", "exams.cycle.view"):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
                 course_ids.add(binding.scope_id)
@@ -154,6 +155,7 @@ def evaluate_institutional_authorization(
                 "institution.view",
                 "academic.structure.view",
                 "admissions.cycle.view",
+                "exams.cycle.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,
@@ -172,7 +174,7 @@ def evaluate_institutional_authorization(
             continue
 
         if binding.scope_type == PermissionScope.COURSE:
-            if permission in ("institution.view", "academic.structure.view"):
+            if permission in ("institution.view", "academic.structure.view", "exams.cycle.view"):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (COURSE scope).",

@@ -65,5 +65,15 @@ export default defineConfig({
       testMatch: /attendance-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "examinations-live-desktop",
+      testMatch: /examinations-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "examinations-live-mobile",
+      testMatch: /examinations-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

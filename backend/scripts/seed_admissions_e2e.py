@@ -80,7 +80,10 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE attendance_audit_events, attendance_records, "
+                    "TRUNCATE TABLE examination_audit_events, examination_results, "
+                    "examination_marks, examination_seating, examination_candidates, "
+                    "examination_sessions, examination_assessment_components, examinations, "
+                    "examination_cycles, attendance_audit_events, attendance_records, "
                     "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
                     "course_registrations, course_sections, course_offerings, "
                     "student_academic_associations, students, student_number_counters, "
@@ -107,6 +110,7 @@ async def seed_e2e_data(
         now = datetime.now(UTC)
 
         reg_id = uuid.uuid4()
+        exam_ctrl_id = uuid.uuid4()
         hod_id = uuid.uuid4()
         faculty_id = uuid.uuid4()
         student_id = uuid.uuid4()
@@ -122,6 +126,7 @@ async def seed_e2e_data(
             )
             for uid, email, name in (
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
+                (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (hod_id, "hod.cs@alpha.edu", "HOD Computer Science"),
                 (faculty_id, "faculty@alpha.edu", "Dr. Priya CS Faculty"),
                 (student_id, "student@alpha.edu", "Student Alpha"),
@@ -177,6 +182,7 @@ async def seed_e2e_data(
             )
             for mid, uid, rk, stype, scid in (
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
+                (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), hod_id, "department_head", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), faculty_id, "faculty", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), student_id, "student", "SELF", student_id),

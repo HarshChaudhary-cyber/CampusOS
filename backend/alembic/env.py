@@ -50,6 +50,17 @@ from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     UserCredential,
     UserSession,
 )
+from app.modules.examinations.models import (  # noqa: F401 — register examination metadata
+    Examination,
+    ExaminationAssessmentComponent,
+    ExaminationAuditEvent,
+    ExaminationCandidate,
+    ExaminationCycle,
+    ExaminationMark,
+    ExaminationResult,
+    ExaminationSeating,
+    ExaminationSession,
+)
 from app.modules.sis.models import (  # noqa: F401 — register SIS metadata
     Student,
     StudentAcademicAssociation,

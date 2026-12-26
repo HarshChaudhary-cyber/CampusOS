@@ -94,14 +94,22 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
   },
   {
     id: "examinations",
-    title: "Examinations & Results (M5)",
+    title: "Examinations & Results",
     shortTitle: "Exams",
     routeSlug: "examinations",
     workspace: "Examinations",
     category: "Operations & Finance",
-    description: "Planned eligibility checks, hall tickets, moderation, and audited result publishing.",
-    implementedInFoundation: false,
+    description:
+      "Examination cycles, room scheduling and conflicts, eligibility, seating, marks verification, and published results.",
+    implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "exams.cycle.view",
+      "exams.exam.view",
+      "exams.candidate.view",
+      "exams.reports.view",
+      "exams.self.view",
+    ],
   },
   {
     id: "finance",

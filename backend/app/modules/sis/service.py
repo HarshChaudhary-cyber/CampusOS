@@ -20,7 +20,7 @@ from app.modules.access.evaluator import (
     evaluate_institutional_authorization,
     resolve_institutional_scope_filter,
 )
-from app.modules.access.models import AuthzAuditEvent, Department
+from app.modules.access.models import AuthzAuditEvent, Department, InstitutionalMembership
 from app.modules.admissions.models import AdmissionCycle, Applicant, Application
 from app.modules.sis.models import (
     Student,
@@ -734,6 +734,45 @@ class SisService:
             cohort_key = str(cohort_year)
             cohort_label = year_obj.code if year_obj is not None else cohort_key
 
+            if payload.user_id is not None:
+                member_row = (
+                    await db.execute(
+                        select(InstitutionalMembership.id).where(
+                            InstitutionalMembership.tenant_id == tenant_ctx.tenant_id,
+                            InstitutionalMembership.user_id == payload.user_id,
+                            InstitutionalMembership.status == "active",
+                        )
+                    )
+                ).one_or_none()
+                if member_row is None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="STUDENT_USER_NOT_MEMBER",
+                        title="Invalid Institutional User Link",
+                        detail=(
+                            "Target user must hold an active institutional membership "
+                            "in this university before being linked to a student record."
+                        ),
+                    )
+                existing_user_student = (
+                    await db.execute(
+                        select(Student.id, Student.student_number).where(
+                            Student.tenant_id == tenant_ctx.tenant_id,
+                            Student.user_id == payload.user_id,
+                        )
+                    )
+                ).one_or_none()
+                if existing_user_student is not None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="STUDENT_USER_ALREADY_LINKED",
+                        title="User Already Linked to Student Record",
+                        detail=(
+                            f"Target user is already linked to student record "
+                            f"{existing_user_student[1]}."
+                        ),
+                    )
+
             # Atomic concurrency-safe sequence allocation (rolls back cleanly if insert fails)
             upsert_stmt = (
                 pg_insert(StudentNumberCounter)
@@ -760,7 +799,7 @@ class SisService:
                 student_number=student_number,
                 admission_application_id=app_obj.id,
                 applicant_id=applicant_obj.id,
-                user_id=None,
+                user_id=payload.user_id,
                 preferred_name=_clean_optional_text(payload.preferred_name),
                 institutional_email=payload.institutional_email,
                 phone_number=applicant_obj.phone_number,

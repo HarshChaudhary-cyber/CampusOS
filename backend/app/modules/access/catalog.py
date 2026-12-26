@@ -435,6 +435,105 @@ ATTENDANCE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+EXAMS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.cycle.view"),
+        code="exams.cycle.view",
+        scope_category="institutional",
+        description="View examination cycles, dates, and institutional grading policy settings.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.cycle.manage"),
+        code="exams.cycle.manage",
+        scope_category="institutional",
+        description="Create, update, configure, open, advance, and archive examination cycles.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.exam.view"),
+        code="exams.exam.view",
+        scope_category="institutional",
+        description="View examinations, assessment components, schedules, and rooms within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.exam.manage"),
+        code="exams.exam.manage",
+        scope_category="institutional",
+        description="Create and configure examinations and assessment components within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.schedule.manage"),
+        code="exams.schedule.manage",
+        scope_category="institutional",
+        description=(
+            "Schedule examination sessions, allocate rooms/invigilators, and run conflicts."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.candidate.view"),
+        code="exams.candidate.view",
+        scope_category="institutional",
+        description="View examination candidates, eligibility records, and seating assignments.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.eligibility.evaluate"),
+        code="exams.eligibility.evaluate",
+        scope_category="institutional",
+        description=(
+            "Evaluate candidate eligibility from registrations and record explicit decisions."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.seating.manage"),
+        code="exams.seating.manage",
+        scope_category="institutional",
+        description="Assign, update, and cancel candidate examination seating within capacity.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.marks.enter"),
+        code="exams.marks.enter",
+        scope_category="institutional",
+        description="Enter and submit component marks for assigned examinations.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.marks.verify"),
+        code="exams.marks.verify",
+        scope_category="institutional",
+        description="Verify or moderate entered examination marks prior to result approval.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.results.approve"),
+        code="exams.results.approve",
+        scope_category="institutional",
+        description="Compute and approve examination results (subject to maker-checker policy).",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.results.publish"),
+        code="exams.results.publish",
+        scope_category="institutional",
+        description=(
+            "Publish approved examination results to make them official and student-visible."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.results.correct"),
+        code="exams.results.correct",
+        scope_category="institutional",
+        description="Perform authorized, audited corrections on published examination results.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.reports.view"),
+        code="exams.reports.view",
+        scope_category="institutional",
+        description="View examination summary reports and immutable examination audit history.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "exams.self.view"),
+        code="exams.self.view",
+        scope_category="institutional",
+        description="View own published examination results and schedule details.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -443,6 +542,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *ACADEMIC_REGISTRATION_PERMISSION_CATALOG,
     *ACADEMIC_TIMETABLE_PERMISSION_CATALOG,
     *ATTENDANCE_PERMISSION_CATALOG,
+    *EXAMS_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -496,7 +596,9 @@ ROLE_CATALOG: tuple[RoleDef, ...] = (
         name="Examination Controller",
         scope_category="institutional",
         max_scope=PermissionScope.INSTITUTION,
-        description="Institutional examination governance (future M5 module permissions).",
+        description=(
+            "Institutional examination governance, verification, approval, and publication."
+        ),
     ),
     RoleDef(
         id=_stable_uuid("role", RoleKey.FINANCE_STAFF),
@@ -868,6 +970,93 @@ ATTENDANCE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.STUDENT: ("attendance.self.view",),
 }
 
+# Read-only academic/SIS lookup permissions needed by Exam Controller without granting
+# unrelated write privileges or unauthorized attendance access.
+# ("academic.structure.view", "academic.program.view", "academic.course.view",
+# and "academic.curriculum.view" are already granted via ACADEMIC_ROLE_PERMISSION_MATRIX.)
+EXAM_CONTROLLER_CROSS_MODULE_VIEWS: tuple[str, ...] = (
+    "academic.offering.view",
+    "academic.section.view",
+    "academic.room.view",
+    "academic.registration.view",
+    "academic.timetable.view",
+    "sis.student.view",
+    "audit.view",
+)
+
+EXAMS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "exams.cycle.view",
+        "exams.cycle.manage",
+        "exams.exam.view",
+        "exams.exam.manage",
+        "exams.schedule.manage",
+        "exams.candidate.view",
+        "exams.eligibility.evaluate",
+        "exams.seating.manage",
+        "exams.marks.enter",
+        "exams.marks.verify",
+        "exams.results.approve",
+        "exams.results.publish",
+        "exams.results.correct",
+        "exams.reports.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "exams.cycle.view",
+        "exams.cycle.manage",
+        "exams.exam.view",
+        "exams.exam.manage",
+        "exams.schedule.manage",
+        "exams.candidate.view",
+        "exams.eligibility.evaluate",
+        "exams.seating.manage",
+        "exams.marks.enter",
+        "exams.marks.verify",
+        "exams.results.approve",
+        "exams.results.publish",
+        "exams.results.correct",
+        "exams.reports.view",
+    ),
+    RoleKey.EXAM_CONTROLLER: (
+        *EXAM_CONTROLLER_CROSS_MODULE_VIEWS,
+        "exams.cycle.view",
+        "exams.cycle.manage",
+        "exams.exam.view",
+        "exams.exam.manage",
+        "exams.schedule.manage",
+        "exams.candidate.view",
+        "exams.eligibility.evaluate",
+        "exams.seating.manage",
+        "exams.marks.enter",
+        "exams.marks.verify",
+        "exams.results.approve",
+        "exams.results.publish",
+        "exams.results.correct",
+        "exams.reports.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "exams.cycle.view",
+        "exams.exam.view",
+        "exams.exam.manage",
+        "exams.schedule.manage",
+        "exams.candidate.view",
+        "exams.eligibility.evaluate",
+        "exams.seating.manage",
+        "exams.marks.enter",
+        "exams.marks.verify",
+        "exams.results.approve",
+        "exams.reports.view",
+    ),
+    RoleKey.FACULTY: (
+        "exams.cycle.view",
+        "exams.exam.view",
+        "exams.candidate.view",
+        "exams.marks.enter",
+        "exams.reports.view",
+    ),
+    RoleKey.STUDENT: ("exams.self.view",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -877,6 +1066,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ATTENDANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *EXAMS_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

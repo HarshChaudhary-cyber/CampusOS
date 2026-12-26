@@ -150,6 +150,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    setStatus("loading");
     try {
       await logoutSession();
     } finally {
@@ -160,6 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logoutAll = useCallback(async () => {
+    setStatus("loading");
     try {
       await logoutAllSessions();
     } finally {
