@@ -113,14 +113,25 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
   },
   {
     id: "finance",
-    title: "Finance & Fee Sub-Ledger (M6)",
+    title: "Finance & Fees Management",
     shortTitle: "Finance",
     routeSlug: "finance",
     workspace: "Finance",
     category: "Operations & Finance",
-    description: "Planned append-only student fee ledger, verified receipts, and accounting exports.",
-    implementedInFoundation: false,
+    description:
+      "Fee categories, fee structures, student assignments, invoices, verified payments, receipts, and statements.",
+    implementedInFoundation: true,
     demoVisibleTo: ["student", "admin"],
+    requiredPermissions: [
+      "finance.category.view",
+      "finance.structure.view",
+      "finance.assignment.view",
+      "finance.invoice.view",
+      "finance.payment.view",
+      "finance.receipt.view",
+      "finance.report.view",
+      "finance.self.view",
+    ],
   },
   {
     id: "communications",

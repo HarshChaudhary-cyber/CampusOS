@@ -1492,3 +1492,276 @@ export interface ExaminationAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Finance & Fees Management Foundation (CAMPUSOS-016)
+// ---------------------------------------------------------------------------
+
+export type FinanceCategoryStatus = "active" | "inactive";
+export type FeeStructureStatus = "draft" | "active" | "archived";
+export type FeeAssignmentStatus = "assigned" | "invoiced" | "waived" | "cancelled";
+export type FeeInvoiceStatus =
+  | "draft"
+  | "issued"
+  | "partially_paid"
+  | "paid"
+  | "overdue"
+  | "cancelled";
+export type FeeAdjustmentType = "waiver" | "discount" | "late_fee" | "correction";
+export type FeePaymentMethod =
+  | "cash"
+  | "bank_transfer"
+  | "card_external"
+  | "upi_external"
+  | "cheque"
+  | "other_manual";
+export type FeePaymentStatus = "pending_verification" | "verified" | "rejected" | "reversed";
+export type FeeReceiptStatus = "issued" | "reversed";
+
+export interface FinancePolicyItem {
+  tenant_id: string;
+  default_currency: string;
+  allow_self_payment_verification: boolean;
+  updated_by_user_id: string | null;
+  updated_at: string | null;
+}
+
+export interface FeeCategoryItem {
+  id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  is_mandatory_default: boolean;
+  status: FinanceCategoryStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeeStructureItem {
+  id: string;
+  fee_category_id: string;
+  category_code: string;
+  category_name: string;
+  academic_year_id: string;
+  academic_year_code: string;
+  academic_year_name: string;
+  academic_term_id: string | null;
+  academic_term_code: string | null;
+  program_id: string | null;
+  program_code: string | null;
+  program_name: string | null;
+  name: string;
+  description: string | null;
+  currency: string;
+  amount: string;
+  effective_from: string;
+  effective_to: string | null;
+  is_mandatory: boolean;
+  status: FeeStructureStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeeAssignmentItem {
+  id: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  student_academic_association_id: string;
+  fee_structure_id: string;
+  fee_category_id: string;
+  academic_year_id: string;
+  academic_term_id: string | null;
+  program_id: string | null;
+  program_code: string | null;
+  structure_name_snapshot: string;
+  category_code_snapshot: string;
+  currency: string;
+  amount_snapshot: string;
+  due_date: string | null;
+  status: FeeAssignmentStatus;
+  bulk_batch_id: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BulkAssignmentExclusion {
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  reason: string;
+}
+
+export interface FeeBulkAssignmentResponse {
+  fee_structure_id: string;
+  dry_run: boolean;
+  bulk_batch_id: string | null;
+  assigned_count: number;
+  excluded_count: number;
+  assigned: FeeAssignmentItem[];
+  excluded: BulkAssignmentExclusion[];
+}
+
+export interface FeeInvoiceLineItem {
+  id: string;
+  student_fee_assignment_id: string | null;
+  fee_category_id: string;
+  category_code_snapshot: string;
+  category_name_snapshot: string;
+  description_snapshot: string;
+  currency: string;
+  quantity: number;
+  unit_amount: string;
+  line_total: string;
+}
+
+export interface FeeInvoiceAdjustmentItem {
+  id: string;
+  adjustment_type: FeeAdjustmentType;
+  currency: string;
+  amount: string;
+  reason: string;
+  created_by_user_id: string | null;
+  created_at: string;
+}
+
+export interface FeeInvoiceItem {
+  id: string;
+  invoice_number: string | null;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  academic_year_id: string | null;
+  academic_term_id: string | null;
+  program_id: string | null;
+  program_code: string | null;
+  issue_date: string | null;
+  due_date: string;
+  is_overdue: boolean;
+  currency: string;
+  subtotal_amount: string;
+  adjustment_amount: string;
+  total_amount: string;
+  paid_amount: string;
+  outstanding_amount: string;
+  status: FeeInvoiceStatus;
+  notes: string | null;
+  issued_at: string | null;
+  cancelled_at: string | null;
+  cancellation_reason: string | null;
+  items: FeeInvoiceLineItem[];
+  adjustments: FeeInvoiceAdjustmentItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeeAllocationItem {
+  id: string;
+  payment_id: string;
+  invoice_id: string;
+  invoice_number: string | null;
+  currency: string;
+  amount: string;
+  status: "active" | "reversed";
+  created_at: string;
+  reversed_at: string | null;
+  reversal_reason: string | null;
+}
+
+export interface FeeReceiptSummary {
+  id: string;
+  receipt_number: string;
+  payment_id: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  currency: string;
+  amount: string;
+  payment_method: FeePaymentMethod;
+  payment_date: string;
+  external_reference: string | null;
+  status: FeeReceiptStatus;
+  issued_at: string;
+  reversed_at: string | null;
+  reversal_reason: string | null;
+  notice: string;
+}
+
+export interface FeePaymentItem {
+  id: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  target_invoice_id: string | null;
+  currency: string;
+  amount: string;
+  allocated_amount: string;
+  refunded_amount: string;
+  unallocated_amount: string;
+  payment_date: string;
+  payment_method: FeePaymentMethod;
+  external_reference: string | null;
+  payer_name: string | null;
+  notes: string | null;
+  status: FeePaymentStatus;
+  recorded_by_user_id: string;
+  verified_by_user_id: string | null;
+  verified_at: string | null;
+  verification_note: string | null;
+  rejection_reason: string | null;
+  reversed_by_user_id: string | null;
+  reversed_at: string | null;
+  reversal_reason: string | null;
+  receipt: FeeReceiptSummary | null;
+  allocations: FeeAllocationItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CurrencySummaryItem {
+  currency: string;
+  total_invoiced: string;
+  verified_paid: string;
+  pending_verification_amount: string;
+  unallocated_credit: string;
+  refunded_amount: string;
+  outstanding_balance: string;
+  overdue_balance: string;
+}
+
+export interface StudentFeeStatementResponse {
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  student_status: string;
+  currency_summaries: CurrencySummaryItem[];
+  assignments: FeeAssignmentItem[];
+  invoices: FeeInvoiceItem[];
+  verified_payments: FeePaymentItem[];
+  pending_payments: FeePaymentItem[];
+  other_payments: FeePaymentItem[];
+  receipts: FeeReceiptSummary[];
+}
+
+export interface FinanceSummaryReportResponse {
+  currency_summaries: CurrencySummaryItem[];
+  invoice_counts_by_status: Record<string, number>;
+  payment_counts_by_status: Record<string, number>;
+  overdue_invoice_count: number;
+  active_fee_structures_count: number;
+}
+
+export interface FinanceAuditEventItem {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  student_id: string | null;
+  actor_user_id: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

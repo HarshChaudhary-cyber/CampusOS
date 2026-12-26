@@ -24,6 +24,11 @@ export default defineConfig({
       testMatch: /mobile-foundation\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "finance-mocked",
+      testMatch: /finance-mocked\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
   ],
   webServer: {
     command: "npm run start -- --port 3000",

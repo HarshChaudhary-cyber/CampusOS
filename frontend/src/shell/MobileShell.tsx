@@ -19,6 +19,7 @@ import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
+import { FinanceApp } from "@/apps/FinanceApp";
 import { SisApp } from "@/apps/SisApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
@@ -213,6 +214,13 @@ export function MobileShell({
               {selectedModDef?.title ?? "Examinations & Results"}
             </h1>
             <ExaminationsApp />
+          </div>
+        ) : activeModule === "finance" ? (
+          <div className="space-y-3">
+            <h1 className="text-sm font-bold">
+              {selectedModDef?.title ?? "Finance & Fees Management"}
+            </h1>
+            <FinanceApp />
           </div>
         ) : activeModule && selectedModDef ? (
           <EmptyState

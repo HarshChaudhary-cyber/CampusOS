@@ -534,6 +534,111 @@ EXAMS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+FINANCE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.category.view"),
+        code="finance.category.view",
+        scope_category="institutional",
+        description="View institutional fee categories and default classifications.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.category.manage"),
+        code="finance.category.manage",
+        scope_category="institutional",
+        description="Create, update, and activate or deactivate fee categories.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.structure.view"),
+        code="finance.structure.view",
+        scope_category="institutional",
+        description="View institutional fee structures, schedules, and amounts.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.structure.manage"),
+        code="finance.structure.manage",
+        scope_category="institutional",
+        description="Create, edit, activate, and archive fee structures.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.assignment.view"),
+        code="finance.assignment.view",
+        scope_category="institutional",
+        description="View student fee assignments and applicability status.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.assignment.manage"),
+        code="finance.assignment.manage",
+        scope_category="institutional",
+        description="Assign fees to eligible students individually or in bulk.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.invoice.view"),
+        code="finance.invoice.view",
+        scope_category="institutional",
+        description="View student fee invoices, line items, and balances.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.invoice.manage"),
+        code="finance.invoice.manage",
+        scope_category="institutional",
+        description="Create and manage draft student fee invoices.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.invoice.issue"),
+        code="finance.invoice.issue",
+        scope_category="institutional",
+        description="Issue draft invoices and allocate institutional invoice numbers.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.invoice.adjust"),
+        code="finance.invoice.adjust",
+        scope_category="institutional",
+        description="Apply audited post-issue adjustments or cancel eligible invoices.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.payment.view"),
+        code="finance.payment.view",
+        scope_category="institutional",
+        description="View recorded payments, allocations, and verification state.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.payment.record"),
+        code="finance.payment.record",
+        scope_category="institutional",
+        description="Record incoming offline/manual student payments for verification.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.payment.verify"),
+        code="finance.payment.verify",
+        scope_category="institutional",
+        description="Verify or reject recorded payments subject to maker-checker policy.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.payment.reverse"),
+        code="finance.payment.reverse",
+        scope_category="institutional",
+        description="Reverse verified payments or refund verified overpayment credits.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.receipt.view"),
+        code="finance.receipt.view",
+        scope_category="institutional",
+        description="View issued and reversed student payment receipts.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.report.view"),
+        code="finance.report.view",
+        scope_category="institutional",
+        description="View currency-grouped finance summary reports, statements, and audit trail.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.self.view"),
+        code="finance.self.view",
+        scope_category="institutional",
+        description="View own student fee statement, invoices, and receipts.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -543,6 +648,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *ACADEMIC_TIMETABLE_PERMISSION_CATALOG,
     *ATTENDANCE_PERMISSION_CATALOG,
     *EXAMS_PERMISSION_CATALOG,
+    *FINANCE_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1057,6 +1163,66 @@ EXAMS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.STUDENT: ("exams.self.view",),
 }
 
+# Read-only academic/SIS lookup permissions needed by Finance Officers without granting
+# write privileges on Academic, Admissions, SIS, Attendance, or Examination records.
+FINANCE_STAFF_CROSS_MODULE_VIEWS: tuple[str, ...] = (
+    "academic.structure.view",
+    "academic.program.view",
+    "sis.student.view",
+    "sis.academic.view",
+    "audit.view",
+)
+
+FINANCE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "finance.category.view",
+        "finance.category.manage",
+        "finance.structure.view",
+        "finance.structure.manage",
+        "finance.assignment.view",
+        "finance.assignment.manage",
+        "finance.invoice.view",
+        "finance.invoice.manage",
+        "finance.invoice.issue",
+        "finance.invoice.adjust",
+        "finance.payment.view",
+        "finance.payment.record",
+        "finance.payment.verify",
+        "finance.payment.reverse",
+        "finance.receipt.view",
+        "finance.report.view",
+    ),
+    RoleKey.FINANCE_STAFF: (
+        *FINANCE_STAFF_CROSS_MODULE_VIEWS,
+        "finance.category.view",
+        "finance.category.manage",
+        "finance.structure.view",
+        "finance.structure.manage",
+        "finance.assignment.view",
+        "finance.assignment.manage",
+        "finance.invoice.view",
+        "finance.invoice.manage",
+        "finance.invoice.issue",
+        "finance.invoice.adjust",
+        "finance.payment.view",
+        "finance.payment.record",
+        "finance.payment.verify",
+        "finance.payment.reverse",
+        "finance.receipt.view",
+        "finance.report.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "finance.category.view",
+        "finance.structure.view",
+        "finance.assignment.view",
+        "finance.invoice.view",
+        "finance.payment.view",
+        "finance.receipt.view",
+        "finance.report.view",
+    ),
+    RoleKey.STUDENT: ("finance.self.view",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1067,6 +1233,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ATTENDANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *EXAMS_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *FINANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

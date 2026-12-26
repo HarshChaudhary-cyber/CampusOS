@@ -80,7 +80,11 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE examination_audit_events, examination_results, "
+                    "TRUNCATE TABLE finance_audit_events, fee_receipts, "
+                    "fee_payment_allocations, fee_payments, fee_invoice_adjustments, "
+                    "fee_invoice_items, fee_invoices, student_fee_assignments, "
+                    "fee_structures, fee_categories, finance_counters, finance_policies, "
+                    "examination_audit_events, examination_results, "
                     "examination_marks, examination_seating, examination_candidates, "
                     "examination_sessions, examination_assessment_components, examinations, "
                     "examination_cycles, attendance_audit_events, attendance_records, "
@@ -111,6 +115,8 @@ async def seed_e2e_data(
 
         reg_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
+        fin_officer_id = uuid.uuid4()
+        fin_manager_id = uuid.uuid4()
         hod_id = uuid.uuid4()
         faculty_id = uuid.uuid4()
         student_id = uuid.uuid4()
@@ -127,6 +133,8 @@ async def seed_e2e_data(
             for uid, email, name in (
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
+                (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
+                (fin_manager_id, "finance.manager@alpha.edu", "Finance Manager Alpha"),
                 (hod_id, "hod.cs@alpha.edu", "HOD Computer Science"),
                 (faculty_id, "faculty@alpha.edu", "Dr. Priya CS Faculty"),
                 (student_id, "student@alpha.edu", "Student Alpha"),
@@ -183,6 +191,8 @@ async def seed_e2e_data(
             for mid, uid, rk, stype, scid in (
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
+                (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),
+                (uuid.uuid4(), fin_manager_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), hod_id, "department_head", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), faculty_id, "faculty", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), student_id, "student", "SELF", student_id),

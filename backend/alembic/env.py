@@ -61,6 +61,20 @@ from app.modules.examinations.models import (  # noqa: F401 — register examina
     ExaminationSeating,
     ExaminationSession,
 )
+from app.modules.finance.models import (  # noqa: F401 — register finance & fees metadata
+    FeeCategory,
+    FeeInvoice,
+    FeeInvoiceAdjustment,
+    FeeInvoiceItem,
+    FeePayment,
+    FeePaymentAllocation,
+    FeeReceipt,
+    FeeStructure,
+    FinanceAuditEvent,
+    FinanceCounter,
+    FinancePolicy,
+    StudentFeeAssignment,
+)
 from app.modules.sis.models import (  # noqa: F401 — register SIS metadata
     Student,
     StudentAcademicAssociation,
