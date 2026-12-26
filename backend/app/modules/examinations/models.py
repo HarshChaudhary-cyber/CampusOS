@@ -21,8 +21,18 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import UserDefinedType
 
 from app.database.base import Base, TimestampMixin
+
+
+class _PgXid8(UserDefinedType):
+    """PostgreSQL 64-bit transaction ID type (xid8) used for audit provenance."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw: object) -> str:
+        return "xid8"
 
 
 class ExaminationCycle(Base, TimestampMixin):
@@ -857,6 +867,13 @@ class ExaminationAuditEvent(Base):
         ),
         Index("ix_exam_audit_tenant_exam_time", "tenant_id", "examination_id", "created_at"),
         Index("ix_exam_audit_tenant_cycle_time", "tenant_id", "cycle_id", "created_at"),
+        Index(
+            "ix_exam_audit_tenant_result_txid",
+            "tenant_id",
+            "result_id",
+            "created_txid",
+            postgresql_where=text("result_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -884,6 +901,11 @@ class ExaminationAuditEvent(Base):
     new_value_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_txid: Mapped[int | None] = mapped_column(
+        _PgXid8(),
+        nullable=True,
+        server_default=text("pg_current_xact_id()"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

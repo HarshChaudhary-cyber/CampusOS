@@ -1,4 +1,4 @@
-# CampusOS — Examination Management Foundation (`CAMPUSOS-015` + `CAMPUSOS-015R`)
+# CampusOS — Examination Management Foundation (`CAMPUSOS-015` + `015R` + `015S`)
 
 ## 1. Domain & Workflow Overview
 
@@ -18,7 +18,7 @@ Academic Term -> Examination Cycle -> Examination + Assessment Components
 
 ---
 
-## 2. Database Schema & Relational Integrity (`20261226_0015` + `20261226_0016`)
+## 2. Database Schema & Relational Integrity (`20261226_0015` – `20261226_0017`)
 
 Nine tenant-owned tables protected by `ENABLE` + `FORCE ROW LEVEL SECURITY` (`app.current_tenant_id`) and least-privilege `campusos_app` grants (no `DELETE` privilege on any examination entity table; `SELECT, INSERT` only on `examination_audit_events`):
 
@@ -32,7 +32,7 @@ Nine tenant-owned tables protected by `ENABLE` + `FORCE ROW LEVEL SECURITY` (`ap
 | `examination_seating` | Seat assignments anchored to `(tenant_id, examination_id, examination_session_id)`, `(tenant_id, room_id, examination_session_id)`, and `(tenant_id, examination_id, candidate_id)` (`fk_exam_seat_tenant_exam_cand`); partial unique indexes `uq_exam_seating_active_seat` (per session) and `uq_exam_seating_active_exam_cand` (`(tenant_id, examination_id, candidate_id) WHERE status = 'assigned'`) enforce one active seat per candidate across the entire examination while retaining cancelled seating history. |
 | `examination_marks` | Component marks keyed by `(tenant_id, candidate_id, component_id)` with composite FKs to components and candidates, DB `CHECK` bounds, and trigger enforcement. |
 | `examination_results` | Aggregated candidate result (`total_marks_obtained`, `max_marks`, `percentage`, optional `grade`, `result_status`, `approval_status`, `is_published`) plus post-publication correction metadata (`last_corrected_*`). |
-| `examination_audit_events` | Append-only audit trail for cycles, exams, scheduling, eligibility, seating, marks, approvals, publication, and corrections. |
+| `examination_audit_events` | Append-only audit trail for cycles, exams, scheduling, eligibility, seating, marks, approvals, publication, and corrections. Includes trigger-enforced `created_txid xid8 DEFAULT pg_current_xact_id()` (`20261226_0017`) and partial index `ix_exam_audit_tenant_result_txid` (`WHERE result_id IS NOT NULL`). Historical pre-0017 rows retain `created_txid IS NULL`. |
 
 ---
 
@@ -40,9 +40,10 @@ Nine tenant-owned tables protected by `ENABLE` + `FORCE ROW LEVEL SECURITY` (`ap
 
 1. **Seating Capacity & Cancellation Enforcement (`trg_enforce_exam_seating_capacity`)**: Locks the parent `examination_sessions` row with `FOR UPDATE`, rejects cancelled sessions (`EXAM_SESSION_CANCELLED`), enforces immutable key anchors, and guarantees concurrent seat inserts never exceed `allocated_capacity` (`EXAM_SESSION_CAPACITY_EXCEEDED`).
 2. **Marks Bounds & Post-Publication Lock (`trg_enforce_exam_mark_bounds_and_lock`)**: Locks parent `examination_assessment_components` (`FOR SHARE`) to validate `marks_obtained <= component.max_marks` (`EXAM_MARK_OUT_OF_RANGE`), validates `max_marks_snapshot`, and locks `examination_results` (`FOR UPDATE`) to block silent INSERT/UPDATE/DELETE of marks after result publication (`EXAM_MARK_PUBLISHED_LOCKED`).
-3. **Published Result Immutability & Deferred Audit Pairing (`trg_prevent_published_exam_result_overwrite` + `trg_verify_published_exam_result_audit`)**:
-   - `BEFORE UPDATE OR DELETE` trigger blocks `DELETE` (`EXAM_RESULT_DELETE_FORBIDDEN`), blocks unpublishing (`EXAM_RESULT_UNPUBLISH_FORBIDDEN`), blocks key mutations, and requires non-trivial correction metadata (`EXAM_RESULT_PUBLISHED_IMMUTABLE`).
-   - `AFTER UPDATE ... DEFERRABLE INITIALLY DEFERRED` constraint trigger (`20261226_0016`) verifies at transaction commit that a new (`age(ev.xmin) <= 0`) `result_corrected_post_publication` row exists in `examination_audit_events` matching `tenant_id`, `examination_id`, `result_id`, `actor_user_id`, trimmed `reason`, and `previous_value_json`/`new_value_json` mark & status snapshots (`EXAM_RESULT_AUDIT_REQUIRED`), ensuring direct-SQL updates supplying only correction metadata fail closed.
+3. **Published Result Immutability & Deferred Audit Pairing (`trg_prevent_published_exam_result_overwrite` + `trg_verify_published_exam_result_audit` + `trg_set_exam_audit_created_txid`)**:
+   - `BEFORE UPDATE OR DELETE` trigger blocks `DELETE` (`EXAM_RESULT_DELETE_FORBIDDEN`), blocks unpublishing (`EXAM_RESULT_UNPUBLISH_FORBIDDEN`), blocks key mutations, freezes non-correction workflow columns (`max_marks`, `approval_status`, `calculated_*`, `approved_*`, `published_*`) after publication (`EXAM_RESULT_PUBLISHED_IMMUTABLE`), and requires non-trivial correction metadata.
+   - `BEFORE INSERT` trigger `trg_set_exam_audit_created_txid` (`20261226_0017`) unconditionally overwrites `NEW.created_txid := pg_current_xact_id()` (`xid8`), preventing callers from omitting or forging transaction IDs while remaining immune to 32-bit XID wraparound and `VACUUM FREEZE`.
+   - `AFTER UPDATE ... DEFERRABLE INITIALLY DEFERRED` constraint trigger (`20261226_0017`) verifies at transaction commit that a same-transaction (`ev.created_txid IS NOT NULL AND ev.created_txid = pg_current_xact_id()`) `result_corrected_post_publication` row exists in `examination_audit_events` matching `tenant_id`, `examination_id`, `result_id`, `actor_user_id`, trimmed `reason`, distinct `previous_value_json`/`new_value_json`, and complete before/after snapshots for `total_marks_obtained`, `percentage`, `grade` (strictly distinguishing missing keys from JSON `null` / SQL `NULL` via `campusos_jsonb_matches_grade`), and `result_status` using safe non-throwing numeric parsing (`campusos_jsonb_to_numeric`) (`EXAM_RESULT_AUDIT_REQUIRED`).
 4. **Shared-Resource Scheduling Locks**: `create_session` and `update_session` derive deterministic SHA-256 64-bit transaction-local PostgreSQL advisory lock keys (`pg_advisory_xact_lock`) for the target `examination_id`, room(s), invigilator(s), and enrolled section students, acquiring them in sorted integer order before row locks and UTC conflict queries so concurrent cross-exam scheduling cannot race or deadlock.
 5. **Append-Only Audit Trail (`trg_prevent_exam_audit_mutation`)**: Rejects `UPDATE` and `DELETE` on `examination_audit_events` (`EXAM_AUDIT_APPEND_ONLY`).
 
@@ -63,5 +64,5 @@ Nine tenant-owned tables protected by `ENABLE` + `FORCE ROW LEVEL SECURITY` (`ap
 ## 5. Key Implementation Files
 
 - Backend models, schemas & services: [models.py](../../backend/app/modules/examinations/models.py), [schemas.py](../../backend/app/modules/examinations/schemas.py), [access_helpers.py](../../backend/app/modules/examinations/access_helpers.py), [service.py](../../backend/app/modules/examinations/service.py), [marks_results_service.py](../../backend/app/modules/examinations/marks_results_service.py)
-- API router & migrations: [examinations.py](../../backend/app/api/v1/examinations.py), [20261226_0015_examination_management.py](../../backend/alembic/versions/20261226_0015_examination_management.py), [20261226_0016_examination_integrity_hardening.py](../../backend/alembic/versions/20261226_0016_examination_integrity_hardening.py)
+- API router & migrations: [examinations.py](../../backend/app/api/v1/examinations.py), [20261226_0015_examination_management.py](../../backend/alembic/versions/20261226_0015_examination_management.py), [20261226_0016_examination_integrity_hardening.py](../../backend/alembic/versions/20261226_0016_examination_integrity_hardening.py), [20261226_0017_exam_result_audit_snapshot_integrity.py](../../backend/alembic/versions/20261226_0017_exam_result_audit_snapshot_integrity.py)
 - Frontend types, client & app: [api.ts](../../frontend/src/types/api.ts), [examinations-client.ts](../../frontend/src/lib/examinations-client.ts), [ExaminationsApp.tsx](../../frontend/src/apps/ExaminationsApp.tsx)

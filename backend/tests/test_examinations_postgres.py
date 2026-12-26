@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import Settings
 from app.core.tenancy import TenantContext
@@ -727,9 +729,7 @@ async def test_examinations_rls_constraints_and_lifecycle() -> None:
             assert fac_a_sess.json()["total"] == 1
             assert (await fac_b_client.get(f"/api/v1/examinations/{exam_id}")).status_code == 403
             assert (
-                await fac_b_client.get(
-                    f"/api/v1/examinations/sessions?examination_id={exam_id}"
-                )
+                await fac_b_client.get(f"/api/v1/examinations/sessions?examination_id={exam_id}")
             ).status_code == 403
 
             # 7. Cross-tenant RLS isolation (Beta Controller must see 404/empty)
@@ -1011,8 +1011,8 @@ async def test_examinations_rls_constraints_and_lifecycle() -> None:
                             "previous_value_json, new_value_json, reason) VALUES "
                             "(:evid, :ta, :eid, :other_rid, :actor, "
                             "'result_corrected_post_publication', "
-                            "'{\"total_marks_obtained\": \"42.00\"}'::jsonb, "
-                            "'{\"total_marks_obtained\": \"55.00\"}'::jsonb, "
+                            '\'{"total_marks_obtained": "42.00"}\'::jsonb, '
+                            '\'{"total_marks_obtained": "55.00"}\'::jsonb, '
                             "'Mismatched result audit test')"
                         ),
                         {
@@ -1047,8 +1047,8 @@ async def test_examinations_rls_constraints_and_lifecycle() -> None:
                             "previous_value_json, new_value_json, reason) VALUES "
                             "(:evid, :ta, :eid, :rid, :other_actor, "
                             "'result_corrected_post_publication', "
-                            "'{\"total_marks_obtained\": \"42.00\"}'::jsonb, "
-                            "'{\"total_marks_obtained\": \"55.00\"}'::jsonb, "
+                            '\'{"total_marks_obtained": "42.00"}\'::jsonb, '
+                            '\'{"total_marks_obtained": "55.00"}\'::jsonb, '
                             "'Different reason string')"
                         ),
                         {
@@ -1720,23 +1720,21 @@ async def test_examinations_seating_timezone_and_scheduling_concurrency() -> Non
             reassign_b = await c1.post(
                 f"/api/v1/examinations/sessions/{sb_id}/seating",
                 json={
-                    "assignments": [
-                        {"candidate_id": mid_seat["candidate_id"], "seat_code": "B-01"}
-                    ]
+                    "assignments": [{"candidate_id": mid_seat["candidate_id"], "seat_code": "B-01"}]
                 },
             )
             assert reassign_b.status_code == 200, reassign_b.text
             assert len(reassign_b.json()["items"]) == 1
 
-            sess_a_after = (
-                await c1.get(f"/api/v1/examinations/sessions/{sa_id}/seating")
-            ).json()["items"]
+            sess_a_after = (await c1.get(f"/api/v1/examinations/sessions/{sa_id}/seating")).json()[
+                "items"
+            ]
             assert any(
                 x["id"] == mid_seat["id"] and x["status"] == "cancelled" for x in sess_a_after
             )
-            cands_after = (
-                await c1.get(f"/api/v1/examinations/{ex1_id}/candidates")
-            ).json()["items"]
+            cands_after = (await c1.get(f"/api/v1/examinations/{ex1_id}/candidates")).json()[
+                "items"
+            ]
             moved_cand = next(x for x in cands_after if x["id"] == mid_seat["candidate_id"])
             assert moved_cand["examination_session_id"] == sb_id
             assert moved_cand["seat_code"] == "B-01"
@@ -2049,5 +2047,1425 @@ async def test_examinations_seating_timezone_and_scheduling_concurrency() -> Non
         _run_alembic(migration_url, "downgrade", "20261226_0015")
         _run_alembic(migration_url, "upgrade", "head")
     finally:
+        await app_db.dispose()
+        await mig_db.dispose()
+
+
+async def test_exam_0017_complete_snapshot_and_xid8_audit_integrity() -> None:
+    """
+    CAMPUSOS-015S live PostgreSQL verification on disposable campusos_test:
+    - Historical 0016 -> 0017 upgrade preserves existing audit rows with created_txid IS NULL
+      without rewriting the audit table.
+    - Both graded and nullable-grade published results enforce complete snapshots
+      (total_marks_obtained, percentage, grade including SQL NULL vs JSON null, result_status).
+    - xid8 created_txid proves same-transaction audit provenance across savepoints,
+      VACUUM FREEZE, concurrent transactions, and both INSERT/UPDATE orderings.
+    - Non-correction published result metadata/unpublish and audit mutations fail closed.
+    - Clean downgrade/upgrade roundtrip 0017 -> 0016 -> 0015 -> 0014 -> head.
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app.state.db_manager = app_db
+    autocommit_mig_engine = create_async_engine(migration_url, isolation_level="AUTOCOMMIT")
+
+    truncate_all_sql = (
+        "TRUNCATE TABLE examination_audit_events, examination_results, "
+        "examination_marks, examination_seating, examination_candidates, "
+        "examination_sessions, examination_assessment_components, examinations, "
+        "examination_cycles, attendance_audit_events, attendance_records, "
+        "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
+        "course_registrations, course_sections, course_offerings, "
+        "student_academic_associations, students, student_number_counters, "
+        "application_status_history, applications, applicants, "
+        "admission_cycle_programs, admission_cycles, program_curricula, courses, "
+        "programs, academic_terms, academic_years, authz_audit_events, "
+        "membership_role_assignments, membership_invitations, "
+        "institutional_memberships, departments, platform_role_assignments, "
+        "auth_audit_events, user_sessions, user_credentials, users, "
+        "tenant_settings, tenant_profiles, tenants CASCADE;"
+    )
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+        async with mig_db.unscoped_session() as s_init:
+            await s_init.execute(text(truncate_all_sql))
+
+        # Step 1: Verify historical 0016 -> 0017 upgrade preserves existing audit rows as NULL
+        _run_alembic(migration_url, "downgrade", "20261226_0016")
+
+        tenant_a = uuid.uuid4()
+        dept_cs = uuid.uuid4()
+        ctrl_id = uuid.uuid4()
+        fac_id = uuid.uuid4()
+        stu_user_id = uuid.uuid4()
+        ctrl_mem = uuid.uuid4()
+        fac_mem = uuid.uuid4()
+        year_a = uuid.uuid4()
+        term_a = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        c_graded_id = uuid.uuid4()
+        c_null_id = uuid.uuid4()
+        off_g_id = uuid.uuid4()
+        off_n_id = uuid.uuid4()
+        sec_g_id = uuid.uuid4()
+        sec_n_id = uuid.uuid4()
+        stu_id = uuid.uuid4()
+        now = datetime.now(UTC)
+
+        async with mig_db.unscoped_session() as s_roles:
+            roles = {
+                str(k): v
+                for k, v in (await s_roles.execute(text("SELECT key, id FROM roles"))).all()
+            }
+            await s_roles.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Exam 0017 Univ', 'exam-0017', 'IN', 'active')"
+                ),
+                {"ta": tenant_a},
+            )
+            await s_roles.execute(
+                text(
+                    "INSERT INTO users (id, email, full_name, status, email_verified) VALUES "
+                    "(:ctrl, 'ctrl17@exam.edu', 'Controller 17', 'active', true), "
+                    "(:fac, 'fac17@exam.edu', 'Faculty 17', 'active', true), "
+                    "(:stu, 'stu17@exam.edu', 'Student 17', 'active', true)"
+                ),
+                {"ctrl": ctrl_id, "fac": fac_id, "stu": stu_user_id},
+            )
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active')"
+                ),
+                {"dcs": dept_cs, "ta": tenant_a},
+            )
+            for mid, uid, rk, stype, scid in (
+                (ctrl_mem, ctrl_id, "exam_controller", "INSTITUTION", None),
+                (fac_mem, fac_id, "faculty", "DEPARTMENT", dept_cs),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": tenant_a, "uid": uid, "now": now},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:rid, :ta, :mid, :role_id, :stype, :scid)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "mid": mid,
+                        "role_id": roles[rk],
+                        "stype": stype,
+                        "scid": scid,
+                    },
+                )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:yid, :ta, 'AY 2026', 'AY26', '2026-01-01', '2026-12-31', 'active')"
+                ),
+                {"yid": year_a, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "status) VALUES "
+                    "(:tid, :ta, :yid, 'Fall 2026', 'F26', '2026-08-01', '2026-12-31', 'active')"
+                ),
+                {"tid": term_a, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) VALUES "
+                    "(:pid, :ta, :dcs, 'B.Tech CS', 'BTCS', 'undergraduate', 8, 'active')"
+                ),
+                {"pid": prog_cs, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO courses "
+                    "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                    "VALUES "
+                    "(:cg, :ta, :dcs, 'CS401', 'Distributed Systems', 4.0, 'core', 'active'), "
+                    "(:cn, :ta, :dcs, 'CS402', 'Pass Fail Seminar', 2.0, 'elective', 'active')"
+                ),
+                {"cg": c_graded_id, "cn": c_null_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_offerings "
+                    "(id, tenant_id, course_id, department_id, academic_year_id, "
+                    "academic_term_id, program_id, status) VALUES "
+                    "(:og, :ta, :cg, :dcs, :yid, :tid, :pid, 'open'), "
+                    "(:on, :ta, :cn, :dcs, :yid, :tid, :pid, 'open')"
+                ),
+                {
+                    "og": off_g_id,
+                    "on": off_n_id,
+                    "ta": tenant_a,
+                    "cg": c_graded_id,
+                    "cn": c_null_id,
+                    "dcs": dept_cs,
+                    "yid": year_a,
+                    "tid": term_a,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_sections "
+                    "(id, tenant_id, offering_id, section_code, section_name, max_capacity, "
+                    "current_enrollment, status) VALUES "
+                    "(:sg, :ta, :og, 'SEC-G', 'Graded Section', 30, 1, 'open'), "
+                    "(:sn, :ta, :on, 'SEC-N', 'Null-Grade Section', 30, 1, 'open')"
+                ),
+                {
+                    "sg": sec_g_id,
+                    "sn": sec_n_id,
+                    "ta": tenant_a,
+                    "og": off_g_id,
+                    "on": off_n_id,
+                },
+            )
+            adm_cyc_id = uuid.uuid4()
+            adm_ap_id = uuid.uuid4()
+            adm_app_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, form_schema, "
+                    "application_seq) "
+                    "VALUES (:cy, :ta, :yid, 'Adm 26', 'ADM17', '2026-01-01', '2026-07-31', "
+                    "'2026-01-01', '2026-07-31', 'closed', '{\"fields\": []}'::jsonb, 1)"
+                ),
+                {"cy": adm_cyc_id, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) "
+                    "VALUES (:id, :ta, :cy, :pid, 100)"
+                ),
+                {"id": uuid.uuid4(), "ta": tenant_a, "cy": adm_cyc_id, "pid": prog_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applicants "
+                    "(id, tenant_id, full_name, normalized_email, status) VALUES "
+                    "(:ap, :ta, 'Test Student 17', 'stu17@exam.edu', 'active')"
+                ),
+                {"ap": adm_ap_id, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applications "
+                    "(id, tenant_id, cycle_id, applicant_id, program_id, application_number, "
+                    "status, submitted_data) VALUES "
+                    "(:aid, :ta, :cy, :ap, :pid, 'ADM-17-1', 'approved', '{}'::jsonb)"
+                ),
+                {
+                    "aid": adm_app_id,
+                    "ta": tenant_a,
+                    "cy": adm_cyc_id,
+                    "ap": adm_ap_id,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO students "
+                    "(id, tenant_id, user_id, student_number, admission_application_id, "
+                    "applicant_id, status, enrolled_at) VALUES "
+                    "(:sid, :ta, :su, 'STU-2026-000017', :aid, :ap, 'enrolled', :now)"
+                ),
+                {
+                    "sid": stu_id,
+                    "ta": tenant_a,
+                    "su": stu_user_id,
+                    "aid": adm_app_id,
+                    "ap": adm_ap_id,
+                    "now": now,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_registrations "
+                    "(id, tenant_id, student_id, offering_id, section_id, status, registered_at) "
+                    "VALUES "
+                    "(:rg, :ta, :sid, :og, :sg, 'registered', :now), "
+                    "(:rn, :ta, :sid, :on, :sn, 'registered', :now)"
+                ),
+                {
+                    "rg": uuid.uuid4(),
+                    "rn": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "sid": stu_id,
+                    "og": off_g_id,
+                    "on": off_n_id,
+                    "sg": sec_g_id,
+                    "sn": sec_n_id,
+                    "now": now,
+                },
+            )
+
+        await _bootstrap_session(
+            mig_db,
+            user_id=ctrl_id,
+            tenant_id=tenant_a,
+            membership_id=ctrl_mem,
+            session_token="tok17-ctrl",
+            csrf_token="csrf17-ctrl",
+        )
+        await _bootstrap_session(
+            mig_db,
+            user_id=fac_id,
+            tenant_id=tenant_a,
+            membership_id=fac_mem,
+            session_token="tok17-fac",
+            csrf_token="csrf17-fac",
+        )
+
+        # Helper to publish an exam inside the current DB state
+        async def _setup_published_exam(
+            c_ctrl: AsyncClient,
+            c_fac: AsyncClient,
+            *,
+            cycle_code: str,
+            exam_code: str,
+            section_id: UUID,
+            initial_marks: float,
+            grading_scale: dict[str, object] | None,
+        ) -> tuple[str, str]:
+            cyc_payload: dict[str, object] = {
+                "academic_year_id": str(year_a),
+                "academic_term_id": str(term_a),
+                "name": f"Cycle {cycle_code}",
+                "code": cycle_code,
+                "exam_type": "end_term",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-20",
+                "allow_self_approval": False,
+            }
+            if grading_scale is not None:
+                cyc_payload["grading_scale"] = grading_scale
+            cyc_resp = await c_ctrl.post("/api/v1/examinations/cycles", json=cyc_payload)
+            assert cyc_resp.status_code == 201, cyc_resp.text
+            cyc_id = cyc_resp.json()["id"]
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/cycles/{cyc_id}/transition",
+                    json={"target_status": "open"},
+                )
+            ).status_code == 200
+
+            ex_resp = await c_ctrl.post(
+                "/api/v1/examinations",
+                json={
+                    "cycle_id": cyc_id,
+                    "course_section_id": str(section_id),
+                    "code": exam_code,
+                    "title": f"Exam {exam_code}",
+                    "category": "written",
+                    "max_marks": 100,
+                    "passing_marks": 40,
+                    "duration_minutes": 180,
+                    "primary_examiner_user_id": str(fac_id),
+                    "components": [
+                        {
+                            "code": "TH",
+                            "name": "Theory",
+                            "component_type": "theory",
+                            "max_marks": 100,
+                            "passing_marks": 40,
+                            "display_order": 1,
+                        }
+                    ],
+                },
+            )
+            assert ex_resp.status_code == 201, ex_resp.text
+            ex_data = ex_resp.json()
+            ex_id = ex_data["id"]
+            comp_id = ex_data["components"][0]["id"]
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "active"},
+                )
+            ).status_code == 200
+            ev_resp = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/candidates/evaluate",
+                json={"default_eligible_if_registered": True},
+            )
+            assert ev_resp.status_code == 200, ev_resp.text
+            cand_id = ev_resp.json()["items"][0]["id"]
+            assert (
+                await c_fac.put(
+                    f"/api/v1/examinations/{ex_id}/marks",
+                    json={
+                        "submit_for_verification": True,
+                        "entries": [
+                            {
+                                "candidate_id": cand_id,
+                                "component_id": comp_id,
+                                "attendance_status": "present",
+                                "marks_obtained": initial_marks,
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/marks/verify", json={})
+            ).status_code == 200
+            calc = await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/calculate", json={})
+            assert calc.status_code == 200, calc.text
+            res_id = calc.json()["items"][0]["id"]
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/approve", json={})
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/publish", json={})
+            ).status_code == 200
+            return ex_id, res_id
+
+        async with (
+            _auth_client(app, session_token="tok17-ctrl", csrf_token="csrf17-ctrl") as c_ctrl,
+            _auth_client(app, session_token="tok17-fac", csrf_token="csrf17-fac") as c_fac,
+        ):
+            # Seed a historical 0016 published result + audit row directly in SQL under 0016
+            # schema before upgrading to 0017 (without created_txid column yet).
+            hist_cyc_id = uuid.uuid4()
+            ex_hist_id = uuid.uuid4()
+            hist_cand_id = uuid.uuid4()
+            res_hist_id = uuid.uuid4()
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_pre17:
+                reg_hist_id = (
+                    await s_pre17.execute(
+                        text("SELECT id FROM course_registrations WHERE section_id = :sg"),
+                        {"sg": sec_g_id},
+                    )
+                ).scalar_one()
+                await s_pre17.execute(
+                    text(
+                        "INSERT INTO examination_cycles "
+                        "(id, tenant_id, academic_year_id, academic_term_id, name, code, "
+                        "exam_type, start_date, end_date, allow_self_approval, status, "
+                        "created_by_user_id, updated_by_user_id) VALUES "
+                        "(:cid, :ta, :yid, :tid, 'Historical 0016 Cycle', 'HIST-16', "
+                        "'end_term', '2026-12-01', '2026-12-20', false, 'open', :u, :u)"
+                    ),
+                    {
+                        "cid": hist_cyc_id,
+                        "ta": tenant_a,
+                        "yid": year_a,
+                        "tid": term_a,
+                        "u": ctrl_id,
+                    },
+                )
+                await s_pre17.execute(
+                    text(
+                        "INSERT INTO examinations "
+                        "(id, tenant_id, cycle_id, academic_term_id, department_id, "
+                        "course_id, course_offering_id, course_section_id, code, title, "
+                        "category, max_marks, passing_marks, duration_minutes, status, "
+                        "created_by_user_id, updated_by_user_id) VALUES "
+                        "(:eid, :ta, :cid, :tid, :dcs, :cg, :og, :sg, 'CS401-H16', "
+                        "'Hist 0016 Exam', 'written', 100.00, 40.00, 180, 'published', :u, :u)"
+                    ),
+                    {
+                        "eid": ex_hist_id,
+                        "ta": tenant_a,
+                        "cid": hist_cyc_id,
+                        "tid": term_a,
+                        "dcs": dept_cs,
+                        "cg": c_graded_id,
+                        "og": off_g_id,
+                        "sg": sec_g_id,
+                        "u": ctrl_id,
+                    },
+                )
+                await s_pre17.execute(
+                    text(
+                        "INSERT INTO examination_candidates "
+                        "(id, tenant_id, examination_id, course_section_id, student_id, "
+                        "course_registration_id, eligibility_status) VALUES "
+                        "(:caid, :ta, :eid, :sg, :sid, :rid, 'eligible')"
+                    ),
+                    {
+                        "caid": hist_cand_id,
+                        "ta": tenant_a,
+                        "eid": ex_hist_id,
+                        "sg": sec_g_id,
+                        "sid": stu_id,
+                        "rid": reg_hist_id,
+                    },
+                )
+                await s_pre17.execute(
+                    text(
+                        "INSERT INTO examination_results "
+                        "(id, tenant_id, examination_id, candidate_id, student_id, "
+                        "total_marks_obtained, max_marks, percentage, grade, result_status, "
+                        "approval_status, is_published, calculated_at, calculated_by_user_id, "
+                        "approved_at, approved_by_user_id, published_at, published_by_user_id, "
+                        "created_by_user_id, updated_by_user_id) VALUES "
+                        "(:rid, :ta, :eid, :caid, :sid, 45.00, 100.00, 45.00, 'P', 'pass', "
+                        "'approved', true, :now, :u, :now, :u, :now, :u, :u, :u)"
+                    ),
+                    {
+                        "rid": res_hist_id,
+                        "ta": tenant_a,
+                        "eid": ex_hist_id,
+                        "caid": hist_cand_id,
+                        "sid": stu_id,
+                        "now": now,
+                        "u": ctrl_id,
+                    },
+                )
+                await s_pre17.execute(
+                    text(
+                        "INSERT INTO examination_audit_events "
+                        "(id, tenant_id, cycle_id, examination_id, result_id, actor_user_id, "
+                        "action, previous_value_json, new_value_json, reason) VALUES "
+                        "(:evid, :ta, :cid, :eid, :rid, :u, "
+                        "'result_corrected_post_publication', "
+                        "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), "
+                        "'Historical 0016 correction')"
+                    ),
+                    {
+                        "evid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "cid": hist_cyc_id,
+                        "eid": ex_hist_id,
+                        "rid": res_hist_id,
+                        "u": ctrl_id,
+                        "prev_j": json.dumps(
+                            {
+                                "total_marks_obtained": "32.00",
+                                "percentage": "32.00",
+                                "grade": "F",
+                                "result_status": "fail",
+                            }
+                        ),
+                        "new_j": json.dumps(
+                            {
+                                "total_marks_obtained": "45.00",
+                                "percentage": "45.00",
+                                "grade": "P",
+                                "result_status": "pass",
+                            }
+                        ),
+                    },
+                )
+
+            # Upgrade live schema from 0016 -> 0017 while historical audit rows exist
+            _run_alembic(migration_url, "upgrade", "head")
+
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_hist:
+                null_txids = (
+                    await s_hist.execute(
+                        text(
+                            "SELECT count(*) FROM examination_audit_events "
+                            "WHERE examination_id = :eid AND created_txid IS NULL"
+                        ),
+                        {"eid": ex_hist_id},
+                    )
+                ).scalar_one()
+                assert null_txids >= 1
+
+            # Historical created_txid IS NULL row CANNOT satisfy same-tx check under 0017!
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+                ) as s_reuse_hist:
+                    await s_reuse_hist.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = 45.00, percentage = 45.00, "
+                            "grade = 'P', result_status = 'pass', "
+                            "last_corrected_at = now(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = 'Historical 0016 correction' "
+                            "WHERE id = :rid"
+                        ),
+                        {"actor": ctrl_id, "rid": res_hist_id},
+                    )
+
+            # Setup TWO clean 0017 exams: graded (grading_scale) + nullable grade (no scale)
+            ex_g_id, res_g_id = await _setup_published_exam(
+                c_ctrl,
+                c_fac,
+                cycle_code="GRD-17",
+                exam_code="CS401-G17",
+                section_id=sec_g_id,
+                initial_marks=35,
+                grading_scale={
+                    "bands": [
+                        {"grade": "A", "min_percentage": 80, "max_percentage": 100},
+                        {"grade": "B", "min_percentage": 60, "max_percentage": 79.99},
+                        {"grade": "P", "min_percentage": 40, "max_percentage": 59.99},
+                        {"grade": "F", "min_percentage": 0, "max_percentage": 39.99},
+                    ]
+                },
+            )
+            ex_n_id, res_n_id = await _setup_published_exam(
+                c_ctrl,
+                c_fac,
+                cycle_code="NULL-17",
+                exam_code="CS402-N17",
+                section_id=sec_n_id,
+                initial_marks=30,
+                grading_scale=None,
+            )
+
+            # 6A. Authorized HTTP API corrections (graded F->B, and NULL grade fail->pass)
+            corr_g = await c_ctrl.post(
+                f"/api/v1/examinations/results/{res_g_id}/correct",
+                json={"total_marks_obtained": 65, "reason": "Verified recheck +30 marks"},
+            )
+            assert corr_g.status_code == 200, corr_g.text
+            assert corr_g.json()["grade"] == "B"
+            assert corr_g.json()["result_status"] == "pass"
+
+            corr_n = await c_ctrl.post(
+                f"/api/v1/examinations/results/{res_n_id}/correct",
+                json={"total_marks_obtained": 45, "reason": "Verified recheck +15 pass/fail"},
+            )
+            assert corr_n.status_code == 200, corr_n.text
+            assert corr_n.json()["grade"] is None
+            assert corr_n.json()["result_status"] == "pass"
+
+            # Verify created_txid is positive int & JSON snapshots are complete (grade JSON null)
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_chk:
+                g_ev = (
+                    await s_chk.execute(
+                        text(
+                            "SELECT created_txid, previous_value_json, new_value_json "
+                            "FROM examination_audit_events "
+                            "WHERE result_id = :rid "
+                            "AND action = 'result_corrected_post_publication'"
+                        ),
+                        {"rid": res_g_id},
+                    )
+                ).one()
+                assert isinstance(g_ev.created_txid, int) and g_ev.created_txid > 0
+                assert g_ev.previous_value_json == {
+                    "total_marks_obtained": "35.00",
+                    "percentage": "35.00",
+                    "grade": "F",
+                    "result_status": "fail",
+                }
+                assert g_ev.new_value_json == {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                }
+
+                n_ev_type = (
+                    await s_chk.execute(
+                        text(
+                            "SELECT created_txid, "
+                            "jsonb_typeof(previous_value_json -> 'grade') AS pg_type, "
+                            "jsonb_typeof(new_value_json -> 'grade') AS ng_type "
+                            "FROM examination_audit_events "
+                            "WHERE result_id = :rid "
+                            "AND action = 'result_corrected_post_publication'"
+                        ),
+                        {"rid": res_n_id},
+                    )
+                ).one()
+                assert isinstance(n_ev_type.created_txid, int) and n_ev_type.created_txid > 0
+                assert n_ev_type.pg_type == "null"
+                assert n_ev_type.ng_type == "null"
+
+            # Unauthorized user cannot correct published results (403); audit-events listing ok
+            aud_list = await c_ctrl.get(
+                "/api/v1/examinations/audit-events", params={"examination_id": ex_g_id}
+            )
+            assert aud_list.status_code == 200
+            assert aud_list.json()["total"] >= 1
+            assert (
+                await c_fac.post(
+                    f"/api/v1/examinations/results/{res_g_id}/correct",
+                    json={"total_marks_obtained": 99, "reason": "Unauthorized faculty edit"},
+                )
+            ).status_code == 403
+
+        # Helper to exercise direct SQL mutations + audit inserts as campusos_app
+        async def _attempt_sql_correction(
+            *,
+            res_id: str,
+            exam_id: str,
+            new_marks: str,
+            new_pct: str,
+            new_grade: str | None,
+            new_status: str,
+            prev_json: dict[str, object],
+            new_json: dict[str, object],
+            reason: str = "Direct SQL correction test",
+            insert_audit_first: bool = False,
+            forged_txid: int | None = None,
+        ) -> int | None:
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_sql:
+                ev_id = uuid.uuid4()
+
+                async def _do_update() -> None:
+                    await s_sql.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = :marks, percentage = :pct, "
+                            "grade = :grade, result_status = :status, "
+                            "last_corrected_at = clock_timestamp(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = :reason "
+                            "WHERE id = :rid"
+                        ),
+                        {
+                            "marks": Decimal(new_marks),
+                            "pct": Decimal(new_pct),
+                            "grade": new_grade,
+                            "status": new_status,
+                            "actor": ctrl_id,
+                            "reason": reason,
+                            "rid": res_id,
+                        },
+                    )
+
+                async def _do_insert() -> int:
+                    if forged_txid is not None:
+                        await s_sql.execute(
+                            text(
+                                "INSERT INTO examination_audit_events "
+                                "(id, tenant_id, examination_id, result_id, actor_user_id, "
+                                "action, previous_value_json, new_value_json, reason, "
+                                "created_txid) "
+                                "VALUES (:evid, :ta, :eid, :rid, :actor, "
+                                "'result_corrected_post_publication', "
+                                "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), :reason, :txid)"
+                            ),
+                            {
+                                "evid": ev_id,
+                                "ta": tenant_a,
+                                "eid": exam_id,
+                                "rid": res_id,
+                                "actor": ctrl_id,
+                                "prev_j": json.dumps(prev_json),
+                                "new_j": json.dumps(new_json),
+                                "reason": reason,
+                                "txid": forged_txid,
+                            },
+                        )
+                    else:
+                        await s_sql.execute(
+                            text(
+                                "INSERT INTO examination_audit_events "
+                                "(id, tenant_id, examination_id, result_id, actor_user_id, "
+                                "action, previous_value_json, new_value_json, reason) "
+                                "VALUES (:evid, :ta, :eid, :rid, :actor, "
+                                "'result_corrected_post_publication', "
+                                "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), :reason)"
+                            ),
+                            {
+                                "evid": ev_id,
+                                "ta": tenant_a,
+                                "eid": exam_id,
+                                "rid": res_id,
+                                "actor": ctrl_id,
+                                "prev_j": json.dumps(prev_json),
+                                "new_j": json.dumps(new_json),
+                                "reason": reason,
+                            },
+                        )
+                    txid_val = (
+                        await s_sql.execute(
+                            text(
+                                "SELECT created_txid FROM examination_audit_events WHERE id = :evid"
+                            ),
+                            {"evid": ev_id},
+                        )
+                    ).scalar_one()
+                    return int(txid_val)
+
+                if insert_audit_first:
+                    recorded = await _do_insert()
+                    await _do_update()
+                    return recorded
+                await _do_update()
+                return await _do_insert()
+
+        # 6B & 6C. Negative snapshot validation cases (graded: 65.00/65.00/'B'/'pass')
+        graded_bad_cases: list[
+            tuple[dict[str, object], dict[str, object], str, str, str | None, str]
+        ] = [
+            # Missing percentage
+            (
+                {"total_marks_obtained": "65.00", "grade": "B", "result_status": "pass"},
+                {
+                    "total_marks_obtained": "75.00",
+                    "percentage": "75.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                "75.00",
+                "75.00",
+                "B",
+                "pass",
+            ),
+            # Missing grade key on graded result
+            (
+                {"total_marks_obtained": "65.00", "percentage": "65.00", "result_status": "pass"},
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # Missing result_status
+            (
+                {"total_marks_obtained": "65.00", "percentage": "65.00", "grade": "B"},
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # Mismatched previous percentage
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "64.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # Mismatched new percentage (grade-only or tampered percentage)
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "80.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # Fabricated grade in new snapshot
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "C",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # JSON null passed for non-null graded result
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": None,
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            # Mismatched new result_status
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "25.00",
+                    "percentage": "25.00",
+                    "grade": "F",
+                    "result_status": "pass",
+                },
+                "25.00",
+                "25.00",
+                "F",
+                "fail",
+            ),
+            # Identical before/after snapshots rejected
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                "65.00",
+                "65.00",
+                "B",
+                "pass",
+            ),
+            # Invalid JSONB types / huge exponent fail closed with EXAM_RESULT_AUDIT_REQUIRED
+            (
+                {
+                    "total_marks_obtained": "not-a-number",
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "1e9999",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            (
+                {
+                    "total_marks_obtained": True,
+                    "percentage": "65.00",
+                    "grade": "B",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+            (
+                {
+                    "total_marks_obtained": "65.00",
+                    "percentage": "65.00",
+                    "grade": 123,
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "85.00",
+                    "percentage": "85.00",
+                    "grade": "A",
+                    "result_status": "pass",
+                },
+                "85.00",
+                "85.00",
+                "A",
+                "pass",
+            ),
+        ]
+        for prev_j, new_j, nm, npct, ng, nst in graded_bad_cases:
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                await _attempt_sql_correction(
+                    res_id=res_g_id,
+                    exam_id=ex_g_id,
+                    new_marks=nm,
+                    new_pct=npct,
+                    new_grade=ng,
+                    new_status=nst,
+                    prev_json=prev_j,
+                    new_json=new_j,
+                )
+
+        # Missing `grade` key on nullable-grade result (SQL NULL vs missing JSON key!) -> MUST FAIL!
+        null_bad_cases: list[tuple[dict[str, object], dict[str, object]]] = [
+            (
+                {"total_marks_obtained": "45.00", "percentage": "45.00", "result_status": "pass"},
+                {
+                    "total_marks_obtained": "55.00",
+                    "percentage": "55.00",
+                    "grade": None,
+                    "result_status": "pass",
+                },
+            ),
+            (
+                {
+                    "total_marks_obtained": "45.00",
+                    "percentage": "45.00",
+                    "grade": None,
+                    "result_status": "pass",
+                },
+                {"total_marks_obtained": "55.00", "percentage": "55.00", "result_status": "pass"},
+            ),
+            (
+                {
+                    "total_marks_obtained": "45.00",
+                    "percentage": "45.00",
+                    "grade": "F",
+                    "result_status": "pass",
+                },
+                {
+                    "total_marks_obtained": "55.00",
+                    "percentage": "55.00",
+                    "grade": None,
+                    "result_status": "pass",
+                },
+            ),
+        ]
+        for prev_j, new_j in null_bad_cases:
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                await _attempt_sql_correction(
+                    res_id=res_n_id,
+                    exam_id=ex_n_id,
+                    new_marks="55.00",
+                    new_pct="55.00",
+                    new_grade=None,
+                    new_status="pass",
+                    prev_json=prev_j,
+                    new_json=new_j,
+                )
+
+        # Verify positive BOTH orderings & forged txid overwrite (campusos_app):
+        # (a) Insert audit BEFORE update on null-grade result (45 -> 55), passing forged_txid=1
+        actual_txid_n = await _attempt_sql_correction(
+            res_id=res_n_id,
+            exam_id=ex_n_id,
+            new_marks="55.00",
+            new_pct="55.00",
+            new_grade=None,
+            new_status="pass",
+            prev_json={
+                "total_marks_obtained": "45.00",
+                "percentage": "45.00",
+                "grade": None,
+                "result_status": "pass",
+            },
+            new_json={
+                "total_marks_obtained": "55.00",
+                "percentage": "55.00",
+                "grade": None,
+                "result_status": "pass",
+            },
+            reason="Insert audit before update & overwrite forged txid",
+            insert_audit_first=True,
+            forged_txid=1,
+        )
+        assert actual_txid_n is not None and actual_txid_n > 1
+
+        # (b) Update BEFORE insert on graded result (65 -> 82, 'B' -> 'A')
+        actual_txid_g = await _attempt_sql_correction(
+            res_id=res_g_id,
+            exam_id=ex_g_id,
+            new_marks="82.00",
+            new_pct="82.00",
+            new_grade="A",
+            new_status="pass",
+            prev_json={
+                "total_marks_obtained": "65.00",
+                "percentage": "65.00",
+                "grade": "B",
+                "result_status": "pass",
+            },
+            new_json={
+                "total_marks_obtained": "82.00",
+                "percentage": "82.00",
+                "grade": "A",
+                "result_status": "pass",
+            },
+            reason="Update before insert valid complete snapshot",
+            insert_audit_first=False,
+        )
+        assert actual_txid_g is not None and actual_txid_g > actual_txid_n
+
+        # 6D. xid8 same-transaction provenance tests:
+        # (i) Previously committed matching audit event + VACUUM FREEZE CANNOT be reused!
+        pre_ev_id = uuid.uuid4()
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+        ) as s_pre:
+            await s_pre.execute(
+                text(
+                    "INSERT INTO examination_audit_events "
+                    "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) VALUES "
+                    "(:evid, :ta, :eid, :rid, :actor, 'result_corrected_post_publication', "
+                    "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), 'Pre-committed stale audit')"
+                ),
+                {
+                    "evid": pre_ev_id,
+                    "ta": tenant_a,
+                    "eid": ex_g_id,
+                    "rid": res_g_id,
+                    "actor": ctrl_id,
+                    "prev_j": json.dumps(
+                        {
+                            "total_marks_obtained": "82.00",
+                            "percentage": "82.00",
+                            "grade": "A",
+                            "result_status": "pass",
+                        }
+                    ),
+                    "new_j": json.dumps(
+                        {
+                            "total_marks_obtained": "84.00",
+                            "percentage": "84.00",
+                            "grade": "A",
+                            "result_status": "pass",
+                        }
+                    ),
+                },
+            )
+
+        with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_stale:
+                await s_stale.execute(
+                    text(
+                        "UPDATE examination_results SET "
+                        "total_marks_obtained = 84.00, percentage = 84.00, "
+                        "last_corrected_at = clock_timestamp(), "
+                        "last_corrected_by_user_id = :actor, "
+                        "last_correction_reason = 'Pre-committed stale audit' "
+                        "WHERE id = :rid"
+                    ),
+                    {"actor": ctrl_id, "rid": res_g_id},
+                )
+
+        # Freeze all audit rows with real VACUUM FREEZE on campusos_test
+        async with autocommit_mig_engine.connect() as raw_mig_conn:
+            await raw_mig_conn.execute(text("VACUUM FREEZE examination_audit_events;"))
+
+        # Confirm frozen pre-committed audit preserves created_txid & fails in a new tx
+        with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_frozen:
+                tx_chk = (
+                    await s_frozen.execute(
+                        text(
+                            "SELECT created_txid, pg_current_xact_id() AS cur_txid "
+                            "FROM examination_audit_events WHERE id = :evid"
+                        ),
+                        {"evid": pre_ev_id},
+                    )
+                ).one()
+                assert tx_chk.created_txid is not None
+                assert int(tx_chk.created_txid) < int(tx_chk.cur_txid)
+                await s_frozen.execute(
+                    text(
+                        "UPDATE examination_results SET "
+                        "total_marks_obtained = 84.00, percentage = 84.00, "
+                        "last_corrected_at = clock_timestamp(), "
+                        "last_corrected_by_user_id = :actor, "
+                        "last_correction_reason = 'Pre-committed stale audit' "
+                        "WHERE id = :rid"
+                    ),
+                    {"actor": ctrl_id, "rid": res_g_id},
+                )
+
+        # (ii) Concurrent uncommitted audit event in Conn A cannot satisfy Conn B's update
+        ready_a = asyncio.Event()
+        done_b = asyncio.Event()
+
+        async def _conn_a_uncommitted_audit() -> None:
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_a:
+                await s_a.execute(
+                    text(
+                        "INSERT INTO examination_audit_events "
+                        "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json, reason) VALUES "
+                        "(:evid, :ta, :eid, :rid, :actor, 'result_corrected_post_publication', "
+                        "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), "
+                        "'Concurrent other tx audit')"
+                    ),
+                    {
+                        "evid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "eid": ex_g_id,
+                        "rid": res_g_id,
+                        "actor": ctrl_id,
+                        "prev_j": json.dumps(
+                            {
+                                "total_marks_obtained": "82.00",
+                                "percentage": "82.00",
+                                "grade": "A",
+                                "result_status": "pass",
+                            }
+                        ),
+                        "new_j": json.dumps(
+                            {
+                                "total_marks_obtained": "86.00",
+                                "percentage": "86.00",
+                                "grade": "A",
+                                "result_status": "pass",
+                            }
+                        ),
+                    },
+                )
+                ready_a.set()
+                await done_b.wait()
+                raise RuntimeError("abort conn A cleanly")
+
+        async def _conn_b_update_without_own_audit() -> None:
+            await ready_a.wait()
+            try:
+                with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                    async with app_db.tenant_session(
+                        TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+                    ) as s_b:
+                        await s_b.execute(
+                            text(
+                                "UPDATE examination_results SET "
+                                "total_marks_obtained = 86.00, percentage = 86.00, "
+                                "last_corrected_at = clock_timestamp(), "
+                                "last_corrected_by_user_id = :actor, "
+                                "last_correction_reason = 'Concurrent other tx audit' "
+                                "WHERE id = :rid"
+                            ),
+                            {"actor": ctrl_id, "rid": res_g_id},
+                        )
+            finally:
+                done_b.set()
+
+        t_a = asyncio.create_task(_conn_a_uncommitted_audit())
+        t_b = asyncio.create_task(_conn_b_update_without_own_audit())
+        await t_b
+        with pytest.raises(RuntimeError, match="abort conn A cleanly"):
+            await t_a
+
+        # (iii) Savepoints inside the same outer transaction preserve matching created_txid
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+        ) as s_sp:
+            await s_sp.execute(
+                text(
+                    "INSERT INTO examination_audit_events "
+                    "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) VALUES "
+                    "(:evid, :ta, :eid, :rid, :actor, 'result_corrected_post_publication', "
+                    "CAST(:prev_j AS jsonb), CAST(:new_j AS jsonb), 'Savepoint same-tx audit')"
+                ),
+                {
+                    "evid": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "eid": ex_g_id,
+                    "rid": res_g_id,
+                    "actor": ctrl_id,
+                    "prev_j": json.dumps(
+                        {
+                            "total_marks_obtained": "82.00",
+                            "percentage": "82.00",
+                            "grade": "A",
+                            "result_status": "pass",
+                        }
+                    ),
+                    "new_j": json.dumps(
+                        {
+                            "total_marks_obtained": "83.00",
+                            "percentage": "83.00",
+                            "grade": "A",
+                            "result_status": "pass",
+                        }
+                    ),
+                },
+            )
+            async with s_sp.begin_nested() as sp_nested:
+                await s_sp.execute(text("SELECT 1"))
+                await sp_nested.rollback()
+            await s_sp.execute(
+                text(
+                    "UPDATE examination_results SET "
+                    "total_marks_obtained = 83.00, percentage = 83.00, "
+                    "last_corrected_at = clock_timestamp(), "
+                    "last_corrected_by_user_id = :actor, "
+                    "last_correction_reason = 'Savepoint same-tx audit' "
+                    "WHERE id = :rid"
+                ),
+                {"actor": ctrl_id, "rid": res_g_id},
+            )
+
+        # 6E. Non-correction metadata mutation, unpublishing & audit tampering all blocked
+        with pytest.raises(DBAPIError, match="EXAM_RESULT_UNPUBLISH_FORBIDDEN"):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_unpub:
+                await s_unpub.execute(
+                    text(
+                        "UPDATE examination_results SET is_published = false, "
+                        "last_corrected_at = clock_timestamp(), "
+                        "last_corrected_by_user_id = :actor, "
+                        "last_correction_reason = 'Unpublish attempt' "
+                        "WHERE id = :rid"
+                    ),
+                    {"actor": ctrl_id, "rid": res_g_id},
+                )
+
+        with pytest.raises(DBAPIError, match="EXAM_RESULT_PUBLISHED_IMMUTABLE"):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_meta:
+                await s_meta.execute(
+                    text(
+                        "UPDATE examination_results SET max_marks = 200, "
+                        "last_corrected_at = clock_timestamp(), "
+                        "last_corrected_by_user_id = :actor, "
+                        "last_correction_reason = 'Alter max_marks attempt' "
+                        "WHERE id = :rid"
+                    ),
+                    {"actor": ctrl_id, "rid": res_g_id},
+                )
+
+        with pytest.raises(DBAPIError):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_aud_upd:
+                await s_aud_upd.execute(
+                    text(
+                        "UPDATE examination_audit_events SET created_txid = 999 "
+                        "WHERE result_id = :rid"
+                    ),
+                    {"rid": res_g_id},
+                )
+
+        with pytest.raises(DBAPIError):
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-0017", source="test")
+            ) as s_aud_del:
+                await s_aud_del.execute(
+                    text("DELETE FROM examination_audit_events WHERE result_id = :rid"),
+                    {"rid": res_g_id},
+                )
+
+        # Clean disposable DB & verify 0017 -> 0016 -> 0015 -> 0014 -> head roundtrip
+        async with mig_db.unscoped_session() as s_clean:
+            await s_clean.execute(text(truncate_all_sql))
+        _run_alembic(migration_url, "downgrade", "20261226_0016")
+        _run_alembic(migration_url, "downgrade", "20261226_0015")
+        _run_alembic(migration_url, "downgrade", "20261226_0014")
+        _run_alembic(migration_url, "upgrade", "head")
+    finally:
+        await autocommit_mig_engine.dispose()
         await app_db.dispose()
         await mig_db.dispose()
