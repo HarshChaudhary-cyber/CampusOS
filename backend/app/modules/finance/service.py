@@ -15,6 +15,7 @@ from app.database.session import DatabaseManager
 from app.modules.academics.models import AcademicTerm, AcademicYear, Program
 from app.modules.admissions.models import Applicant
 from app.modules.finance.access_helpers import (
+    acquire_tenant_finance_policy_lock,
     add_finance_audit_event,
     allocate_next_finance_number,
     get_tenant_finance_policy,
@@ -336,7 +337,14 @@ class FinanceManagementService:
         payload: FinancePolicyUpdateRequest,
     ) -> FinancePolicyItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
-            pol = await get_tenant_finance_policy(db, tenant_id=tenant_ctx.tenant_id)
+            # Lock hierarchy step 1 -> step 2: serialize against concurrent policy
+            # updates and active maker-checker payment verifications/rejections.
+            await acquire_tenant_finance_policy_lock(
+                db, tenant_id=tenant_ctx.tenant_id, exclusive=True
+            )
+            pol = await get_tenant_finance_policy(
+                db, tenant_id=tenant_ctx.tenant_id, lock_mode="for_update"
+            )
             prev = (
                 {
                     "default_currency": pol.default_currency,

@@ -639,6 +639,18 @@ FINANCE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+FINANCE_POLICY_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "finance.policy.manage"),
+        code="finance.policy.manage",
+        scope_category="institutional",
+        description=(
+            "Configure institutional finance default currency and maker-checker verification "
+            "policy."
+        ),
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -649,6 +661,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *ATTENDANCE_PERMISSION_CATALOG,
     *EXAMS_PERMISSION_CATALOG,
     *FINANCE_PERMISSION_CATALOG,
+    *FINANCE_POLICY_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1223,6 +1236,10 @@ FINANCE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.STUDENT: ("finance.self.view",),
 }
 
+FINANCE_POLICY_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: ("finance.policy.manage",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1234,6 +1251,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *ATTENDANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *EXAMS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FINANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *FINANCE_POLICY_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

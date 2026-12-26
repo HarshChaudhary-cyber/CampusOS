@@ -302,6 +302,30 @@ test.describe.serial("Finance & Fees Live E2E (FastAPI + PostgreSQL 16)", () => 
     await expect(
       page.getByText(/Self-verification disabled: another authorized checker must verify/i).first()
     ).toBeVisible();
+    // Verify Finance Officer cannot modify institutional finance policy (read-only UI)
+    await page.getByRole("button", { name: /Reports & Policy/i }).click();
+    await expect(
+      page.getByText(/Read-only: requires University Admin authorization to modify/i)
+    ).toBeVisible();
+    await expect(page.getByLabel(/Default Currency/i)).toBeDisabled();
+    await expect(
+      page.getByLabel(/Allow payment recorder to verify own entries/i)
+    ).toBeDisabled();
+    await expect(page.getByRole("button", { name: /^Save Policy$/i })).toHaveCount(0);
+    await logoutViaApi(page);
+
+    // 2b. University Admin can view & save Finance Policy (keeping maker-checker enabled)
+    await loginViaUi(page, "admin@alpha.edu", isMobile);
+    await openFinanceApp(page, isMobile);
+    await page.getByRole("button", { name: /Reports & Policy/i }).click();
+    await expect(page.getByLabel(/Default Currency/i)).toBeEnabled();
+    await expect(
+      page.getByLabel(/Allow payment recorder to verify own entries/i)
+    ).toBeEnabled();
+    const savePolicyBtn = page.getByRole("button", { name: /^Save Policy$/i });
+    await expect(savePolicyBtn).toBeVisible();
+    await savePolicyBtn.click();
+    await expect(page.getByText(/Finance policy updated\./i)).toBeVisible();
     await logoutViaApi(page);
 
     // 3. Finance Manager (distinct user) verifies the payment & issues receipt

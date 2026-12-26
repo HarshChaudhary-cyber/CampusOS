@@ -254,6 +254,13 @@ test("finance desktop workspace renders overview, verifies pending payment, and 
   await page.getByRole("button", { name: /^Confirm Action$/i }).click();
   await expect(page.getByText(/Receipt RCPT-2026-000001 issued/i)).toBeVisible();
 
+  await page.getByRole("button", { name: /Reports & Policy/i }).click();
+  await expect(
+    page.getByText(/Read-only: requires University Admin authorization to modify/i)
+  ).toBeVisible();
+  await expect(page.getByLabel(/Default Currency/i)).toBeDisabled();
+  await expect(page.getByRole("button", { name: /^Save Policy$/i })).toHaveCount(0);
+
   const axeRes = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
   expect(axeRes.violations).toEqual([]);
 });

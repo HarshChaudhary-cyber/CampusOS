@@ -382,6 +382,95 @@ describe("FinanceApp UI unit tests", () => {
     await waitFor(() => {
       expect(screen.getByText(/Receipt RCPT-2026-000001 issued/i)).toBeInTheDocument();
     });
+
+    // Finance Officer does NOT hold finance.policy.manage -> policy controls stay read-only
+    fireEvent.click(screen.getByRole("button", { name: /Reports & Policy/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Read-only: requires University Admin authorization to modify/i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/Default Currency/i)).toBeDisabled();
+    expect(
+      screen.getByLabelText(/Allow payment recorder to verify own entries/i)
+    ).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /^Save Policy$/i })).not.toBeInTheDocument();
+  });
+
+  it("allows University Admin with finance.policy.manage to edit and save finance policy", async () => {
+    let policyPutCalled = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/auth/me")) {
+        return jsonResponse(
+          buildUser(OTHER_OFFICER_ID, "university_admin", [
+            "finance.report.view",
+            "finance.policy.manage",
+          ])
+        );
+      }
+      if (url.endsWith("/auth/policy")) {
+        return jsonResponse({
+          allow_self_registration: false,
+          require_email_verification: false,
+          oidc_configured: false,
+          oidc_providers: [],
+        });
+      }
+      if (url.endsWith("/memberships/me")) {
+        return jsonResponse({ items: [] });
+      }
+      if (url.includes("/finance/policy") && method === "PUT") {
+        policyPutCalled = true;
+        return jsonResponse({
+          tenant_id: TENANT_ID,
+          default_currency: "USD",
+          allow_self_payment_verification: true,
+        });
+      }
+      if (url.includes("/finance/policy")) {
+        return jsonResponse({
+          tenant_id: TENANT_ID,
+          default_currency: "INR",
+          allow_self_payment_verification: false,
+        });
+      }
+      if (url.includes("/finance/reports/summary")) {
+        return jsonResponse({ currency_summaries: [] });
+      }
+      return jsonResponse({ items: [], total: 0 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    document.cookie = "campusos_csrf=test-csrf-token";
+
+    render(
+      <AuthProvider>
+        <FinanceApp />
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Reports & Policy/i })
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Reports & Policy/i }));
+
+    const currInput = screen.getByLabelText(/Default Currency/i);
+    const selfCheckbox = screen.getByLabelText(/Allow payment recorder to verify own entries/i);
+    const saveBtn = screen.getByRole("button", { name: /^Save Policy$/i });
+    expect(currInput).not.toBeDisabled();
+    expect(selfCheckbox).not.toBeDisabled();
+
+    fireEvent.change(currInput, { target: { value: "USD" } });
+    fireEvent.click(selfCheckbox);
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Finance policy updated\./i)).toBeInTheDocument();
+    });
+    expect(policyPutCalled).toBe(true);
   });
 
   it("renders student self-service statement and blocks unauthorized users cleanly", async () => {

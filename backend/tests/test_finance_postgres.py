@@ -246,6 +246,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
                 {"ta": tenant_a, "tb": tenant_b},
             )
 
+            admin_id = uuid.uuid4()
             fin1_id = uuid.uuid4()
             fin2_id = uuid.uuid4()
             reg_id = uuid.uuid4()
@@ -254,6 +255,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
             stu2_u_id = uuid.uuid4()
             beta_fin_id = uuid.uuid4()
             for uid, em, fn in (
+                (admin_id, "admin@alpha.edu", "University Admin Alpha"),
                 (fin1_id, "fin1@alpha.edu", "Finance Officer 1"),
                 (fin2_id, "fin2@alpha.edu", "Finance Manager 2"),
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
@@ -294,6 +296,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
                 {"dcs": dept_cs, "dme": dept_me, "ta": tenant_a},
             )
             for tag, uid, rk, stype, scid in (
+                ("admin", admin_id, "university_admin", "INSTITUTION", None),
                 ("fin1", fin1_id, "finance_staff", "INSTITUTION", None),
                 ("fin2", fin2_id, "finance_staff", "INSTITUTION", None),
                 ("reg", reg_id, "registrar", "INSTITUTION", None),
@@ -496,6 +499,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
             )
 
         for tok, csrf, uid, tid, mid in (
+            ("t-admin", "c-admin", admin_id, tenant_a, mems["admin"]),
             ("t-fin1", "c-fin1", fin1_id, tenant_a, mems["fin1"]),
             ("t-fin2", "c-fin2", fin2_id, tenant_a, mems["fin2"]),
             ("t-reg", "c-reg", reg_id, tenant_a, mems["reg"]),
@@ -514,6 +518,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
             )
 
         async with (
+            _auth_client(app, session_token="t-admin", csrf_token="c-admin") as admin_c,
             _auth_client(app, session_token="t-fin1", csrf_token="c-fin1") as fin1_c,
             _auth_client(app, session_token="t-fin2", csrf_token="c-fin2") as fin2_c,
             _auth_client(app, session_token="t-reg", csrf_token="c-reg") as reg_c,
@@ -531,6 +536,47 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
                     json={"code": "X", "name": "Registrar Forbidden"},
                 )
             ).status_code == 403
+
+            # Policy authorization: only University Admin may update FinancePolicy
+            default_pol = await fin1_c.get("/api/v1/finance/policy")
+            assert default_pol.status_code == 200
+            assert default_pol.json()["allow_self_payment_verification"] is False
+            for unauthorized_client in (fin1_c, reg_c, fac_c, stu1_c):
+                denied_pol = await unauthorized_client.put(
+                    "/api/v1/finance/policy",
+                    json={
+                        "default_currency": "INR",
+                        "allow_self_payment_verification": True,
+                    },
+                )
+                assert denied_pol.status_code == 403
+
+            # Missing CSRF on University Admin policy update must fail with 403
+            no_csrf_pol = await admin_c.put(
+                "/api/v1/finance/policy",
+                headers={"X-CSRF-Token": ""},
+                json={"default_currency": "INR", "allow_self_payment_verification": True},
+            )
+            assert no_csrf_pol.status_code == 403
+
+            # University Admin updates default policy (enables then immediately disables back
+            # so maker-checker remains enforced by default; audit events captured).
+            adm_on = await admin_c.put(
+                "/api/v1/finance/policy",
+                json={"default_currency": "INR", "allow_self_payment_verification": True},
+            )
+            assert adm_on.status_code == 200
+            assert adm_on.json()["allow_self_payment_verification"] is True
+            adm_off = await admin_c.put(
+                "/api/v1/finance/policy",
+                json={"default_currency": "INR", "allow_self_payment_verification": False},
+            )
+            assert adm_off.status_code == 200
+            assert adm_off.json()["allow_self_payment_verification"] is False
+            pol_audits = (
+                await fin1_c.get("/api/v1/finance/audit-events", params={"entity_type": "policy"})
+            ).json()
+            assert pol_audits["total"] >= 2
 
             # 3. Create categories + Fee Structure + GiST active overlap prevention
             cat_tuition = (
@@ -1078,9 +1124,208 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
             rep = (await fin1_c.get("/api/v1/finance/reports/summary")).json()
             assert any(cs["currency"] == "INR" for cs in rep["currency_summaries"])
 
-        # 13. Live migration roundtrip: 0019 -> 0018 -> 0019 (preserving academic/SIS data!)
+            # 12b. Maker-checker override lifecycle & concurrent policy-vs-verification race
+            # Previously verified/reversed records stay immutable across policy changes,
+            # while enabling self-verification allows self-verify ONLY when explicitly active.
+            self_pay_a = (
+                await fin1_c.post(
+                    "/api/v1/finance/payments",
+                    json={
+                        "student_id": str(stu2_id),
+                        "currency": "INR",
+                        "amount": "250.00",
+                        "payment_date": "2026-09-14",
+                        "payment_method": "cash",
+                    },
+                )
+            ).json()
+            assert (
+                await fin1_c.post(
+                    f"/api/v1/finance/payments/{self_pay_a['id']}/verify",
+                    json={"auto_allocate": False},
+                )
+            ).status_code == 403
+
+            assert (
+                await admin_c.put(
+                    "/api/v1/finance/policy",
+                    json={"default_currency": "INR", "allow_self_payment_verification": True},
+                )
+            ).status_code == 200
+            self_ok = await fin1_c.post(
+                f"/api/v1/finance/payments/{self_pay_a['id']}/verify",
+                json={"auto_allocate": False, "verification_note": "Admin-enabled policy"},
+            )
+            assert self_ok.status_code == 200
+
+            # Disabling policy fails closed on concurrent verify + direct SQL FOR SHARE lock
+            self_pay_b = (
+                await fin1_c.post(
+                    "/api/v1/finance/payments",
+                    json={
+                        "student_id": str(stu2_id),
+                        "currency": "INR",
+                        "amount": "300.00",
+                        "payment_date": "2026-09-15",
+                        "payment_method": "cash",
+                    },
+                )
+            ).json()
+            lock_acquired = asyncio.Event()
+            release_lock = asyncio.Event()
+
+            async def _hold_policy_disable() -> None:
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="fin-alpha", source="test")
+                ) as s_lock:
+                    await s_lock.execute(
+                        text(
+                            "SELECT pg_advisory_xact_lock("
+                            "hashtext('campusos_fin_policy'), hashtext(:tid))"
+                        ),
+                        {"tid": str(tenant_a)},
+                    )
+                    await s_lock.execute(
+                        text(
+                            "UPDATE finance_policies SET allow_self_payment_verification = FALSE "
+                            "WHERE tenant_id = :ta"
+                        ),
+                        {"ta": tenant_a},
+                    )
+                    lock_acquired.set()
+                    await release_lock.wait()
+
+            blocker = asyncio.create_task(_hold_policy_disable())
+            await lock_acquired.wait()
+            verify_task = asyncio.create_task(
+                fin1_c.post(
+                    f"/api/v1/finance/payments/{self_pay_b['id']}/verify",
+                    json={"auto_allocate": False},
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert not verify_task.done()
+            release_lock.set()
+            await blocker
+            race_res = await verify_task
+            assert race_res.status_code == 403
+            assert race_res.json()["code"] == "FINANCE_SELF_VERIFICATION_FORBIDDEN"
+
+            # Rejected payment history must stay final regardless of policy re-enabling
+            rej_res = await fin2_c.post(
+                f"/api/v1/finance/payments/{self_pay_b['id']}/reject",
+                json={"reason": "Cash drawer discrepancy"},
+            )
+            assert rej_res.status_code == 200
+            assert rej_res.json()["status"] == "rejected"
+            assert (
+                await admin_c.put(
+                    "/api/v1/finance/policy",
+                    json={"default_currency": "INR", "allow_self_payment_verification": True},
+                )
+            ).status_code == 200
+            assert (
+                await fin2_c.post(
+                    f"/api/v1/finance/payments/{self_pay_b['id']}/verify",
+                    json={"auto_allocate": False},
+                )
+            ).status_code == 409
+            assert (
+                await admin_c.put(
+                    "/api/v1/finance/policy",
+                    json={"default_currency": "INR", "allow_self_payment_verification": False},
+                )
+            ).status_code == 200
+
+            # Verified self_pay_a remains verified & immutable even after policy reverted to False
+            assert (
+                await fin1_c.get("/api/v1/finance/payments", params={"status": "verified"})
+            ).json()["total"] >= 1
+
+            # Direct SQL trigger check with row-level FOR UPDATE on finance_policies:
+            # connection 2 calling direct SQL UPDATE fee_payments blocks on trigger FOR SHARE
+            # until connection 1 commits, then rejects self-verification.
+            self_pay_c = (
+                await fin1_c.post(
+                    "/api/v1/finance/payments",
+                    json={
+                        "student_id": str(stu2_id),
+                        "currency": "INR",
+                        "amount": "150.00",
+                        "payment_date": "2026-09-16",
+                        "payment_method": "cash",
+                    },
+                )
+            ).json()
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="fin-alpha", source="test")
+            ) as s_sql1:
+                await s_sql1.execute(
+                    text("SELECT id FROM finance_policies WHERE tenant_id = :ta FOR UPDATE"),
+                    {"ta": tenant_a},
+                )
+                sql_err: BaseException | None = None
+
+                async def _direct_sql_verify() -> None:
+                    nonlocal sql_err
+                    try:
+                        async with app_db.tenant_session(
+                            TenantContext(
+                                tenant_id=tenant_a, tenant_slug="fin-alpha", source="test"
+                            )
+                        ) as s_sql2:
+                            await s_sql2.execute(
+                                text(
+                                    "UPDATE fee_payments SET status = 'verified', "
+                                    "verified_by_user_id = :u, verified_at = now() "
+                                    "WHERE id = :pid"
+                                ),
+                                {"u": fin1_id, "pid": self_pay_c["id"]},
+                            )
+                    except BaseException as exc:  # pragma: no cover - captured for assertion
+                        sql_err = exc
+
+                t_sql = asyncio.create_task(_direct_sql_verify())
+                await asyncio.sleep(0.05)
+                await s_sql1.commit()
+                await t_sql
+                assert isinstance(sql_err, DBAPIError)
+                assert "FINANCE_SELF_VERIFICATION_FORBIDDEN" in str(sql_err)
+
+        # 13. Live migration roundtrip: 0020 -> 0019 -> 0018 -> 0020
+        _run_alembic(migration_url, "downgrade", "20261226_0019")
+        async with mig_db.unscoped_session() as s_m19:
+            perm_019 = (
+                await s_m19.execute(
+                    text("SELECT count(*) FROM permissions WHERE code = 'finance.policy.manage'")
+                )
+            ).scalar_one()
+            assert perm_019 == 0
+            struct_perm_019 = (
+                await s_m19.execute(
+                    text("SELECT count(*) FROM permissions WHERE code = 'finance.structure.manage'")
+                )
+            ).scalar_one()
+            assert struct_perm_019 == 1
+
         _run_alembic(migration_url, "downgrade", "20261226_0018")
         _run_alembic(migration_url, "upgrade", "head")
+        async with mig_db.unscoped_session() as s_m20:
+            role_keys = (
+                (
+                    await s_m20.execute(
+                        text(
+                            "SELECT r.key FROM role_permissions rp "
+                            "JOIN roles r ON r.id = rp.role_id "
+                            "JOIN permissions p ON p.id = rp.permission_id "
+                            "WHERE p.code = 'finance.policy.manage'"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert role_keys == ["university_admin"]
         async with app_db.tenant_session(
             TenantContext(tenant_id=tenant_a, tenant_slug="fin-alpha", source="test")
         ) as s_after:

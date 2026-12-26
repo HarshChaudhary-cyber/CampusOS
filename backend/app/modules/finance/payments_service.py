@@ -15,6 +15,7 @@ from app.database.session import DatabaseManager
 from app.modules.access.dependencies import record_authz_denial
 from app.modules.admissions.models import Applicant
 from app.modules.finance.access_helpers import (
+    acquire_tenant_finance_policy_lock,
     add_finance_audit_event,
     allocate_next_finance_number,
     get_tenant_finance_policy,
@@ -482,6 +483,15 @@ class FinancePaymentsService:
         payload: PaymentVerifyRequest,
     ) -> FeePaymentItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            # Lock hierarchy: policy shared lock & row FOR SHARE BEFORE fee_payments FOR UPDATE.
+            await acquire_tenant_finance_policy_lock(
+                db, tenant_id=tenant_ctx.tenant_id, exclusive=False
+            )
+            policy = await get_tenant_finance_policy(
+                db, tenant_id=tenant_ctx.tenant_id, lock_mode="for_share"
+            )
+            allow_self = policy.allow_self_payment_verification if policy is not None else False
+
             pay = (
                 await db.execute(
                     select(FeePayment)
@@ -507,8 +517,6 @@ class FinancePaymentsService:
                     detail=f"Cannot verify payment in status '{pay.status}'.",
                 )
 
-            policy = await get_tenant_finance_policy(db, tenant_id=tenant_ctx.tenant_id)
-            allow_self = policy.allow_self_payment_verification if policy is not None else False
             if not allow_self and pay.recorded_by_user_id == identity.user_id:
                 await record_authz_denial(
                     self._db_manager,
@@ -711,6 +719,15 @@ class FinancePaymentsService:
         payload: PaymentRejectRequest,
     ) -> FeePaymentItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            # Lock hierarchy: policy shared lock & row FOR SHARE BEFORE fee_payments FOR UPDATE.
+            await acquire_tenant_finance_policy_lock(
+                db, tenant_id=tenant_ctx.tenant_id, exclusive=False
+            )
+            policy = await get_tenant_finance_policy(
+                db, tenant_id=tenant_ctx.tenant_id, lock_mode="for_share"
+            )
+            allow_self = policy.allow_self_payment_verification if policy is not None else False
+
             pay = (
                 await db.execute(
                     select(FeePayment)
@@ -735,8 +752,6 @@ class FinancePaymentsService:
                     title="Payment Already Reviewed",
                     detail=f"Cannot reject payment in status '{pay.status}'.",
                 )
-            policy = await get_tenant_finance_policy(db, tenant_id=tenant_ctx.tenant_id)
-            allow_self = policy.allow_self_payment_verification if policy is not None else False
             if not allow_self and pay.recorded_by_user_id == identity.user_id:
                 await record_authz_denial(
                     self._db_manager,

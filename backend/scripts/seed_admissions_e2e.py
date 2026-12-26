@@ -114,6 +114,7 @@ async def seed_e2e_data(
         now = datetime.now(UTC)
 
         reg_id = uuid.uuid4()
+        admin_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
         fin_officer_id = uuid.uuid4()
         fin_manager_id = uuid.uuid4()
@@ -132,6 +133,7 @@ async def seed_e2e_data(
             )
             for uid, email, name in (
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
+                (admin_id, "admin@alpha.edu", "University Admin Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
                 (fin_manager_id, "finance.manager@alpha.edu", "Finance Manager Alpha"),
@@ -190,6 +192,7 @@ async def seed_e2e_data(
             )
             for mid, uid, rk, stype, scid in (
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
+                (uuid.uuid4(), admin_id, "university_admin", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), fin_manager_id, "finance_staff", "INSTITUTION", None),

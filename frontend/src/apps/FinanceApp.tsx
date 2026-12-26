@@ -150,6 +150,7 @@ export function FinanceApp() {
   const canReversePayments = hasPermission("finance.payment.reverse");
   const canViewReceipts = hasPermission("finance.receipt.view");
   const canViewReports = hasPermission("finance.report.view");
+  const canManagePolicy = hasPermission("finance.policy.manage");
   const canViewSelf = hasPermission("finance.self.view");
 
   const hasStaffAccess =
@@ -2171,6 +2172,7 @@ export function FinanceApp() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              if (!canManagePolicy) return;
               runAction("Saving finance policy...", async () => {
                 await updateFinancePolicy({
                   default_currency: policyCurrency,
@@ -2181,7 +2183,16 @@ export function FinanceApp() {
             }}
             className="p-4 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] space-y-3"
           >
-            <div className="text-xs font-bold">Institutional Finance &amp; Maker-Checker Policy</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold">
+                Institutional Finance &amp; Maker-Checker Policy
+              </div>
+              {!canManagePolicy && (
+                <span className="text-[11px] text-[var(--campus-muted)]">
+                  Read-only: requires University Admin authorization to modify
+                </span>
+              )}
+            </div>
             <div className="flex flex-wrap items-end gap-4">
               <div>
                 <label htmlFor="pol-curr" className="block text-[11px] font-semibold mb-1">
@@ -2191,20 +2202,21 @@ export function FinanceApp() {
                   id="pol-curr"
                   maxLength={3}
                   value={policyCurrency}
+                  disabled={!canManagePolicy}
                   onChange={(e) => setPolicyCurrency(e.target.value.toUpperCase())}
-                  className="w-24 px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-surface)] text-xs font-mono"
+                  className="w-24 px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-surface)] text-xs font-mono disabled:opacity-60"
                 />
               </div>
               <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <input
                   type="checkbox"
                   checked={policyAllowSelfVerify}
-                  disabled={!canManageStructs}
+                  disabled={!canManagePolicy}
                   onChange={(e) => setPolicyAllowSelfVerify(e.target.checked)}
                 />
                 Allow payment recorder to verify own entries (disables maker-checker)
               </label>
-              {canManageStructs && (
+              {canManagePolicy && (
                 <button
                   type="submit"
                   className="px-3 py-1.5 rounded-lg bg-[#2864E8] text-white text-xs font-semibold hover:bg-[#1E52C8] cursor-pointer"

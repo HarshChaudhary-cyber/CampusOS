@@ -6,7 +6,12 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.security import PermissionScope, RoleKey
-from app.modules.access.catalog import FINANCE_PERMISSION_CATALOG, ROLE_PERMISSION_MATRIX
+from app.modules.access.catalog import (
+    FINANCE_PERMISSION_CATALOG,
+    FINANCE_POLICY_PERMISSION_CATALOG,
+    PERMISSION_CATALOG,
+    ROLE_PERMISSION_MATRIX,
+)
 from app.modules.finance.schemas import (
     FeeCategoryCreateRequest,
     FeeStructureCreateRequest,
@@ -40,10 +45,25 @@ def test_finance_permission_catalog_and_role_matrix() -> None:
         "finance.self.view",
     } <= codes
 
+    all_codes = {p.code for p in PERMISSION_CATALOG}
+    assert "finance.policy.manage" in {p.code for p in FINANCE_POLICY_PERMISSION_CATALOG}
+    assert "finance.policy.manage" in all_codes
+
+    # finance.policy.manage is granted ONLY to RoleKey.UNIVERSITY_ADMIN
+    assert "finance.policy.manage" in ROLE_PERMISSION_MATRIX[RoleKey.UNIVERSITY_ADMIN]
+    for role_key, perms in ROLE_PERMISSION_MATRIX.items():
+        if role_key != RoleKey.UNIVERSITY_ADMIN:
+            assert "finance.policy.manage" not in perms, (
+                f"{role_key} must not inherit finance.policy.manage"
+            )
+
     # Least-privilege role separation
     fin_perms = set(ROLE_PERMISSION_MATRIX[RoleKey.FINANCE_STAFF])
+    assert "finance.category.manage" in fin_perms
+    assert "finance.structure.manage" in fin_perms
     assert "finance.payment.record" in fin_perms
     assert "finance.payment.verify" in fin_perms
+    assert "finance.policy.manage" not in fin_perms
     assert "finance.self.view" not in fin_perms
     assert "admissions.application.decide" not in fin_perms
     assert "exams.results.publish" not in fin_perms

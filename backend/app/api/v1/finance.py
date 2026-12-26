@@ -88,6 +88,9 @@ _DEP_PAYMENT_REVERSE = Depends(
 )
 _DEP_RECEIPT_VIEW = Depends(require_institutional_permission("finance.receipt.view"))
 _DEP_REPORT_VIEW = Depends(require_institutional_permission("finance.report.view"))
+_DEP_POLICY_MANAGE = Depends(
+    require_institutional_permission("finance.policy.manage", require_csrf=True)
+)
 _DEP_SELF_VIEW = Depends(require_institutional_permission("finance.self.view", allow_subscope=True))
 
 
@@ -109,7 +112,7 @@ async def get_finance_policy(
 async def upsert_finance_policy(
     request: Request,
     payload: FinancePolicyUpdateRequest,
-    authz: Annotated[AuthorizedTenantContext, _DEP_STRUCTURE_MANAGE],
+    authz: Annotated[AuthorizedTenantContext, _DEP_POLICY_MANAGE],
 ) -> FinancePolicyItem:
     service = FinanceManagementService(get_db_manager_required(request))
     return await service.upsert_policy(

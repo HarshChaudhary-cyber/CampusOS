@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 from uuid import UUID
 
 from fastapi import status
@@ -238,10 +238,45 @@ def add_finance_audit_event(
     )
 
 
-async def get_tenant_finance_policy(db: AsyncSession, *, tenant_id: UUID) -> FinancePolicy | None:
-    return (
-        await db.execute(select(FinancePolicy).where(FinancePolicy.tenant_id == tenant_id))
-    ).scalar_one_or_none()
+async def acquire_tenant_finance_policy_lock(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    exclusive: bool,
+) -> None:
+    """
+    Documented Finance Policy & Maker-Checker Lock Hierarchy:
+      1. Tenant policy advisory xact lock (`pg_advisory_xact_lock` for writes;
+         `pg_advisory_xact_lock_shared` for verification/rejection checks — shared
+         so unrelated verifications run concurrently while serializing cleanly
+         against concurrent policy creation or updates even before a row exists).
+      2. `finance_policies` row (`FOR UPDATE` in upsert_policy; `FOR SHARE` in
+         verify_payment / reject_payment and trg_enforce_fee_payment_rules).
+      3. `fee_payments` row (`FOR UPDATE`).
+      4. `fee_invoices` rows (`FOR UPDATE` in sorted ascending UUID order).
+      5. `finance_counters` sequence row.
+    """
+    from sqlalchemy import text
+
+    fn_name = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await db.execute(
+        text(f"SELECT {fn_name}(hashtext('campusos_fin_policy'), hashtext(:tid_str))"),
+        {"tid_str": str(tenant_id)},
+    )
+
+
+async def get_tenant_finance_policy(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    lock_mode: Literal["none", "for_share", "for_update"] = "none",
+) -> FinancePolicy | None:
+    stmt = select(FinancePolicy).where(FinancePolicy.tenant_id == tenant_id)
+    if lock_mode == "for_update":
+        stmt = stmt.with_for_update()
+    elif lock_mode == "for_share":
+        stmt = stmt.with_for_update(read=True)
+    return (await db.execute(stmt)).scalar_one_or_none()
 
 
 async def resolve_default_currency(db: AsyncSession, *, tenant_id: UUID) -> str:
