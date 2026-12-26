@@ -3469,3 +3469,665 @@ async def test_exam_0017_complete_snapshot_and_xid8_audit_integrity() -> None:
         await autocommit_mig_engine.dispose()
         await app_db.dispose()
         await mig_db.dispose()
+
+
+async def test_exam_0018_decimal_snapshot_parser_and_migration() -> None:
+    """
+    CAMPUSOS-015T live PostgreSQL verification on disposable campusos_test:
+    - Direct execution of `campusos_jsonb_to_numeric(JSONB)` as `campusos_app`:
+      accepts JSON decimal/integer strings & numbers within domain bounds
+      (`^[0-9]{1,6}([.][0-9]{1,2})?$`), rejects negative values per non-negative
+      result domain constraints (`total_marks_obtained >= 0`, `percentage >= 0`),
+      rejects malformed strings, excessive precision (>2 dp), excessive length (>6 digits),
+      scientific notation, and null/boolean/array/object JSON types without silent rounding.
+    - Full API-level decimal correction (`34.25` -> `67.75`) with complete decimal snapshot
+      and `xid8` audit integrity verification plus malformed/stale rejection.
+    - Live `0017 -> 0018 -> 0017 -> 0018` migration verification confirming `created_txid`,
+      `xid8` trigger/index, and audit verification protections remain intact.
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=8,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app.state.db_manager = app_db
+
+    truncate_all_sql = (
+        "TRUNCATE TABLE examination_audit_events, examination_results, "
+        "examination_marks, examination_seating, examination_candidates, "
+        "examination_sessions, examination_assessment_components, examinations, "
+        "examination_cycles, attendance_audit_events, attendance_records, "
+        "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
+        "course_registrations, course_sections, course_offerings, "
+        "student_academic_associations, students, student_number_counters, "
+        "application_status_history, applications, applicants, "
+        "admission_cycle_programs, admission_cycles, program_curricula, courses, "
+        "programs, academic_terms, academic_years, authz_audit_events, "
+        "membership_role_assignments, membership_invitations, "
+        "institutional_memberships, departments, platform_role_assignments, "
+        "auth_audit_events, user_sessions, user_credentials, users, "
+        "tenant_settings, tenant_profiles, tenants CASCADE;"
+    )
+
+    async def _assert_parser_behavior(session_mgr: DatabaseManager) -> None:
+        valid_cases: list[tuple[str, Decimal]] = [
+            ('"42.00"', Decimal("42.00")),
+            ("42.00", Decimal("42.00")),
+            ('"42"', Decimal("42")),
+            ("42", Decimal("42")),
+            ('"0"', Decimal("0")),
+            ("0", Decimal("0")),
+            ('"0.25"', Decimal("0.25")),
+            ("0.25", Decimal("0.25")),
+            ('"34.25"', Decimal("34.25")),
+            ('"67.75"', Decimal("67.75")),
+            ('"99.5"', Decimal("99.5")),
+            ('"999999.99"', Decimal("999999.99")),
+        ]
+        invalid_json_literals: list[str] = [
+            '"-12.50"',  # Negative rejected per ck_exam_results_marks_bounds / pct >= 0
+            "-12.50",
+            '"-1"',
+            '"+42.00"',
+            '"42.00abc"',
+            '"42..00"',
+            '"42."',
+            '".42"',
+            '" 42.00"',
+            '"42.00 "',
+            '""',
+            '"NaN"',
+            '"Infinity"',
+            '"42,00"',
+            '"1e10"',
+            "1e10",
+            '"1e9999"',
+            '"42.123"',  # Excessive precision (>2 decimal places)
+            "42.123",
+            '"0.001"',
+            '"1234567"',  # Excessive integer length (>6 digits)
+            '"1234567.89"',
+            "1234567",
+            '"0000001"',
+            "null",
+            "true",
+            "false",
+            "[42.00]",
+            '{"value": 42.00}',
+        ]
+        async with session_mgr.unscoped_session() as s_parse:
+            for literal, expected in valid_cases:
+                parsed = (
+                    await s_parse.execute(
+                        text("SELECT campusos_jsonb_to_numeric(CAST(:raw AS jsonb))"),
+                        {"raw": literal},
+                    )
+                ).scalar_one()
+                assert parsed is not None, f"Expected {expected} for {literal}, got NULL"
+                assert Decimal(str(parsed)) == expected
+                assert str(parsed) == str(expected), (
+                    f"Exact decimal representation mismatch for {literal}: "
+                    f"{parsed!r} != {expected!r}"
+                )
+
+            for literal in invalid_json_literals:
+                parsed = (
+                    await s_parse.execute(
+                        text("SELECT campusos_jsonb_to_numeric(CAST(:raw AS jsonb))"),
+                        {"raw": literal},
+                    )
+                ).scalar_one()
+                assert parsed is None, f"Expected NULL for invalid {literal}, got {parsed!r}"
+
+            null_sql_res = (
+                await s_parse.execute(text("SELECT campusos_jsonb_to_numeric(NULL::jsonb)"))
+            ).scalar_one()
+            assert null_sql_res is None
+
+    async def _assert_0017_objects_intact(
+        session_mgr: DatabaseManager,
+        *,
+        expected_parser_marker: str,
+    ) -> None:
+        async with session_mgr.unscoped_session() as s_meta:
+            func_def = (
+                await s_meta.execute(
+                    text(
+                        "SELECT pg_get_functiondef("
+                        "'campusos_jsonb_to_numeric(jsonb)'::regprocedure)"
+                    )
+                )
+            ).scalar_one()
+            assert expected_parser_marker in func_def
+
+            col_type = (
+                await s_meta.execute(
+                    text(
+                        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                        "WHERE attrelid = 'examination_audit_events'::regclass "
+                        "AND attname = 'created_txid' AND NOT attisdropped"
+                    )
+                )
+            ).scalar_one()
+            assert col_type == "xid8"
+
+            idx_exists = (
+                await s_meta.execute(
+                    text(
+                        "SELECT count(*) FROM pg_indexes "
+                        "WHERE schemaname = 'public' "
+                        "AND tablename = 'examination_audit_events' "
+                        "AND indexname = 'ix_exam_audit_tenant_result_txid'"
+                    )
+                )
+            ).scalar_one()
+            assert idx_exists == 1
+
+            triggers = set(
+                (
+                    await s_meta.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger "
+                            "WHERE tgrelid IN ("
+                            "'examination_audit_events'::regclass, "
+                            "'examination_results'::regclass"
+                            ") AND NOT tgisinternal"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert {
+                "trg_set_exam_audit_created_txid",
+                "trg_prevent_exam_audit_mutation",
+                "trg_prevent_published_exam_result_overwrite",
+                "trg_verify_published_exam_result_audit",
+            } <= triggers
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+        async with mig_db.unscoped_session() as s_init:
+            await s_init.execute(text(truncate_all_sql))
+
+        # 1. Verify 0017 -> 0018 -> 0017 -> 0018 migration sequence & intact xid8 protections
+        _run_alembic(migration_url, "downgrade", "20261226_0017")
+        await _assert_0017_objects_intact(
+            app_db, expected_parser_marker="^[+-]?[0-9]{1,10}(\\.[0-9]{1,4})?$"
+        )
+
+        # Upgrade back 0017 -> 0018
+        _run_alembic(migration_url, "upgrade", "head")
+        await _assert_0017_objects_intact(
+            app_db, expected_parser_marker="^[0-9]{1,6}([.][0-9]{1,2})?$"
+        )
+        await _assert_parser_behavior(app_db)
+
+        # Downgrade 0018 -> 0017 once more and re-upgrade to 0018 cleanly
+        _run_alembic(migration_url, "downgrade", "20261226_0017")
+        _run_alembic(migration_url, "upgrade", "head")
+        await _assert_0017_objects_intact(
+            app_db, expected_parser_marker="^[0-9]{1,6}([.][0-9]{1,2})?$"
+        )
+        await _assert_parser_behavior(app_db)
+
+        # 2. Seed institutional scenario and test API decimal correction + audit integrity
+        tenant_a = uuid.uuid4()
+        dept_cs = uuid.uuid4()
+        ctrl_id = uuid.uuid4()
+        fac_id = uuid.uuid4()
+        ctrl_mem = uuid.uuid4()
+        fac_mem = uuid.uuid4()
+        year_a = uuid.uuid4()
+        term_a = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        course_id = uuid.uuid4()
+        off_id = uuid.uuid4()
+        sec_id = uuid.uuid4()
+        stu_id = uuid.uuid4()
+        now = datetime.now(UTC)
+
+        async with mig_db.unscoped_session() as s_seed:
+            roles = {
+                str(k): v
+                for k, v in (await s_seed.execute(text("SELECT key, id FROM roles"))).all()
+            }
+            await s_seed.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Exam 0018 Univ', 'exam-0018', 'IN', 'active')"
+                ),
+                {"ta": tenant_a},
+            )
+            await s_seed.execute(
+                text(
+                    "INSERT INTO users (id, email, full_name, status, email_verified) VALUES "
+                    "(:ctrl, 'ctrl18@exam.edu', 'Controller 18', 'active', true), "
+                    "(:fac, 'fac18@exam.edu', 'Faculty 18', 'active', true)"
+                ),
+                {"ctrl": ctrl_id, "fac": fac_id},
+            )
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0018", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active')"
+                ),
+                {"dcs": dept_cs, "ta": tenant_a},
+            )
+            for mid, uid, rk, stype, scid in (
+                (ctrl_mem, ctrl_id, "exam_controller", "INSTITUTION", None),
+                (fac_mem, fac_id, "faculty", "DEPARTMENT", dept_cs),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": tenant_a, "uid": uid, "now": now},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:rid, :ta, :mid, :role_id, :stype, :scid)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "mid": mid,
+                        "role_id": roles[rk],
+                        "stype": stype,
+                        "scid": scid,
+                    },
+                )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:yid, :ta, 'AY 2026', 'AY26', '2026-01-01', '2026-12-31', 'active')"
+                ),
+                {"yid": year_a, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "status) VALUES "
+                    "(:tid, :ta, :yid, 'Fall 2026', 'F26', '2026-08-01', '2026-12-31', 'active')"
+                ),
+                {"tid": term_a, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) VALUES "
+                    "(:pid, :ta, :dcs, 'B.Tech CS', 'BTCS', 'undergraduate', 8, 'active')"
+                ),
+                {"pid": prog_cs, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO courses "
+                    "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                    "VALUES (:cid, :ta, :dcs, 'CS450', 'Database Internals', 4.0, 'core', 'active')"
+                ),
+                {"cid": course_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_offerings "
+                    "(id, tenant_id, course_id, department_id, academic_year_id, "
+                    "academic_term_id, program_id, status) VALUES "
+                    "(:oid, :ta, :cid, :dcs, :yid, :tid, :pid, 'open')"
+                ),
+                {
+                    "oid": off_id,
+                    "ta": tenant_a,
+                    "cid": course_id,
+                    "dcs": dept_cs,
+                    "yid": year_a,
+                    "tid": term_a,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_sections "
+                    "(id, tenant_id, offering_id, section_code, section_name, max_capacity, "
+                    "current_enrollment, status) VALUES "
+                    "(:sid, :ta, :oid, 'SEC-18', 'Decimal Test Section', 30, 1, 'open')"
+                ),
+                {"sid": sec_id, "ta": tenant_a, "oid": off_id},
+            )
+
+            adm_cyc_id = uuid.uuid4()
+            adm_ap_id = uuid.uuid4()
+            adm_app_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, form_schema, "
+                    "application_seq) VALUES "
+                    "(:cy, :ta, :yid, 'Adm 26', 'ADM18', '2026-01-01', '2026-07-31', "
+                    "'2026-01-01', '2026-07-31', 'closed', '{\"fields\": []}'::jsonb, 1)"
+                ),
+                {"cy": adm_cyc_id, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) "
+                    "VALUES (:id, :ta, :cy, :pid, 100)"
+                ),
+                {"id": uuid.uuid4(), "ta": tenant_a, "cy": adm_cyc_id, "pid": prog_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applicants "
+                    "(id, tenant_id, full_name, normalized_email, status) VALUES "
+                    "(:ap, :ta, 'Decimal Student', 'stu18@exam.edu', 'active')"
+                ),
+                {"ap": adm_ap_id, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applications "
+                    "(id, tenant_id, cycle_id, applicant_id, program_id, application_number, "
+                    "status, submitted_data) VALUES "
+                    "(:aid, :ta, :cy, :ap, :pid, 'ADM-18-1', 'approved', '{}'::jsonb)"
+                ),
+                {
+                    "aid": adm_app_id,
+                    "ta": tenant_a,
+                    "cy": adm_cyc_id,
+                    "ap": adm_ap_id,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO students "
+                    "(id, tenant_id, student_number, admission_application_id, "
+                    "applicant_id, status, enrolled_at) VALUES "
+                    "(:sid, :ta, 'STU-2026-000018', :aid, :ap, 'enrolled', :now)"
+                ),
+                {"sid": stu_id, "ta": tenant_a, "aid": adm_app_id, "ap": adm_ap_id, "now": now},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_registrations "
+                    "(id, tenant_id, student_id, offering_id, section_id, status, registered_at) "
+                    "VALUES (:rg, :ta, :sid, :oid, :sec, 'registered', :now)"
+                ),
+                {
+                    "rg": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "sid": stu_id,
+                    "oid": off_id,
+                    "sec": sec_id,
+                    "now": now,
+                },
+            )
+
+        await _bootstrap_session(
+            mig_db,
+            user_id=ctrl_id,
+            tenant_id=tenant_a,
+            membership_id=ctrl_mem,
+            session_token="tok18-ctrl",
+            csrf_token="csrf18-ctrl",
+        )
+        await _bootstrap_session(
+            mig_db,
+            user_id=fac_id,
+            tenant_id=tenant_a,
+            membership_id=fac_mem,
+            session_token="tok18-fac",
+            csrf_token="csrf18-fac",
+        )
+
+        async with (
+            _auth_client(app, session_token="tok18-ctrl", csrf_token="csrf18-ctrl") as c_ctrl,
+            _auth_client(app, session_token="tok18-fac", csrf_token="csrf18-fac") as c_fac,
+        ):
+            cyc_resp = await c_ctrl.post(
+                "/api/v1/examinations/cycles",
+                json={
+                    "academic_year_id": str(year_a),
+                    "academic_term_id": str(term_a),
+                    "name": "Decimal Cycle 18",
+                    "code": "DEC-18",
+                    "exam_type": "end_term",
+                    "start_date": "2026-12-01",
+                    "end_date": "2026-12-20",
+                    "allow_self_approval": False,
+                    "grading_scale": {
+                        "bands": [
+                            {"grade": "A", "min_percentage": 80, "max_percentage": 100},
+                            {"grade": "B", "min_percentage": 60, "max_percentage": 79.99},
+                            {"grade": "P", "min_percentage": 40, "max_percentage": 59.99},
+                            {"grade": "F", "min_percentage": 0, "max_percentage": 39.99},
+                        ]
+                    },
+                },
+            )
+            assert cyc_resp.status_code == 201, cyc_resp.text
+            cyc_id = cyc_resp.json()["id"]
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/cycles/{cyc_id}/transition",
+                    json={"target_status": "open"},
+                )
+            ).status_code == 200
+
+            ex_resp = await c_ctrl.post(
+                "/api/v1/examinations",
+                json={
+                    "cycle_id": cyc_id,
+                    "course_section_id": str(sec_id),
+                    "code": "CS450-E18",
+                    "title": "Database Decimal Exam",
+                    "category": "written",
+                    "max_marks": 100,
+                    "passing_marks": 40,
+                    "duration_minutes": 180,
+                    "primary_examiner_user_id": str(fac_id),
+                    "components": [
+                        {
+                            "code": "TH",
+                            "name": "Theory",
+                            "component_type": "theory",
+                            "max_marks": 100,
+                            "passing_marks": 40,
+                            "display_order": 1,
+                        }
+                    ],
+                },
+            )
+            assert ex_resp.status_code == 201, ex_resp.text
+            ex_id = ex_resp.json()["id"]
+            comp_id = ex_resp.json()["components"][0]["id"]
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "active"},
+                )
+            ).status_code == 200
+            ev_resp = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/candidates/evaluate",
+                json={"default_eligible_if_registered": True},
+            )
+            assert ev_resp.status_code == 200
+            cand_id = ev_resp.json()["items"][0]["id"]
+
+            assert (
+                await c_fac.put(
+                    f"/api/v1/examinations/{ex_id}/marks",
+                    json={
+                        "submit_for_verification": True,
+                        "entries": [
+                            {
+                                "candidate_id": cand_id,
+                                "component_id": comp_id,
+                                "attendance_status": "present",
+                                "marks_obtained": "34.25",
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/marks/verify", json={})
+            ).status_code == 200
+            calc = await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/calculate", json={})
+            assert calc.status_code == 200
+            res_id = calc.json()["items"][0]["id"]
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/approve", json={})
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/publish", json={})
+            ).status_code == 200
+
+            # Perform legitimate decimal correction (34.25 -> 67.75) via API
+            corr = await c_ctrl.post(
+                f"/api/v1/examinations/results/{res_id}/correct",
+                json={
+                    "total_marks_obtained": "67.75",
+                    "reason": "Decimal re-evaluation adjustment",
+                },
+            )
+            assert corr.status_code == 200, corr.text
+            corr_body = corr.json()
+            assert Decimal(corr_body["total_marks_obtained"]) == Decimal("67.75")
+            assert Decimal(corr_body["percentage"]) == Decimal("67.75")
+            assert corr_body["grade"] == "B"
+            assert corr_body["result_status"] == "pass"
+
+        # Verify audit event captured decimal snapshots + valid xid8 transaction ID
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0018", source="test")
+        ) as s_chk:
+            ev_row = (
+                await s_chk.execute(
+                    text(
+                        "SELECT created_txid, previous_value_json, new_value_json "
+                        "FROM examination_audit_events "
+                        "WHERE result_id = :rid AND action = 'result_corrected_post_publication'"
+                    ),
+                    {"rid": res_id},
+                )
+            ).one()
+            assert isinstance(ev_row.created_txid, int) and ev_row.created_txid > 0
+            assert ev_row.previous_value_json == {
+                "total_marks_obtained": "34.25",
+                "percentage": "34.25",
+                "grade": "F",
+                "result_status": "fail",
+            }
+            assert ev_row.new_value_json == {
+                "total_marks_obtained": "67.75",
+                "percentage": "67.75",
+                "grade": "B",
+                "result_status": "pass",
+            }
+
+        # Verify malformed/excess-precision audit snapshots and stale audit reuse stay rejected
+        for bad_new_marks_json in ('"72.500"', '"72.50abc"', '"-72.50"', '"72.51"'):
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="exam-0018", source="test")
+                ) as s_bad:
+                    await s_bad.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = 72.50, percentage = 72.50, "
+                            "last_corrected_at = clock_timestamp(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = 'Malformed decimal snapshot test' "
+                            "WHERE id = :rid"
+                        ),
+                        {"actor": ctrl_id, "rid": res_id},
+                    )
+                    await s_bad.execute(
+                        text(
+                            "INSERT INTO examination_audit_events "
+                            "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:evid, :ta, :eid, :rid, :actor, "
+                            "'result_corrected_post_publication', "
+                            "CAST(:prev_j AS jsonb), "
+                            "jsonb_build_object("
+                            "'total_marks_obtained', CAST(:bad_val AS jsonb), "
+                            "'percentage', '72.50', "
+                            "'grade', 'B', "
+                            "'result_status', 'pass'"
+                            "), 'Malformed decimal snapshot test')"
+                        ),
+                        {
+                            "evid": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": ex_id,
+                            "rid": res_id,
+                            "actor": ctrl_id,
+                            "prev_j": json.dumps(
+                                {
+                                    "total_marks_obtained": "67.75",
+                                    "percentage": "67.75",
+                                    "grade": "B",
+                                    "result_status": "pass",
+                                }
+                            ),
+                            "bad_val": bad_new_marks_json,
+                        },
+                    )
+
+        # Confirm result remains unchanged at 67.75 after rejected direct SQL attempts
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-0018", source="test")
+        ) as s_final_chk:
+            persisted = (
+                await s_final_chk.execute(
+                    text("SELECT total_marks_obtained FROM examination_results WHERE id = :rid"),
+                    {"rid": res_id},
+                )
+            ).scalar_one()
+            assert Decimal(str(persisted)) == Decimal("67.75")
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()
