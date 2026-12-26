@@ -1,14 +1,17 @@
-from datetime import date, time
+from datetime import UTC, date, time
 from uuid import uuid4
+from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 from pydantic import ValidationError
 
 from app.core.security import PermissionScope, RoleBinding, RoleKey, UserIdentity
+from app.modules.academics import conflict_service
 from app.modules.academics.conflict_service import (
     SessionSnapshot,
     dates_overlap,
     evaluate_sessions_conflicts,
+    resolve_iana_tzinfo,
     sessions_temporally_overlap,
     times_overlap,
 )
@@ -351,3 +354,217 @@ def test_timetable_schema_validation_and_rbac_boundaries() -> None:
                 ).allowed
                 is False
             )
+
+
+def test_cross_timezone_dst_recurring_conflicts_and_adjacent_slots() -> None:
+    """
+    Verify weekly recurring DST behavior across Asia/Kolkata (fixed UTC+05:30),
+    Europe/London (BST UTC+01:00 -> GMT UTC+00:00 on Sunday 2029-10-28),
+    and America/New_York (EST UTC-05:00 -> EDT UTC-04:00 on Sunday 2030-03-10).
+    """
+    # 1. No overlap on first shared Monday (2029-10-01: BST 08:30-09:30 == 07:30-08:30 UTC),
+    #    adjacent to IST 14:00-15:00 (08:30-09:30 UTC).
+    #    After DST ends 2029-10-28 -> Monday 2029-10-29 GMT 08:30-09:30 == 08:30-09:30 UTC:
+    #    NOW overlaps IST 14:00-15:00 (returned in primary timezone Asia/Kolkata).
+    ov_after_dst, ov_start, ov_end = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(14, 0),
+        end_a=time(15, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 11, 30),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(8, 30),
+        end_b=time(9, 30),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 11, 30),
+        tz_b="Europe/London",
+    )
+    assert ov_after_dst is True
+    assert (ov_start, ov_end) == (time(14, 0), time(15, 0))
+
+    # Same sessions strictly inside BST window (2029-10-01..2029-10-27): adjacent, NO conflict
+    ov_bst_only, _, _ = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(14, 0),
+        end_a=time(15, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 27),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(8, 30),
+        end_b=time(9, 30),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 27),
+        tz_b="Europe/London",
+    )
+    assert ov_bst_only is False
+
+    # 2. Overlaps initially (IST 13:00-14:00 == 07:30-08:30 UTC vs BST 08:30-09:30),
+    #    stops overlapping after 2029-10-28 when GMT becomes 08:30-09:30 UTC (adjacent).
+    ov_initial_only, ov_s2, ov_e2 = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(13, 0),
+        end_a=time(14, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 11, 30),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(8, 30),
+        end_b=time(9, 30),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 11, 30),
+        tz_b="Europe/London",
+    )
+    assert ov_initial_only is True
+    assert (ov_s2, ov_e2) == (time(13, 0), time(14, 0))
+
+    # Starting on/after 2029-10-29 (GMT-only) stops overlapping completely
+    ov_post_gmt, _, _ = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(13, 0),
+        end_a=time(14, 0),
+        eff_start_a=date(2029, 10, 29),
+        eff_end_a=date(2029, 11, 30),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(8, 30),
+        end_b=time(9, 30),
+        eff_start_b=date(2029, 10, 29),
+        eff_end_b=date(2029, 11, 30),
+        tz_b="Europe/London",
+    )
+    assert ov_post_gmt is False
+
+    # 3. Spring-forward DST: America/New_York EST -> EDT on Sunday 2030-03-10.
+    #    NY Mon 08:00-09:00 = 13:00-14:00 UTC on 2030-03-04, then 12:00-13:00 UTC on 2030-03-11.
+    #    IST Mon 17:30-18:30 = 12:00-13:00 UTC -> no conflict 03-04, full overlap 03-11.
+    ov_ny, ny_s, ny_e = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(17, 30),
+        end_a=time(18, 30),
+        eff_start_a=date(2030, 3, 4),
+        eff_end_a=date(2030, 3, 25),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(8, 0),
+        end_b=time(9, 0),
+        eff_start_b=date(2030, 3, 4),
+        eff_end_b=date(2030, 3, 25),
+        tz_b="America/New_York",
+    )
+    assert ov_ny is True
+    assert (ny_s, ny_e) == (time(17, 30), time(18, 30))
+
+    # 4. Evaluate full conflict report across timezones & omit student PII
+    room_shared = uuid4()
+    fac_shared = uuid4()
+    sec_a = uuid4()
+    sec_b = uuid4()
+    stu_secret = uuid4()
+    snap_ist = _snap(
+        course_code="CS410",
+        section_code="SEC-IST",
+        section_id=sec_a,
+        room_id=room_shared,
+        faculty_user_id=fac_shared,
+        day="monday",
+        start=time(14, 0),
+        end=time(15, 0),
+        eff_start=date(2029, 10, 1),
+        eff_end=date(2029, 11, 30),
+        tz="Asia/Kolkata",
+    )
+    snap_ldn = _snap(
+        course_code="CS411",
+        section_code="SEC-LDN",
+        section_id=sec_b,
+        room_id=room_shared,
+        faculty_user_id=fac_shared,
+        day="monday",
+        start=time(8, 30),
+        end=time(9, 30),
+        eff_start=date(2029, 10, 1),
+        eff_end=date(2029, 11, 30),
+        tz="Europe/London",
+    )
+    dst_conflicts = evaluate_sessions_conflicts(
+        primary_sessions=[snap_ist],
+        comparison_sessions=[snap_ldn],
+        students_by_section={sec_a: {stu_secret}, sec_b: {stu_secret}},
+    )
+    assert {c.conflict_type for c in dst_conflicts} == {
+        "ROOM_CONFLICT",
+        "FACULTY_CONFLICT",
+        "STUDENT_CONFLICT",
+    }
+    for item in dst_conflicts:
+        assert (item.start_time, item.end_time) == (time(14, 0), time(15, 0))
+        assert str(stu_secret) not in item.explanation
+
+    # 5. Intersecting range containing NO occurrences of the weekday -> False
+    no_occ, _, _ = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(9, 0),
+        end_a=time(10, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 5),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(9, 0),
+        end_b=time(10, 0),
+        eff_start_b=date(2029, 10, 2),
+        eff_end_b=date(2029, 10, 5),
+        tz_b="Asia/Kolkata",
+    )
+    assert no_occ is False
+
+    # 6. Cross-midnight adjacent-weekday overlap (LA Mon 20:00-21:00 PDT == Tue 03:00-04:00 UTC
+    #    == Tue 08:30-09:30 IST on 2029-10-02)
+    ov_midnight, _, _ = sessions_temporally_overlap(
+        day_a="tuesday",
+        start_a=time(8, 30),
+        end_a=time(9, 30),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 14),
+        tz_a="Asia/Kolkata",
+        day_b="monday",
+        start_b=time(20, 0),
+        end_b=time(21, 0),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 14),
+        tz_b="America/Los_Angeles",
+    )
+    assert ov_midnight is True
+
+
+def test_timezone_resolution_and_safe_fallback_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Verify invalid timezone identifiers fail cleanly and DST-observing timezones
+    NEVER silently fall back to fixed offsets when ZoneInfo tzdata is missing.
+    """
+    for bad in ("", "   ", "Invalid/Zone", "Mars/Olympus"):
+        with pytest.raises(ValueError, match="Invalid IANA timezone"):
+            resolve_iana_tzinfo(bad)
+
+    # Confirm tzdata is loaded so DST transitions work directly
+    ldn = resolve_iana_tzinfo("Europe/London")
+    from datetime import datetime as dt
+
+    assert (
+        dt(2029, 10, 1, 9, 0, tzinfo=ldn).utcoffset()
+        != dt(2029, 11, 5, 9, 0, tzinfo=ldn).utcoffset()
+    )
+
+    # Simulate an environment lacking system/package tzdata
+    def _raise_not_found(key: str):
+        raise ZoneInfoNotFoundError(key)
+
+    monkeypatch.setattr(conflict_service, "ZoneInfo", _raise_not_found)
+
+    assert resolve_iana_tzinfo("UTC") is UTC
+    assert resolve_iana_tzinfo("Asia/Kolkata").utcoffset(None) is not None
+    with pytest.raises(ValueError, match="Invalid IANA timezone"):
+        resolve_iana_tzinfo("Europe/London")
+    with pytest.raises(ValueError, match="Invalid IANA timezone"):
+        resolve_iana_tzinfo("America/New_York")

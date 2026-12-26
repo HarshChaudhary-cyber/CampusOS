@@ -673,6 +673,7 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
             )
             assert r_s1.status_code == 201
             assert r_s1.json()["validation"]["has_blocking_conflicts"] is False
+            s1_id = r_s1.json()["session"]["id"]
 
             # Conflicting CS302 session (same student + same faculty + room CS-101, 09:30-10:30)
             r_s2 = await hod_c.post(
@@ -763,7 +764,7 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
             async with app_db.tenant_session(
                 TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
             ) as sa:
-                with pytest.raises(DBAPIError, match="TIMETABLE_NOT_DRAFT"):
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
                     await sa.execute(
                         text("DELETE FROM timetable_sessions WHERE id = :id"),
                         {"id": UUID(s2_id)},
@@ -782,8 +783,256 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
             assert versions == [2, 3]
             assert len(v_resp_a.json()["sessions"]) == 2
             assert len(v_resp_b.json()["sessions"]) == 2
+            v2_id = v_resp_a.json()["id"]
+            v2_sess_id = v_resp_a.json()["sessions"][0]["id"]
+            v3_sess_id = v_resp_b.json()["sessions"][1]["id"]
 
-        # 7. Verify audit log & migration 0010 round-trip
+            # 6b. Published-session reparenting & trigger hardening (direct SQL as campusos_app)
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                # Published -> Draft reparenting MUST be rejected by PostgreSQL trigger
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await sa.execute(
+                        text(
+                            "UPDATE timetable_sessions SET timetable_id = :draft_id WHERE id = :sid"
+                        ),
+                        {"draft_id": UUID(v2_id), "sid": UUID(s1_id)},
+                    )
+
+            # Verify published session stayed unchanged on cs_tt_id and v2_id did not receive it
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                row_pub = (
+                    await sa.execute(
+                        text(
+                            "SELECT timetable_id, start_time "
+                            "FROM timetable_sessions WHERE id = :sid"
+                        ),
+                        {"sid": UUID(s1_id)},
+                    )
+                ).one()
+                assert row_pub[0] == UUID(cs_tt_id)
+                assert str(row_pub[1]) == "09:00:00"
+                assert (
+                    await sa.execute(
+                        text("SELECT count(*) FROM timetable_sessions WHERE timetable_id = :tid"),
+                        {"tid": UUID(v2_id)},
+                    )
+                ).scalar_one() == 2
+
+                # Draft -> Published reparenting MUST also be rejected
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await sa.execute(
+                        text(
+                            "UPDATE timetable_sessions SET timetable_id = :pub_id WHERE id = :sid"
+                        ),
+                        {"pub_id": UUID(cs_tt_id), "sid": UUID(v2_sess_id)},
+                    )
+
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                # Cross-tenant session transfer MUST be rejected
+                with pytest.raises(DBAPIError):
+                    await sa.execute(
+                        text(
+                            "UPDATE timetable_sessions SET tenant_id = :bt, timetable_id = :btt "
+                            "WHERE id = :sid"
+                        ),
+                        {"bt": tenant_beta, "btt": beta_tt_id, "sid": UUID(v2_sess_id)},
+                    )
+
+            # Legitimate draft edit, draft-to-draft move, and draft delete continue working
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE timetable_sessions "
+                        "SET start_time = '11:00:00', end_time = '12:00:00' "
+                        "WHERE id = :sid"
+                    ),
+                    {"sid": UUID(v2_sess_id)},
+                )
+                await sa.execute(
+                    text("UPDATE timetable_sessions SET timetable_id = :dest WHERE id = :sid"),
+                    {"dest": UUID(v2_id), "sid": UUID(v3_sess_id)},
+                )
+                await sa.execute(
+                    text("DELETE FROM timetable_sessions WHERE id = :sid"),
+                    {"sid": UUID(v3_sess_id)},
+                )
+
+            # Review -> Draft reparenting via SQL is also rejected (`TIMETABLE_NOT_DRAFT`)
+            r_me_sess = await reg_c.post(
+                f"/api/v1/academics/timetables/{me_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_me1_a),
+                    "room_id": room_shared,
+                    "faculty_user_id": str(fac_me_user),
+                    "day_of_week": "wednesday",
+                    "start_time": "09:00:00",
+                    "end_time": "10:00:00",
+                    "session_type": "lecture",
+                },
+            )
+            assert r_me_sess.status_code == 201
+            me_sess_id = r_me_sess.json()["session"]["id"]
+            assert (
+                await reg_c.post(f"/api/v1/academics/timetables/{me_tt_id}/submit-review", json={})
+            ).status_code == 200
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                with pytest.raises(DBAPIError, match="TIMETABLE_NOT_DRAFT"):
+                    await sa.execute(
+                        text("UPDATE timetable_sessions SET timetable_id = :dest WHERE id = :sid"),
+                        {"dest": UUID(v2_id), "sid": UUID(me_sess_id)},
+                    )
+            assert (
+                await reg_c.post(f"/api/v1/academics/timetables/{me_tt_id}/return-draft", json={})
+            ).status_code == 200
+            assert (
+                await reg_c.delete(f"/api/v1/academics/timetable-sessions/{me_sess_id}")
+            ).status_code == 200
+
+            # 6c. Cross-timezone DST conflict detection & concurrent publication revalidation race
+            #     CS dept-wide timetable (Asia/Kolkata) Tuesday 14:00-15:00 IST == 08:30-09:30 UTC
+            #     ME timetable (Europe/London) Tuesday 08:30-09:30:
+            #       2029-10-02..23 (BST +01:00) == 07:30-08:30 UTC (adjacent, NO overlap)
+            #       2029-10-30..11-27 (GMT +00:00) == 08:30-09:30 UTC (CONFLICT!)
+            r_cs_dept = await reg_c.post(
+                "/api/v1/academics/timetables",
+                json={
+                    "academic_term_id": str(term_alpha),
+                    "department_id": str(dept_cs),
+                    "name": "CS Dept Fall 2029 IST",
+                    "timezone": "Asia/Kolkata",
+                    "effective_start_date": "2029-10-01",
+                    "effective_end_date": "2029-11-30",
+                },
+            )
+            assert r_cs_dept.status_code == 201
+            cs_dept_id = r_cs_dept.json()["id"]
+            r_cs_dst_s = await reg_c.post(
+                f"/api/v1/academics/timetables/{cs_dept_id}/sessions",
+                json={
+                    "course_section_id": str(sec_cs1_a),
+                    "room_id": room_shared,
+                    "day_of_week": "tuesday",
+                    "start_time": "14:00:00",
+                    "end_time": "15:00:00",
+                },
+            )
+            assert r_cs_dst_s.status_code == 201
+
+            r_me_patch = await reg_c.patch(
+                f"/api/v1/academics/timetables/{me_tt_id}",
+                json={
+                    "timezone": "Europe/London",
+                    "effective_start_date": "2029-10-01",
+                    "effective_end_date": "2029-11-30",
+                },
+            )
+            assert r_me_patch.status_code == 200
+            r_me_dst_s = await reg_c.post(
+                f"/api/v1/academics/timetables/{me_tt_id}/sessions",
+                json={
+                    "course_section_id": str(sec_me1_a),
+                    "room_id": room_shared,
+                    "day_of_week": "tuesday",
+                    "start_time": "08:30:00",
+                    "end_time": "09:30:00",
+                },
+            )
+            assert r_me_dst_s.status_code == 201
+            me_dst_sess_id = r_me_dst_s.json()["session"]["id"]
+
+            # Approve both before either publishes (simulates simultaneous pre-publication approval)
+            for tid in (cs_dept_id, me_tt_id):
+                assert (
+                    await reg_c.post(f"/api/v1/academics/timetables/{tid}/submit-review", json={})
+                ).status_code == 200
+                assert (
+                    await reg_c.post(f"/api/v1/academics/timetables/{tid}/approve", json={})
+                ).status_code == 200
+
+            # Concurrent publish MUST allow only one and reject the second with 409 DST conflict!
+            pub_cs_r, pub_me_r = await asyncio.gather(
+                reg_c.post(f"/api/v1/academics/timetables/{cs_dept_id}/publish", json={}),
+                reg_c.post(f"/api/v1/academics/timetables/{me_tt_id}/publish", json={}),
+            )
+            pub_codes = sorted([pub_cs_r.status_code, pub_me_r.status_code])
+            assert pub_codes == [200, 409]
+            blocked_resp = pub_me_r if pub_me_r.status_code == 409 else pub_cs_r
+            blocked_tid = me_tt_id if pub_me_r.status_code == 409 else cs_dept_id
+            assert blocked_resp.json()["code"] == "TIMETABLE_HAS_CONFLICTS"
+
+            # Moving the blocked session before the 2029-10-28 DST transition clears conflict
+            cs_dst_sess_id = r_cs_dst_s.json()["session"]["id"]
+            assert (
+                await reg_c.post(
+                    f"/api/v1/academics/timetables/{blocked_tid}/return-draft", json={}
+                )
+            ).status_code == 200
+            fix_sid = me_dst_sess_id if blocked_tid == me_tt_id else cs_dst_sess_id
+            r_dst_fixed = await reg_c.patch(
+                f"/api/v1/academics/timetable-sessions/{fix_sid}",
+                json={"effective_end_date": "2029-10-27"},
+            )
+            assert r_dst_fixed.status_code == 200
+            assert r_dst_fixed.json()["validation"]["has_blocking_conflicts"] is False
+
+        # 7. Verify RLS flags, least-privilege grants, trigger presence & audit events
+        async with mig_db.unscoped_session() as mdb:
+            for tbl in TIMETABLE_TABLES:
+                rls_row = (
+                    await mdb.execute(
+                        text(
+                            "SELECT relrowsecurity, relforcerowsecurity "
+                            "FROM pg_class WHERE relname = :t"
+                        ),
+                        {"t": tbl},
+                    )
+                ).one()
+                assert rls_row == (True, True)
+                pol_count = (
+                    await mdb.execute(
+                        text("SELECT count(*) FROM pg_policies WHERE tablename = :t"),
+                        {"t": tbl},
+                    )
+                ).scalar_one()
+                assert pol_count == 2
+
+                grants = {
+                    r[0]
+                    for r in (
+                        await mdb.execute(
+                            text(
+                                "SELECT privilege_type FROM information_schema.role_table_grants "
+                                "WHERE grantee = 'campusos_app' AND table_name = :t"
+                            ),
+                            {"t": tbl},
+                        )
+                    ).all()
+                }
+                if tbl == "timetable_sessions":
+                    assert grants == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+                else:
+                    assert grants == {"SELECT", "INSERT", "UPDATE"}
+
+            trg_fn_src = (
+                await mdb.execute(
+                    text(
+                        "SELECT prosrc FROM pg_proc "
+                        "WHERE proname = 'campusos_enforce_draft_timetable_session_write'"
+                    )
+                )
+            ).scalar_one()
+            assert "TIMETABLE_SESSION_TENANT_IMMUTABLE" in trg_fn_src
+
         async with app_db.tenant_session(
             TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
         ) as sa:
@@ -802,7 +1051,8 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
                 "academic.timetable.version_created",
             }.issubset(actions)
 
-        _run_alembic(migration_url, "downgrade", "20261225_0009")
+        # 8. Verify 0011 -> 0010 downgrade & re-upgrade round-trip
+        _run_alembic(migration_url, "downgrade", "20261225_0010")
         _run_alembic(migration_url, "upgrade", "head")
     finally:
         await app_db.dispose()

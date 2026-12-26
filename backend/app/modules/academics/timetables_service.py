@@ -119,6 +119,13 @@ def _raise_timetable_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoRet
             title="Timetable Version Conflict",
             detail="A concurrent version creation conflicted; please retry.",
         ) from exc
+    if "TIMETABLE_SESSION_TENANT_IMMUTABLE" in msg:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="TIMETABLE_SESSION_TENANT_IMMUTABLE",
+            title="Session Tenant Immutable",
+            detail="Timetable sessions cannot be transferred across universities.",
+        ) from exc
     if "TIMETABLE_PUBLISHED_IMMUTABLE" in msg:
         raise CampusOSError(
             status_code=status.HTTP_409_CONFLICT,

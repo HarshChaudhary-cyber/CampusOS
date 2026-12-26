@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | **`AcademicRoom`** (`academic_rooms`) | Minimal classroom, laboratory, seminar, or auditorium inventory (future Facilities `M8` anchor) | `UNIQUE(tenant_id, id)`, `UNIQUE(tenant_id, room_code)`, optional composite FK `(tenant_id, department_id) -> departments(tenant_id, id)` (`NULL` = campus-shared room), `CHECK(capacity > 0 AND capacity <= 5000)`, `room_type IN ('lecture_hall', 'classroom', 'laboratory', 'seminar_room', 'auditorium')`, `status IN ('active', 'inactive', 'maintenance', 'archived')`. |
 | **`Timetable`** (`timetables`) | Versioned institutional schedule header per `(tenant_id, academic_term_id, department_id, program_id)` context | Composite FKs to `academic_years`, `academic_terms`, `departments`, optional `programs`, and self-referential `(tenant_id, source_timetable_id)`. Partial unique indexes `uq_timetables_ctx_prog_ver` (`program_id IS NOT NULL`) and `uq_timetables_ctx_dept_ver` (`program_id IS NULL`) enforce strictly unique `version_number >= 1` per context. PostgreSQL `BEFORE UPDATE` trigger `trg_prevent_published_timetable_update` rejects any mutation once `status = 'published'`. |
-| **`TimetableSession`** (`timetable_sessions`) | Weekly recurring teaching activity for a `CourseSection` inside a `Timetable` | Composite FKs `(tenant_id, timetable_id) -> timetables`, `(tenant_id, course_offering_id) -> course_offerings`, `(tenant_id, course_offering_id, course_section_id) -> course_sections` (guarantees section belongs to exact offering), and `(tenant_id, room_id) -> academic_rooms`. `CHECK(start_time < end_time)`, `CHECK(effective_start_date <= effective_end_date)`, valid ISO weekday `'monday'..'sunday'`, `session_type IN ('lecture', 'tutorial', 'practical', 'laboratory', 'seminar')`. Trigger `trg_enforce_draft_timetable_session_write` restricts `INSERT/UPDATE/DELETE` to `timetables.status = 'draft'`. |
+| **`TimetableSession`** (`timetable_sessions`) | Weekly recurring teaching activity for a `CourseSection` inside a `Timetable` | Composite FKs `(tenant_id, timetable_id) -> timetables`, `(tenant_id, course_offering_id) -> course_offerings`, `(tenant_id, course_offering_id, course_section_id) -> course_sections` (guarantees section belongs to exact offering), and `(tenant_id, room_id) -> academic_rooms`. `CHECK(start_time < end_time)`, `CHECK(effective_start_date <= effective_end_date)`, valid ISO weekday `'monday'..'sunday'`, `session_type IN ('lecture', 'tutorial', 'practical', 'laboratory', 'seminar')`. Trigger `trg_enforce_draft_timetable_session_write` (hardened in `20261226_0011`) enforces `INSERT/UPDATE/DELETE` on `draft` parents only, validates both `OLD` and `NEW` timetable parents on `UPDATE` (blocking published-session reparenting with `TIMETABLE_PUBLISHED_IMMUTABLE`), and blocks cross-tenant updates (`TIMETABLE_SESSION_TENANT_IMMUTABLE`). |
 
 ---
 
@@ -25,10 +25,10 @@
 
 ### Temporal & Timezone Overlap Strategy
 
-- **Timezone Consistency**: Timetables default `timezone` from `TenantProfile.default_timezone` (`Asia/Kolkata` fallback), validated strictly against IANA timezones via `resolve_iana_tzinfo` (`zoneinfo.ZoneInfo` with portable fixed-offset fallbacks for environments missing system `tzdata`, rejecting invalid zones cleanly). Session `start_time`/`end_time` store wall-clock times in the timetable's declared timezone.
+- **Timezone Consistency**: Timetables default `timezone` from `TenantProfile.default_timezone` (`Asia/Kolkata` fallback), validated strictly against IANA timezones via `resolve_iana_tzinfo` (`zoneinfo.ZoneInfo` backed by the `tzdata` dependency on Windows/minimal OS environments, retaining fixed-offset fallbacks strictly for non-DST zones and failing closed for invalid or missing DST zones). Session `start_time`/`end_time` store wall-clock times in the timetable's declared timezone.
 - **Time Interval Overlap (Half-Open `[start_time, end_time)`)**: `a_start < b_end and b_start < a_end`. Adjacent slots such as `09:00–10:00` and `10:00–11:00` evaluate `10:00 < 10:00 -> False` (no false conflict).
 - **Effective Date Range Overlap (Closed `[effective_start_date, effective_end_date]`)**: `a_start <= b_end and b_start <= a_end`.
-- **Cross-Timezone Comparison**: When comparing sessions across two timetables with differing `timezone` values, intervals are normalized on the shared overlap date via `tzinfo` before comparing instants.
+- **Cross-Timezone DST Comparison (`O(W)` weekly complexity)**: For identical timezones (`O(1)`), matching weekdays verify at least one occurrence inside the shared date range and compare wall-clock intervals directly. When timezones differ (`O(W)` where `W` is the number of weeks in the intersecting range), `sessions_temporally_overlap` evaluates every actual weekly occurrence instant in UTC across adjacent or matching weekdays (`timedelta(days=7)` steps instead of per-day iteration), accurately capturing daylight-saving transitions while preserving half-open bounds and converting detected overlap windows back into the primary timetable's local timezone.
 
 ### Evaluated Conflict Categories
 
@@ -61,9 +61,9 @@ Unresolved `blocking` conflicts prevent transitioning a timetable through `submi
   - `university_admin`, `registrar`: Full `INSTITUTION`-scoped access to all 8 permissions.
   - `department_head`: `DEPARTMENT`-scoped access to manage/review/approve their department's timetables and manage department-owned rooms (shared rooms view-only); **cannot publish** (`academic.timetable.publish` omitted) and receives `403` on other departments.
   - `faculty`, `student`: Zero timetable-management privileges (`403` fail-closed).
-- **PostgreSQL RLS & Grants (`20261225_0010`)**:
+- **PostgreSQL RLS & Grants (`20261225_0010`, hardened `20261226_0011`)**:
   - `ENABLE`/`FORCE ROW LEVEL SECURITY` with `RESTRICTIVE` tenant isolation policies on all 3 tables.
-  - `campusos_app` receives `SELECT, INSERT, UPDATE` only on `academic_rooms` and `timetables`, and `SELECT, INSERT, UPDATE, DELETE` on `timetable_sessions` (draft session deletion allowed, guarded on non-draft timetables by `trg_enforce_draft_timetable_session_write`).
+  - `campusos_app` receives `SELECT, INSERT, UPDATE` only on `academic_rooms` and `timetables`, and `SELECT, INSERT, UPDATE, DELETE` on `timetable_sessions` (draft session writes/deletes only, guarded on both `OLD` and `NEW` parents by `trg_enforce_draft_timetable_session_write`).
 
 ---
 

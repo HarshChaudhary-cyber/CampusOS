@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.modules.academics.schemas import ScheduleConflictItem
 
+# Strictly non-DST zones whose UTC offset is fixed year-round.
+# DST-observing zones (e.g., Europe/London, America/New_York) MUST resolve from IANA tzdata
+# and never silently fall back to a constant offset.
 _FALLBACK_FIXED_ZONES: dict[str, tzinfo] = {
     "UTC": UTC,
     "Etc/UTC": UTC,
@@ -16,15 +19,28 @@ _FALLBACK_FIXED_ZONES: dict[str, tzinfo] = {
     "Asia/Dubai": timezone(timedelta(hours=4), "GST"),
     "Asia/Singapore": timezone(timedelta(hours=8), "SGT"),
     "Asia/Tokyo": timezone(timedelta(hours=9), "JST"),
-    "Europe/London": UTC,
 }
+
+_WEEKDAY_TO_INT: dict[str, int] = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_INT_TO_WEEKDAY: dict[int, str] = {v: k for k, v in _WEEKDAY_TO_INT.items()}
 
 
 def resolve_iana_tzinfo(tz_name: str) -> tzinfo:
     """
-    Resolve an IANA timezone to a tzinfo object using stdlib zoneinfo with
-    portable Windows fixed-offset fallbacks when system tzdata is unavailable.
+    Resolve an IANA timezone to a tzinfo object using stdlib zoneinfo (backed by tzdata
+    on Windows/minimal environments), falling back ONLY for verified fixed-offset zones.
+    Fails closed for invalid identifiers or DST-observing zones if tzdata is missing.
     """
+    if not tz_name or not tz_name.strip():
+        raise ValueError("Invalid IANA timezone: empty")
     try:
         return ZoneInfo(tz_name)
     except ZoneInfoNotFoundError as exc:
@@ -42,6 +58,26 @@ def times_overlap(a_start: time, a_end: time, b_start: time, b_end: time) -> boo
 def dates_overlap(a_start: date, a_end: date, b_start: date, b_end: date) -> bool:
     """Return True if inclusive date windows [a_start, a_end] and [b_start, b_end] intersect."""
     return a_start <= b_end and b_start <= a_end
+
+
+def _local_overlap_bounds(
+    dt_start_a: datetime,
+    dt_end_a: datetime,
+    dt_start_b: datetime,
+    dt_end_b: datetime,
+    za: tzinfo,
+    fallback_start: time,
+    fallback_end: time,
+) -> tuple[time, time]:
+    ov_start = max(dt_start_a, dt_start_b).astimezone(za)
+    ov_end = min(dt_end_a, dt_end_b).astimezone(za)
+    if ov_end.date() == ov_start.date() and ov_start.time() < ov_end.time():
+        return ov_start.time(), ov_end.time()
+    clamped_start = max(fallback_start, ov_start.time())
+    clamped_end = min(fallback_end, time(23, 59, 59))
+    if clamped_start < clamped_end:
+        return clamped_start, clamped_end
+    return fallback_start, fallback_end
 
 
 def sessions_temporally_overlap(
@@ -62,30 +98,72 @@ def sessions_temporally_overlap(
     """
     Determine whether two weekly recurring sessions overlap on day, date window, and time.
 
-    When both timetables use the same IANA timezone, wall-clock interval comparison is exact.
-    When timezones differ, both intervals are converted to UTC on the first shared date
-    for accurate cross-campus overlap comparison, returning A's intersecting time bounds.
+    Algorithm & Complexity:
+    - Same timezone (`tz_a == tz_b`): O(1). Different weekdays cannot overlap; same weekday
+      verifies that at least one matching weekday occurrence lies in the intersecting date
+      window [max(eff_start_a, eff_start_b), min(eff_end_a, eff_end_b)] and compares half-open
+      wall-clock intervals [start, end).
+    - Cross-timezone (`tz_a != tz_b`): O(W) time, O(1) space, where W is the count of weekly
+      occurrences across the intersecting date range (~15-22 iterations per academic term vs
+      O(D) daily checks). Evaluates actual recurring weekday instants in UTC on each weekly
+      occurrence so daylight-saving offset transitions are detected accurately, returning the
+      overlapping bounds converted back into primary timetable A's local timezone.
     """
-    if day_a != day_b:
-        return False, start_a, end_a
     if not dates_overlap(eff_start_a, eff_end_a, eff_start_b, eff_end_b):
         return False, start_a, end_a
 
+    wd_a = _WEEKDAY_TO_INT.get(day_a)
+    wd_b = _WEEKDAY_TO_INT.get(day_b)
+    if wd_a is None or wd_b is None:
+        return False, start_a, end_a
+
     if tz_a == tz_b:
+        if wd_a != wd_b:
+            return False, start_a, end_a
+        ov_start_date = max(eff_start_a, eff_start_b)
+        ov_end_date = min(eff_end_a, eff_end_b)
+        first_occ = ov_start_date + timedelta(days=(wd_a - ov_start_date.weekday()) % 7)
+        if first_occ > ov_end_date:
+            return False, start_a, end_a
         if not times_overlap(start_a, end_a, start_b, end_b):
             return False, start_a, end_a
         return True, max(start_a, start_b), min(end_a, end_b)
 
-    ref_date = max(eff_start_a, eff_start_b)
+    raw_delta = (wd_b - wd_a) % 7
+    if raw_delta in (2, 3, 4, 5):
+        return False, start_a, end_a
+    day_delta = 0 if raw_delta == 0 else (1 if raw_delta == 1 else -1)
+
     za = resolve_iana_tzinfo(tz_a)
     zb = resolve_iana_tzinfo(tz_b)
-    dt_a_start = datetime.combine(ref_date, start_a, tzinfo=za)
-    dt_a_end = datetime.combine(ref_date, end_a, tzinfo=za)
-    dt_b_start = datetime.combine(ref_date, start_b, tzinfo=zb)
-    dt_b_end = datetime.combine(ref_date, end_b, tzinfo=zb)
-    if not (dt_a_start < dt_b_end and dt_b_start < dt_a_end):
+
+    span_start = max(eff_start_a, eff_start_b - timedelta(days=day_delta))
+    span_end = min(eff_end_a, eff_end_b - timedelta(days=day_delta))
+    if span_start > span_end:
         return False, start_a, end_a
-    return True, start_a, end_a
+
+    occ_a = span_start + timedelta(days=(wd_a - span_start.weekday()) % 7)
+    step = timedelta(days=7)
+    while occ_a <= span_end:
+        occ_b = occ_a + timedelta(days=day_delta)
+        dt_a_start = datetime.combine(occ_a, start_a, tzinfo=za).astimezone(UTC)
+        dt_a_end = datetime.combine(occ_a, end_a, tzinfo=za).astimezone(UTC)
+        dt_b_start = datetime.combine(occ_b, start_b, tzinfo=zb).astimezone(UTC)
+        dt_b_end = datetime.combine(occ_b, end_b, tzinfo=zb).astimezone(UTC)
+        if dt_a_start < dt_b_end and dt_b_start < dt_a_end:
+            ov_t_start, ov_t_end = _local_overlap_bounds(
+                dt_a_start,
+                dt_a_end,
+                dt_b_start,
+                dt_b_end,
+                za,
+                start_a,
+                end_a,
+            )
+            return True, ov_t_start, ov_t_end
+        occ_a += step
+
+    return False, start_a, end_a
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,10 +422,31 @@ def evaluate_sessions_conflicts(
                     )
 
     for idx_i, sess_i in enumerate(primary_sessions):
+        wd_i = _WEEKDAY_TO_INT.get(sess_i.day_of_week)
+        if wd_i is not None:
+            adj_days = (
+                _INT_TO_WEEKDAY[(wd_i - 1) % 7],
+                _INT_TO_WEEKDAY[(wd_i + 1) % 7],
+            )
+        else:
+            adj_days = ()
+
         for idx_j in by_day_primary[sess_i.day_of_week]:
             if idx_j > idx_i:
                 _compare_pair(sess_i, primary_sessions[idx_j])
+        for adj_day in adj_days:
+            for idx_j in by_day_primary[adj_day]:
+                if (
+                    idx_j > idx_i
+                    and primary_sessions[idx_j].timetable_timezone != sess_i.timetable_timezone
+                ):
+                    _compare_pair(sess_i, primary_sessions[idx_j])
+
         for comp in by_day_comp[sess_i.day_of_week]:
             _compare_pair(sess_i, comp)
+        for adj_day in adj_days:
+            for comp in by_day_comp[adj_day]:
+                if comp.timetable_timezone != sess_i.timetable_timezone:
+                    _compare_pair(sess_i, comp)
 
     return conflicts
