@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -80,6 +81,83 @@ def _local_overlap_bounds(
     return fallback_start, fallback_end
 
 
+def classify_local_dst_status(
+    occ_date: date, local_t: time, tz: tzinfo
+) -> Literal["valid", "ambiguous", "nonexistent"]:
+    """
+    Classify whether `(occ_date, local_t)` in `tz` is valid/unambiguous, ambiguous
+    (repeated fall-back DST hour), or nonexistent (skipped spring-forward DST gap).
+    """
+    dt_naive = datetime.combine(occ_date, local_t)
+    dt0 = dt_naive.replace(tzinfo=tz, fold=0)
+    utc0 = dt0.astimezone(UTC)
+    rt0 = utc0.astimezone(tz)
+    if (rt0.date(), rt0.time()) != (occ_date, local_t):
+        return "nonexistent"
+    utc1 = dt_naive.replace(tzinfo=tz, fold=1).astimezone(UTC)
+    if utc0 != utc1:
+        return "ambiguous"
+    return "valid"
+
+
+def check_interval_dst_status(
+    occ_date: date, start_t: time, end_t: time, tz: tzinfo
+) -> Literal["valid", "ambiguous", "nonexistent"]:
+    """
+    Evaluate DST validity for a half-open daily interval `[start_t, end_t)` on `occ_date`.
+
+    Probes `start_t` and `(end_t - 1s)` so intervals whose exclusive upper bound coincides
+    cleanly with the start of a transition (e.g., 00:00-01:00 before 01:00 transition) remain
+    unambiguous/valid, whereas intervals starting inside or spanning into a gap/fold are caught.
+    """
+    end_probe = (datetime.combine(occ_date, end_t) - timedelta(seconds=1)).time()
+    s_stat = classify_local_dst_status(occ_date, start_t, tz)
+    e_stat = classify_local_dst_status(occ_date, end_probe, tz)
+    if "nonexistent" in (s_stat, e_stat):
+        return "nonexistent"
+    if "ambiguous" in (s_stat, e_stat):
+        return "ambiguous"
+    return "valid"
+
+
+def _occurrence_utc_interval(
+    occ_date: date, start_t: time, end_t: time, tz: tzinfo
+) -> tuple[datetime, datetime] | None:
+    """
+    Resolve a local half-open occurrence `[start_t, end_t)` on `occ_date` into a UTC
+    interval `[utc_start, utc_end)`.
+
+    Policy:
+    - Nonexistent (skipped gap): if both endpoints collapse cleanly to zero duration (entire
+      session inside skipped hour), return `None` for instant overlap (still flagged blocking
+      as `DST_NONEXISTENT_TIME` by `evaluate_sessions_conflicts`). Partial overlaps clamp safely.
+    - Ambiguous (repeated fall-back hour): conservatively cover the union envelope `[min(fold=0),
+      max(fold=1))` so overlapping either fold is caught, while also flagged blocking as
+      `DST_AMBIGUOUS_TIME` by `evaluate_sessions_conflicts`.
+    """
+    dt_naive_s = datetime.combine(occ_date, start_t)
+    dt_naive_e = datetime.combine(occ_date, end_t)
+    u_s0 = dt_naive_s.replace(tzinfo=tz, fold=0).astimezone(UTC)
+    u_s1 = dt_naive_s.replace(tzinfo=tz, fold=1).astimezone(UTC)
+    u_e0 = dt_naive_e.replace(tzinfo=tz, fold=0).astimezone(UTC)
+    u_e1 = dt_naive_e.replace(tzinfo=tz, fold=1).astimezone(UTC)
+
+    status = check_interval_dst_status(occ_date, start_t, end_t, tz)
+    if status == "nonexistent":
+        s_stat = classify_local_dst_status(occ_date, start_t, tz)
+        e_stat = classify_local_dst_status(occ_date, end_t, tz)
+        if s_stat == "nonexistent" and e_stat == "nonexistent" and u_s0 == u_e0:
+            return None
+        if u_s0 < u_e0:
+            return u_s0, u_e0
+        return None
+    if status == "ambiguous":
+        utc_start = min(u_s0, u_s1)
+        utc_end = max(u_e0, u_e1)
+        return (utc_start, utc_end) if utc_start < utc_end else None
+    return (u_s0, u_e0) if u_s0 < u_e0 else None
+
+
 def sessions_temporally_overlap(
     *,
     day_a: str,
@@ -98,20 +176,21 @@ def sessions_temporally_overlap(
     """
     Determine whether two weekly recurring sessions overlap on day, date window, and time.
 
-    Algorithm & Complexity:
-    - Same timezone (`tz_a == tz_b`): O(1). Different weekdays cannot overlap; same weekday
-      verifies that at least one matching weekday occurrence lies in the intersecting date
-      window [max(eff_start_a, eff_start_b), min(eff_end_a, eff_end_b)] and compares half-open
-      wall-clock intervals [start, end).
-    - Cross-timezone (`tz_a != tz_b`): O(W) time, O(1) space, where W is the count of weekly
-      occurrences across the intersecting date range (~15-22 iterations per academic term vs
-      O(D) daily checks). Evaluates actual recurring weekday instants in UTC on each weekly
-      occurrence so daylight-saving offset transitions are detected accurately, returning the
-      overlapping bounds converted back into primary timetable A's local timezone.
-    """
-    if not dates_overlap(eff_start_a, eff_end_a, eff_start_b, eff_end_b):
-        return False, start_a, end_a
+    Mathematical Proof of Weekday Search Window:
+    - Each session is a single-day local wall-clock interval `[start, end)` within `[00:00, 24:00)`.
+    - Across all valid Earth IANA timezone offsets `O_A, O_B in [-12h, +14h]`, the maximum offset
+      spread is `|O_B - O_A| <= 26 hours`.
+    - Comparing `[0 + s_A - O_A, 0 + e_A - O_A)` against `[24k + s_B - O_B, 24k + e_B - O_B)`
+      yields `(s_A - e_B) + (O_B - O_A) < 24k < (e_A - s_B) + (O_B - O_A)`.
+    - Substituting `s - e in (-24h, +24h)` and `O_B - O_A in [-26h, +26h]`:
+      `-50h < 24k < +50h` => `k in {-2, -1, 0, +1, +2}` (all `|k| >= 3` yield `|24k| >= 72h > 50h`).
+    - Example for `|k| = 2`: `Etc/GMT+12` (UTC-12) Monday `22:00-23:59` (`Tue 10:00-11:59 UTC`)
+      overlaps `Pacific/Kiritimati` (UTC+14) Wednesday `00:00-02:00` (`Tue 10:00-12:00 UTC`).
 
+    Complexity:
+    - Same timezone (`tz_a == tz_b`): O(1).
+    - Cross-timezone (`tz_a != tz_b`): O(W) time, O(1) space, where W is weekly occurrences.
+    """
     wd_a = _WEEKDAY_TO_INT.get(day_a)
     wd_b = _WEEKDAY_TO_INT.get(day_b)
     if wd_a is None or wd_b is None:
@@ -119,6 +198,8 @@ def sessions_temporally_overlap(
 
     if tz_a == tz_b:
         if wd_a != wd_b:
+            return False, start_a, end_a
+        if not dates_overlap(eff_start_a, eff_end_a, eff_start_b, eff_end_b):
             return False, start_a, end_a
         ov_start_date = max(eff_start_a, eff_start_b)
         ov_end_date = min(eff_end_a, eff_end_b)
@@ -130,9 +211,18 @@ def sessions_temporally_overlap(
         return True, max(start_a, start_b), min(end_a, end_b)
 
     raw_delta = (wd_b - wd_a) % 7
-    if raw_delta in (2, 3, 4, 5):
+    if raw_delta == 0:
+        day_delta = 0
+    elif raw_delta == 1:
+        day_delta = 1
+    elif raw_delta == 2:
+        day_delta = 2
+    elif raw_delta == 5:
+        day_delta = -2
+    elif raw_delta == 6:
+        day_delta = -1
+    else:
         return False, start_a, end_a
-    day_delta = 0 if raw_delta == 0 else (1 if raw_delta == 1 else -1)
 
     za = resolve_iana_tzinfo(tz_a)
     zb = resolve_iana_tzinfo(tz_b)
@@ -146,21 +236,22 @@ def sessions_temporally_overlap(
     step = timedelta(days=7)
     while occ_a <= span_end:
         occ_b = occ_a + timedelta(days=day_delta)
-        dt_a_start = datetime.combine(occ_a, start_a, tzinfo=za).astimezone(UTC)
-        dt_a_end = datetime.combine(occ_a, end_a, tzinfo=za).astimezone(UTC)
-        dt_b_start = datetime.combine(occ_b, start_b, tzinfo=zb).astimezone(UTC)
-        dt_b_end = datetime.combine(occ_b, end_b, tzinfo=zb).astimezone(UTC)
-        if dt_a_start < dt_b_end and dt_b_start < dt_a_end:
-            ov_t_start, ov_t_end = _local_overlap_bounds(
-                dt_a_start,
-                dt_a_end,
-                dt_b_start,
-                dt_b_end,
-                za,
-                start_a,
-                end_a,
-            )
-            return True, ov_t_start, ov_t_end
+        iv_a = _occurrence_utc_interval(occ_a, start_a, end_a, za)
+        iv_b = _occurrence_utc_interval(occ_b, start_b, end_b, zb)
+        if iv_a is not None and iv_b is not None:
+            dt_a_start, dt_a_end = iv_a
+            dt_b_start, dt_b_end = iv_b
+            if dt_a_start < dt_b_end and dt_b_start < dt_a_end:
+                ov_t_start, ov_t_end = _local_overlap_bounds(
+                    dt_a_start,
+                    dt_a_end,
+                    dt_b_start,
+                    dt_b_end,
+                    za,
+                    start_a,
+                    end_a,
+                )
+                return True, ov_t_start, ov_t_end
         occ_a += step
 
     return False, start_a, end_a
@@ -279,6 +370,82 @@ def evaluate_sessions_conflicts(
                     ),
                 )
             )
+
+        # 1b. DST ambiguous/nonexistent occurrence detection (O(W) skipped for fixed-offset zones)
+        if sess.timetable_timezone not in _FALLBACK_FIXED_ZONES:
+            wd_s = _WEEKDAY_TO_INT.get(sess.day_of_week)
+            if wd_s is not None:
+                tz_obj = resolve_iana_tzinfo(sess.timetable_timezone)
+                occ = sess.effective_start_date + timedelta(
+                    days=(wd_s - sess.effective_start_date.weekday()) % 7
+                )
+                step = timedelta(days=7)
+                seen_nonexist: date | None = None
+                seen_ambig: date | None = None
+                while occ <= sess.effective_end_date:
+                    dst_st = check_interval_dst_status(occ, sess.start_time, sess.end_time, tz_obj)
+                    if dst_st == "nonexistent" and seen_nonexist is None:
+                        seen_nonexist = occ
+                    elif dst_st == "ambiguous" and seen_ambig is None:
+                        seen_ambig = occ
+                    if seen_nonexist is not None and seen_ambig is not None:
+                        break
+                    occ += step
+
+                if seen_nonexist is not None:
+                    conflicts.append(
+                        ScheduleConflictItem(
+                            conflict_type="DST_NONEXISTENT_TIME",
+                            severity="blocking",
+                            day_of_week=sess.day_of_week,
+                            start_time=sess.start_time,
+                            end_time=sess.end_time,
+                            affected_session_ids=[sess.session_id],
+                            room_id=sess.room_id,
+                            room_code=sess.room_code,
+                            course_section_id=sess.course_section_id,
+                            section_codes=[sess.section_code],
+                            course_codes=[sess.course_code],
+                            explanation=(
+                                f"Session {sess.course_code} ({sess.section_code}) on "
+                                f"{seen_nonexist.isoformat()} ({sess.start_time.strftime('%H:%M')}"
+                                f"–{sess.end_time.strftime('%H:%M')} {sess.timetable_timezone}) "
+                                "falls inside a spring-forward daylight-saving gap (nonexistent "
+                                "local clock time)."
+                            ),
+                            suggested_resolution=(
+                                "Shift the session time outside the spring-forward transition "
+                                "hour or exclude that transition date from effective dates."
+                            ),
+                        )
+                    )
+                if seen_ambig is not None:
+                    conflicts.append(
+                        ScheduleConflictItem(
+                            conflict_type="DST_AMBIGUOUS_TIME",
+                            severity="blocking",
+                            day_of_week=sess.day_of_week,
+                            start_time=sess.start_time,
+                            end_time=sess.end_time,
+                            affected_session_ids=[sess.session_id],
+                            room_id=sess.room_id,
+                            room_code=sess.room_code,
+                            course_section_id=sess.course_section_id,
+                            section_codes=[sess.section_code],
+                            course_codes=[sess.course_code],
+                            explanation=(
+                                f"Session {sess.course_code} ({sess.section_code}) on "
+                                f"{seen_ambig.isoformat()} ({sess.start_time.strftime('%H:%M')}"
+                                f"–{sess.end_time.strftime('%H:%M')} {sess.timetable_timezone}) "
+                                "falls in a fall-back daylight-saving repeated hour (ambiguous "
+                                "local time)."
+                            ),
+                            suggested_resolution=(
+                                "Shift the session time outside the repeated transition hour or "
+                                "split the effective dates around the transition date."
+                            ),
+                        )
+                    )
 
     # 2. Pairwise overlap checks: intra-timetable (i < j) and vs comparison sessions
     by_day_primary: dict[str, list[int]] = defaultdict(list)
@@ -425,8 +592,10 @@ def evaluate_sessions_conflicts(
         wd_i = _WEEKDAY_TO_INT.get(sess_i.day_of_week)
         if wd_i is not None:
             adj_days = (
+                _INT_TO_WEEKDAY[(wd_i - 2) % 7],
                 _INT_TO_WEEKDAY[(wd_i - 1) % 7],
                 _INT_TO_WEEKDAY[(wd_i + 1) % 7],
+                _INT_TO_WEEKDAY[(wd_i + 2) % 7],
             )
         else:
             adj_days = ()

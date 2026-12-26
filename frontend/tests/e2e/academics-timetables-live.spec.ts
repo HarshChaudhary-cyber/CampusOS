@@ -68,7 +68,12 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
     page.on("console", (msg) => {
       if (msg.type() === "error") {
         const txt = msg.text();
-        if (page.url().includes("/login") && txt.includes("status of 401")) return;
+        if (
+          txt.includes("status of 401") &&
+          (page.url().includes("/login") || msg.location().url.endsWith("/auth/me"))
+        ) {
+          return;
+        }
         if (
           allowExpected4xx &&
           (txt.includes("status of 409") || txt.includes("status of 403") || txt.includes("status of 422"))

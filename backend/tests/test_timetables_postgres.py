@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import AsyncExitStack
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID
@@ -1032,6 +1033,368 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
                 )
             ).scalar_one()
             assert "TIMETABLE_SESSION_TENANT_IMMUTABLE" in trg_fn_src
+            assert "FOR UPDATE" in trg_fn_src
+            assert "LEAST(" in trg_fn_src and "GREATEST(" in trg_fn_src
+
+        # 7b. Deterministic PostgreSQL lock concurrency races using independent connections
+        async def _wait_for_pg_lock(backend_pid: int) -> None:
+            # Query via app_db (same campusos_app role) so pg_stat_activity / pg_locks are visible
+            for _ in range(200):
+                async with app_db.unscoped_session() as probe:
+                    blocked = (
+                        await probe.execute(
+                            text(
+                                "SELECT EXISTS ("
+                                "  SELECT 1 FROM pg_locks "
+                                "  WHERE pid = :pid AND NOT granted"
+                                ") OR EXISTS ("
+                                "  SELECT 1 FROM pg_stat_activity "
+                                "  WHERE pid = :pid AND wait_event_type = 'Lock'"
+                                ")"
+                            ),
+                            {"pid": backend_pid},
+                        )
+                    ).scalar_one()
+                    if blocked:
+                        return
+                await asyncio.sleep(0.01)
+            pytest.fail(f"Expected backend pid {backend_pid} to block on PostgreSQL row lock.")
+
+        # Prepare dedicated draft timetables for deterministic locking proofs (via campusos_app)
+        async with _auth_client(
+            app, session_token="sess-tt-reg", csrf_token="csrf-tt-reg"
+        ) as reg_c:
+            race_year = uuid.uuid4()
+            race_term = uuid.uuid4()
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                await sa.execute(
+                    text(
+                        "INSERT INTO academic_years "
+                        "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                        "(:y, :t, '2031-2032', 'AY31', '2031-07-01', '2032-06-30', 'draft')"
+                    ),
+                    {"y": race_year, "t": tenant_alpha},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO academic_terms "
+                        "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                        "status) VALUES "
+                        "(:tm, :t, :y, 'Fall 2031', 'FALL31', '2031-08-01', '2031-12-15', 'draft')"
+                    ),
+                    {"tm": race_term, "t": tenant_alpha, "y": race_year},
+                )
+
+            async def _mk_draft_tt(name: str, dept: UUID, ver: int) -> tuple[UUID, UUID]:
+                tt_uid = uuid.uuid4()
+                sess_uid = uuid.uuid4()
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+                ) as sa:
+                    await sa.execute(
+                        text(
+                            "INSERT INTO timetables "
+                            "(id, tenant_id, academic_year_id, academic_term_id, department_id, "
+                            "version_number, name, status, timezone, effective_start_date, "
+                            "effective_end_date) VALUES "
+                            "(:tt, :t, :y, :tm, :d, :ver, :nm, 'draft', 'Asia/Kolkata', "
+                            "'2031-08-01', '2031-12-15')"
+                        ),
+                        {
+                            "tt": tt_uid,
+                            "t": tenant_alpha,
+                            "y": race_year,
+                            "tm": race_term,
+                            "d": dept,
+                            "ver": ver,
+                            "nm": name,
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO timetable_sessions "
+                            "(id, tenant_id, timetable_id, course_offering_id, course_section_id, "
+                            "room_id, day_of_week, start_time, end_time, effective_start_date, "
+                            "effective_end_date, session_type) VALUES "
+                            "(:sid, :t, :tt, :off, :sec, :rm, 'thursday', '09:00:00', '10:00:00', "
+                            "'2031-08-01', '2031-12-15', 'lecture')"
+                        ),
+                        {
+                            "sid": sess_uid,
+                            "t": tenant_alpha,
+                            "tt": tt_uid,
+                            "off": off_cs1,
+                            "sec": sec_cs1_a,
+                            "rm": UUID(room_cs_1),
+                        },
+                    )
+                return tt_uid, sess_uid
+
+            tt_race_ins, _ = await _mk_draft_tt("Race Insert TT", dept_cs, 1)
+            tt_race_upd, s_race_upd = await _mk_draft_tt("Race Update TT", dept_me, 2)
+            tt_race_del, s_race_del = await _mk_draft_tt("Race Delete TT", dept_cs, 3)
+            tt_draft_a, s_draft_a = await _mk_draft_tt("Draft A", dept_cs, 4)
+            tt_draft_b, s_draft_b = await _mk_draft_tt("Draft B", dept_me, 5)
+            del reg_c  # used only for tenant context reminder; raw SQL below uses app_db
+
+            async def _begin_tenant_tx():
+                stack = AsyncExitStack()
+                sess = await stack.enter_async_context(
+                    app_db.tenant_session(
+                        TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+                    )
+                )
+                pid = (await sess.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                return stack, sess, int(pid)
+
+            # Race 1a: Pub locks 'published' -> INSERT blocks -> pub commits -> INSERT rejected
+            st_pub, c_pub, _ = await _begin_tenant_tx()
+            st_ins, c_ins, pid_ins = await _begin_tenant_tx()
+            ins_sid = uuid.uuid4()
+            try:
+                await c_pub.execute(
+                    text(
+                        "UPDATE timetables SET status = 'published', published_at = now() "
+                        "WHERE id = :tid"
+                    ),
+                    {"tid": tt_race_ins},
+                )
+                ins_task = asyncio.create_task(
+                    c_ins.execute(
+                        text(
+                            "INSERT INTO timetable_sessions "
+                            "(id, tenant_id, timetable_id, course_offering_id, course_section_id, "
+                            "room_id, day_of_week, start_time, end_time, effective_start_date, "
+                            "effective_end_date, session_type) VALUES "
+                            "(:sid, :t, :tt, :off, :sec, :rm, 'friday', '09:00:00', '10:00:00', "
+                            "'2031-08-01', '2031-12-15', 'lecture')"
+                        ),
+                        {
+                            "sid": ins_sid,
+                            "t": tenant_alpha,
+                            "tt": tt_race_ins,
+                            "off": off_cs2,
+                            "sec": sec_cs2_a,
+                            "rm": UUID(room_shared),
+                        },
+                    )
+                )
+                await _wait_for_pg_lock(pid_ins)
+                await c_pub.commit()
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await ins_task
+                await c_ins.rollback()
+            finally:
+                await st_pub.aclose()
+                await st_ins.aclose()
+
+            # Race 1b: INSERT locks parent -> pub blocks -> INSERT commits -> pub sees new session
+            st_s1, c_sess_first, _ = await _begin_tenant_tx()
+            st_p2, c_pub_second, pid_pub2 = await _begin_tenant_tx()
+            try:
+                await c_sess_first.execute(
+                    text(
+                        "INSERT INTO timetable_sessions "
+                        "(id, tenant_id, timetable_id, course_offering_id, course_section_id, "
+                        "room_id, day_of_week, start_time, end_time, effective_start_date, "
+                        "effective_end_date, session_type) VALUES "
+                        "(:sid, :t, :tt, :off, :sec, :rm, 'friday', '11:00:00', '12:00:00', "
+                        "'2031-08-01', '2031-12-15', 'lecture')"
+                    ),
+                    {
+                        "sid": uuid.uuid4(),
+                        "t": tenant_alpha,
+                        "tt": tt_draft_a,
+                        "off": off_cs2,
+                        "sec": sec_cs2_a,
+                        "rm": UUID(room_shared),
+                    },
+                )
+                pub_wait_task = asyncio.create_task(
+                    c_pub_second.execute(
+                        text("SELECT status FROM timetables WHERE id = :tid FOR UPDATE"),
+                        {"tid": tt_draft_a},
+                    )
+                )
+                await _wait_for_pg_lock(pid_pub2)
+                await c_sess_first.commit()
+                res_row = (await pub_wait_task).one()
+                assert res_row[0] == "draft"
+                cnt_after = (
+                    await c_pub_second.execute(
+                        text("SELECT count(*) FROM timetable_sessions WHERE timetable_id = :tid"),
+                        {"tid": tt_draft_a},
+                    )
+                ).scalar_one()
+                assert cnt_after == 2
+                await c_pub_second.rollback()
+            finally:
+                await st_s1.aclose()
+                await st_p2.aclose()
+
+            # Race 2: Pub locks 'published' -> UPDATE blocks -> pub commits -> UPDATE rejected
+            st_pub, c_pub, _ = await _begin_tenant_tx()
+            st_upd, c_upd, pid_upd = await _begin_tenant_tx()
+            try:
+                await c_pub.execute(
+                    text(
+                        "UPDATE timetables SET status = 'published', published_at = now() "
+                        "WHERE id = :tid"
+                    ),
+                    {"tid": tt_race_upd},
+                )
+                upd_task = asyncio.create_task(
+                    c_upd.execute(
+                        text(
+                            "UPDATE timetable_sessions SET start_time = '14:00:00', "
+                            "end_time = '15:00:00' WHERE id = :sid"
+                        ),
+                        {"sid": s_race_upd},
+                    )
+                )
+                await _wait_for_pg_lock(pid_upd)
+                await c_pub.commit()
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await upd_task
+                await c_upd.rollback()
+            finally:
+                await st_pub.aclose()
+                await st_upd.aclose()
+
+            # Race 3: Pub locks 'published' -> DELETE blocks -> pub commits -> DELETE rejected
+            st_pub, c_pub, _ = await _begin_tenant_tx()
+            st_del, c_del, pid_del = await _begin_tenant_tx()
+            try:
+                await c_pub.execute(
+                    text(
+                        "UPDATE timetables SET status = 'published', published_at = now() "
+                        "WHERE id = :tid"
+                    ),
+                    {"tid": tt_race_del},
+                )
+                del_task = asyncio.create_task(
+                    c_del.execute(
+                        text("DELETE FROM timetable_sessions WHERE id = :sid"),
+                        {"sid": s_race_del},
+                    )
+                )
+                await _wait_for_pg_lock(pid_del)
+                await c_pub.commit()
+                with pytest.raises(DBAPIError, match="TIMETABLE_PUBLISHED_IMMUTABLE"):
+                    await del_task
+                await c_del.rollback()
+            finally:
+                await st_pub.aclose()
+                await st_del.aclose()
+
+            # Verify none of the aborted post-publish writes took effect
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                assert (
+                    await sa.execute(
+                        text("SELECT count(*) FROM timetable_sessions WHERE id = :sid"),
+                        {"sid": ins_sid},
+                    )
+                ).scalar_one() == 0
+                assert (
+                    str(
+                        (
+                            await sa.execute(
+                                text("SELECT start_time FROM timetable_sessions WHERE id = :sid"),
+                                {"sid": s_race_upd},
+                            )
+                        ).scalar_one()
+                    )
+                    == "09:00:00"
+                )
+                assert (
+                    await sa.execute(
+                        text("SELECT count(*) FROM timetable_sessions WHERE id = :sid"),
+                        {"sid": s_race_del},
+                    )
+                ).scalar_one() == 1
+
+            # Race 4: Two concurrent draft session operations on the SAME parent serialize safely
+            st_d1, c_d1, _ = await _begin_tenant_tx()
+            st_d2, c_d2, pid_d2 = await _begin_tenant_tx()
+            d2_new_sid = uuid.uuid4()
+            try:
+                await c_d1.execute(
+                    text(
+                        "UPDATE timetable_sessions SET start_time = '10:00:00', "
+                        "end_time = '11:00:00' WHERE id = :sid"
+                    ),
+                    {"sid": s_draft_a},
+                )
+                d2_task = asyncio.create_task(
+                    c_d2.execute(
+                        text(
+                            "INSERT INTO timetable_sessions "
+                            "(id, tenant_id, timetable_id, course_offering_id, course_section_id, "
+                            "room_id, day_of_week, start_time, end_time, effective_start_date, "
+                            "effective_end_date, session_type) VALUES "
+                            "(:sid, :t, :tt, :off, :sec, :rm, 'saturday', '09:00:00', '10:00:00', "
+                            "'2031-08-01', '2031-12-15', 'lecture')"
+                        ),
+                        {
+                            "sid": d2_new_sid,
+                            "t": tenant_alpha,
+                            "tt": tt_draft_a,
+                            "off": off_cs1,
+                            "sec": sec_cs1_a,
+                            "rm": UUID(room_cs_1),
+                        },
+                    )
+                )
+                await _wait_for_pg_lock(pid_d2)
+                await c_d1.commit()
+                await d2_task
+                await c_d2.commit()
+            finally:
+                await st_d1.aclose()
+                await st_d2.aclose()
+
+            # Race 5: Concurrent bidirectional session moves (Draft A <-> Draft B)
+            # serialize cleanly via canonical UUID ascending lock order
+            st_m1, c_m1, _ = await _begin_tenant_tx()
+            st_m2, c_m2, pid_m2 = await _begin_tenant_tx()
+            try:
+                await c_m1.execute(
+                    text("UPDATE timetable_sessions SET timetable_id = :dest WHERE id = :sid"),
+                    {"dest": tt_draft_b, "sid": s_draft_a},
+                )
+                m2_task = asyncio.create_task(
+                    c_m2.execute(
+                        text("UPDATE timetable_sessions SET timetable_id = :dest WHERE id = :sid"),
+                        {"dest": tt_draft_a, "sid": s_draft_b},
+                    )
+                )
+                await _wait_for_pg_lock(pid_m2)
+                await c_m1.commit()
+                await m2_task
+                await c_m2.commit()
+            finally:
+                await st_m1.aclose()
+                await st_m2.aclose()
+
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
+            ) as sa:
+                assert (
+                    await sa.execute(
+                        text("SELECT timetable_id FROM timetable_sessions WHERE id = :sid"),
+                        {"sid": s_draft_a},
+                    )
+                ).scalar_one() == tt_draft_b
+                assert (
+                    await sa.execute(
+                        text("SELECT timetable_id FROM timetable_sessions WHERE id = :sid"),
+                        {"sid": s_draft_b},
+                    )
+                ).scalar_one() == tt_draft_a
 
         async with app_db.tenant_session(
             TenantContext(tenant_id=tenant_alpha, tenant_slug="alpha-u", source="test")
@@ -1051,8 +1414,8 @@ async def test_timetables_rls_fks_conflicts_immutability_versioning_and_concurre
                 "academic.timetable.version_created",
             }.issubset(actions)
 
-        # 8. Verify 0011 -> 0010 downgrade & re-upgrade round-trip
-        _run_alembic(migration_url, "downgrade", "20261225_0010")
+        # 8. Verify 0012 -> 0011 -> 0012 (head) downgrade & re-upgrade round-trip
+        _run_alembic(migration_url, "downgrade", "20261226_0011")
         _run_alembic(migration_url, "upgrade", "head")
     finally:
         await app_db.dispose()

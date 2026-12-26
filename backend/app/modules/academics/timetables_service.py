@@ -94,17 +94,32 @@ def _clean_code(value: str) -> str:
     return value.strip().upper()
 
 
-def _extract_pg_detail(exc: DBAPIError) -> tuple[str, str]:
+def _extract_pg_detail(exc: DBAPIError) -> tuple[str, str, str]:
     cause = getattr(exc.orig, "__cause__", None)
     constraint = getattr(cause, "constraint_name", None) or getattr(
         exc.orig, "constraint_name", None
     )
+    sqlstate = getattr(cause, "sqlstate", None) or getattr(exc.orig, "sqlstate", None)
     msg = str(exc.orig or exc)
-    return (constraint if isinstance(constraint, str) else ""), msg
+    return (
+        (constraint if isinstance(constraint, str) else ""),
+        (sqlstate if isinstance(sqlstate, str) else ""),
+        msg,
+    )
 
 
 def _raise_timetable_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
-    constraint, msg = _extract_pg_detail(exc)
+    constraint, sqlstate, msg = _extract_pg_detail(exc)
+    if sqlstate in {"40P01", "40001"}:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="TIMETABLE_CONCURRENCY_CONFLICT",
+            title="Concurrent Timetable Modification",
+            detail=(
+                "A concurrent timetable lock or lifecycle change aborted this operation; "
+                "reload and retry."
+            ),
+        ) from exc
     if "uq_academic_rooms_tenant_code" in constraint:
         raise CampusOSError(
             status_code=status.HTTP_409_CONFLICT,

@@ -35,6 +35,8 @@ ConflictType = Literal[
     "ROOM_CAPACITY_EXCEEDED",
     "ROOM_CAPACITY_WARNING",
     "ROOM_INACTIVE",
+    "DST_NONEXISTENT_TIME",
+    "DST_AMBIGUOUS_TIME",
 ]
 ConflictSeverity = Literal["blocking", "warning"]
 

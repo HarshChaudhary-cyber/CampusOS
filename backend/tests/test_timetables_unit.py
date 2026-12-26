@@ -568,3 +568,253 @@ def test_timezone_resolution_and_safe_fallback_behavior(monkeypatch: pytest.Monk
         resolve_iana_tzinfo("Europe/London")
     with pytest.raises(ValueError, match="Invalid IANA timezone"):
         resolve_iana_tzinfo("America/New_York")
+
+
+def test_extreme_timezone_utc_plus_14_vs_utc_minus_12_and_weekday_window() -> None:
+    """
+    Verify mathematical completeness across Earth's maximum offset spread (+14h vs -12h = 26h):
+    - Session A: Pacific/Kiritimati (+14:00) Wednesday 00:00-02:00 == Tuesday 10:00-12:00 UTC.
+    - Session B: Etc/GMT+12 (-12:00) Monday 22:00-23:59 == Tuesday 10:00-11:59 UTC.
+    Even though A is 'wednesday' and B is 'monday' (2 weekdays apart), they collide in UTC!
+    """
+    # Multi-week overlapping ranges (k = -2 and k = +2)
+    ov_kw, s_kw, e_kw = sessions_temporally_overlap(
+        day_a="wednesday",
+        start_a=time(0, 0),
+        end_a=time(2, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 14),
+        tz_a="Pacific/Kiritimati",
+        day_b="monday",
+        start_b=time(22, 0),
+        end_b=time(23, 59),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 14),
+        tz_b="Etc/GMT+12",
+    )
+    assert ov_kw is True
+    assert (s_kw, e_kw) == (time(0, 0), time(1, 59))
+
+    # Reverse direction (primary = Etc/GMT+12 Monday vs Pacific/Kiritimati Wednesday)
+    ov_rev, s_rev, e_rev = sessions_temporally_overlap(
+        day_a="monday",
+        start_a=time(22, 0),
+        end_a=time(23, 59),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 14),
+        tz_a="Etc/GMT+12",
+        day_b="wednesday",
+        start_b=time(0, 0),
+        end_b=time(2, 0),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 14),
+        tz_b="Pacific/Kiritimati",
+    )
+    assert ov_rev is True
+    assert (s_rev, e_rev) == (time(22, 0), time(23, 59))
+
+    # Single-day schedules whose local dates differ (Wed 2029-10-03 vs Mon 2029-10-01)
+    # still collide identically at Tuesday 2029-10-02 10:00-11:59 UTC!
+    ov_single, _, _ = sessions_temporally_overlap(
+        day_a="wednesday",
+        start_a=time(0, 0),
+        end_a=time(2, 0),
+        eff_start_a=date(2029, 10, 3),
+        eff_end_a=date(2029, 10, 3),
+        tz_a="Pacific/Kiritimati",
+        day_b="monday",
+        start_b=time(22, 0),
+        end_b=time(23, 59),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 1),
+        tz_b="Etc/GMT+12",
+    )
+    assert ov_single is True
+
+    # Half-open boundary at the exact UTC transition instant (11:30Z vs 11:30Z -> NO overlap):
+    #   Etc/GMT+12 Mon 22:00-23:30 == Tue 10:00-11:30 UTC
+    #   Pacific/Kiritimati Wed 01:30-03:00 == Tue 11:30-13:00 UTC
+    ov_adj, _, _ = sessions_temporally_overlap(
+        day_a="wednesday",
+        start_a=time(1, 30),
+        end_a=time(3, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 14),
+        tz_a="Pacific/Kiritimati",
+        day_b="monday",
+        start_b=time(22, 0),
+        end_b=time(23, 30),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 14),
+        tz_b="Etc/GMT+12",
+    )
+    assert ov_adj is False
+
+    # 3 local weekdays apart (Monday vs Thursday) cannot overlap even at UTC+14 vs UTC-12
+    #   Etc/GMT+12 Mon 23:00-23:59 == Tue 11:00-11:59 UTC
+    #   Pacific/Kiritimati Thu 00:00-02:00 == Wed 10:00-12:00 UTC
+    ov_3d, _, _ = sessions_temporally_overlap(
+        day_a="thursday",
+        start_a=time(0, 0),
+        end_a=time(2, 0),
+        eff_start_a=date(2029, 10, 1),
+        eff_end_a=date(2029, 10, 14),
+        tz_a="Pacific/Kiritimati",
+        day_b="monday",
+        start_b=time(23, 0),
+        end_b=time(23, 59),
+        eff_start_b=date(2029, 10, 1),
+        eff_end_b=date(2029, 10, 14),
+        tz_b="Etc/GMT+12",
+    )
+    assert ov_3d is False
+
+    # Full evaluate_sessions_conflicts integration (|k|=2, room & faculty conflict, no PII)
+    shared_rm = uuid4()
+    s_kiri = _snap(
+        course_code="KIRI101",
+        room_id=shared_rm,
+        day="wednesday",
+        start=time(0, 0),
+        end=time(2, 0),
+        eff_start=date(2029, 10, 1),
+        eff_end=date(2029, 10, 14),
+        tz="Pacific/Kiritimati",
+    )
+    s_baker = _snap(
+        course_code="BAKER101",
+        room_id=shared_rm,
+        day="monday",
+        start=time(22, 0),
+        end=time(23, 59),
+        eff_start=date(2029, 10, 1),
+        eff_end=date(2029, 10, 14),
+        tz="Etc/GMT+12",
+    )
+    extreme_conflicts = evaluate_sessions_conflicts(
+        primary_sessions=[s_kiri],
+        comparison_sessions=[s_baker],
+        students_by_section={},
+    )
+    assert [c.conflict_type for c in extreme_conflicts] == ["ROOM_CONFLICT"]
+    assert (extreme_conflicts[0].start_time, extreme_conflicts[0].end_time) == (
+        time(0, 0),
+        time(1, 59),
+    )
+
+
+def test_dst_ambiguous_and_nonexistent_local_time_policy() -> None:
+    """
+    Verify fail-closed detection & clear validation results for ambiguous (fall-back)
+    and nonexistent (spring-forward) DST transition hours while keeping boundary slots valid.
+    """
+    # 1. Spring-forward gap: Europe/London Sunday 2029-03-25 skips 01:00 -> 02:00
+    gap_sess = _snap(
+        course_code="UK101",
+        day="sunday",
+        start=time(1, 15),
+        end=time(1, 45),
+        eff_start=date(2029, 3, 1),
+        eff_end=date(2029, 4, 30),
+        tz="Europe/London",
+    )
+    gap_conflicts = evaluate_sessions_conflicts(
+        primary_sessions=[gap_sess],
+        comparison_sessions=[],
+        students_by_section={},
+    )
+    assert any(
+        c.conflict_type == "DST_NONEXISTENT_TIME"
+        and c.severity == "blocking"
+        and "2029-03-25" in c.explanation
+        for c in gap_conflicts
+    )
+
+    # America/New_York spring-forward Sunday 2030-03-10 skips 02:00 -> 03:00
+    ny_gap = _snap(
+        course_code="US201",
+        day="sunday",
+        start=time(2, 0),
+        end=time(3, 0),
+        eff_start=date(2030, 3, 1),
+        eff_end=date(2030, 3, 31),
+        tz="America/New_York",
+    )
+    ny_conflicts = evaluate_sessions_conflicts(
+        primary_sessions=[ny_gap],
+        comparison_sessions=[],
+        students_by_section={},
+    )
+    assert any(
+        c.conflict_type == "DST_NONEXISTENT_TIME"
+        and c.severity == "blocking"
+        and "2030-03-10" in c.explanation
+        for c in ny_conflicts
+    )
+
+    # 2. Fall-back repeated hour: Europe/London Sunday 2029-10-28 repeats 01:00-02:00
+    ambig_sess = _snap(
+        course_code="UK102",
+        day="sunday",
+        start=time(1, 15),
+        end=time(1, 45),
+        eff_start=date(2029, 10, 1),
+        eff_end=date(2029, 11, 30),
+        tz="Europe/London",
+    )
+    ambig_conflicts = evaluate_sessions_conflicts(
+        primary_sessions=[ambig_sess],
+        comparison_sessions=[],
+        students_by_section={},
+    )
+    assert any(
+        c.conflict_type == "DST_AMBIGUOUS_TIME"
+        and c.severity == "blocking"
+        and "2029-10-28" in c.explanation
+        for c in ambig_conflicts
+    )
+
+    # Ambiguous fall-back fold envelope conservatively detects UTC 01:15-01:45 (fold=1) overlap
+    ov_fold, _, _ = sessions_temporally_overlap(
+        day_a="sunday",
+        start_a=time(1, 15),
+        end_a=time(1, 45),
+        eff_start_a=date(2029, 10, 28),
+        eff_end_a=date(2029, 10, 28),
+        tz_a="Europe/London",
+        day_b="sunday",
+        start_b=time(1, 15),
+        end_b=time(1, 45),
+        eff_start_b=date(2029, 10, 28),
+        eff_end_b=date(2029, 10, 28),
+        tz_b="UTC",
+    )
+    assert ov_fold is True
+
+    # 3. Clean half-open boundaries directly adjacent to transitions remain valid (0 conflicts)
+    clean_before = _snap(
+        course_code="UK103",
+        day="sunday",
+        start=time(0, 0),
+        end=time(1, 0),
+        eff_start=date(2029, 3, 1),
+        eff_end=date(2029, 11, 30),
+        tz="Europe/London",
+    )
+    clean_daytime = _snap(
+        course_code="UK104",
+        day="monday",
+        start=time(9, 0),
+        end=time(10, 0),
+        eff_start=date(2029, 3, 1),
+        eff_end=date(2029, 11, 30),
+        tz="Europe/London",
+    )
+    assert (
+        evaluate_sessions_conflicts(
+            primary_sessions=[clean_before, clean_daytime],
+            comparison_sessions=[],
+            students_by_section={},
+        )
+        == []
+    )
