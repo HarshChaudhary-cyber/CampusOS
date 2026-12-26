@@ -33,6 +33,12 @@ class AttendanceSession(Base, TimestampMixin):
         UniqueConstraint("tenant_id", "id", name="uq_att_sessions_tenant_id_id"),
         UniqueConstraint(
             "tenant_id",
+            "course_section_id",
+            "id",
+            name="uq_att_sessions_tenant_section_id",
+        ),
+        UniqueConstraint(
+            "tenant_id",
             "timetable_session_id",
             "occurrence_date",
             name="uq_att_sessions_tenant_tt_occ_date",
@@ -65,6 +71,24 @@ class AttendanceSession(Base, TimestampMixin):
             ["tenant_id", "timetable_session_id"],
             ["timetable_sessions.tenant_id", "timetable_sessions.id"],
             name="fk_att_sessions_tenant_tt_session",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            [
+                "tenant_id",
+                "timetable_id",
+                "course_offering_id",
+                "course_section_id",
+                "timetable_session_id",
+            ],
+            [
+                "timetable_sessions.tenant_id",
+                "timetable_sessions.timetable_id",
+                "timetable_sessions.course_offering_id",
+                "timetable_sessions.course_section_id",
+                "timetable_sessions.id",
+            ],
+            name="fk_att_sessions_tenant_tt_ctx",
             ondelete="RESTRICT",
         ),
         ForeignKeyConstraint(
@@ -191,12 +215,29 @@ class AttendanceRecord(Base, TimestampMixin):
             "tenant_id",
             "attendance_session_id",
             "student_id",
+            "id",
+            name="uq_att_records_tenant_sess_stu_id",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "attendance_session_id",
+            "student_id",
             name="uq_att_records_session_student",
         ),
         ForeignKeyConstraint(
             ["tenant_id", "attendance_session_id"],
             ["attendance_sessions.tenant_id", "attendance_sessions.id"],
             name="fk_att_records_tenant_session",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "course_section_id", "attendance_session_id"],
+            [
+                "attendance_sessions.tenant_id",
+                "attendance_sessions.course_section_id",
+                "attendance_sessions.id",
+            ],
+            name="fk_att_records_tenant_session_section",
             ondelete="RESTRICT",
         ),
         ForeignKeyConstraint(
@@ -211,11 +252,28 @@ class AttendanceRecord(Base, TimestampMixin):
             name="fk_att_records_tenant_registration",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "course_section_id", "student_id", "course_registration_id"],
+            [
+                "course_registrations.tenant_id",
+                "course_registrations.section_id",
+                "course_registrations.student_id",
+                "course_registrations.id",
+            ],
+            name="fk_att_records_tenant_reg_sec_student",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint(
             "status IN ('present', 'absent', 'late', 'excused')",
             name="ck_att_records_status_valid",
         ),
         Index("ix_att_records_tenant_student", "tenant_id", "student_id"),
+        Index(
+            "ix_att_records_tenant_section_student",
+            "tenant_id",
+            "course_section_id",
+            "student_id",
+        ),
         Index(
             "ix_att_records_tenant_session_status",
             "tenant_id",
@@ -231,6 +289,7 @@ class AttendanceRecord(Base, TimestampMixin):
         nullable=False,
     )
     attendance_session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    course_section_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     student_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     course_registration_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -289,6 +348,21 @@ class AttendanceAuditEvent(Base):
             ["students.tenant_id", "students.id"],
             name="fk_att_audit_tenant_student",
             ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "attendance_session_id", "student_id", "attendance_record_id"],
+            [
+                "attendance_records.tenant_id",
+                "attendance_records.attendance_session_id",
+                "attendance_records.student_id",
+                "attendance_records.id",
+            ],
+            name="fk_att_audit_tenant_record_ctx",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "attendance_record_id IS NULL OR student_id IS NOT NULL",
+            name="ck_att_audit_record_requires_student",
         ),
         CheckConstraint(
             "action IN ('session_opened', 'records_marked', 'session_submitted', "

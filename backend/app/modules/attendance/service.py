@@ -1735,6 +1735,7 @@ class AttendanceManagementService:
                         AttendanceRecord(
                             tenant_id=tenant_ctx.tenant_id,
                             attendance_session_id=att_session.id,
+                            course_section_id=att_session.course_section_id,
                             student_id=item.student_id,
                             course_registration_id=reg_map[item.student_id],
                             status=item.status,
@@ -2242,6 +2243,7 @@ class AttendanceManagementService:
                     rec = AttendanceRecord(
                         tenant_id=tenant_ctx.tenant_id,
                         attendance_session_id=att_session.id,
+                        course_section_id=att_session.course_section_id,
                         student_id=item.student_id,
                         course_registration_id=reg_map[item.student_id],
                         status=item.status,

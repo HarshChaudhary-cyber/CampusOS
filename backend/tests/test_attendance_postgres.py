@@ -62,6 +62,12 @@ def _extract_pg_sqlstate(exc: DBAPIError) -> str | None:
     return getattr(cause, "sqlstate", None) or getattr(orig, "sqlstate", None)
 
 
+def _extract_pg_constraint(exc: DBAPIError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    cause = getattr(orig, "__cause__", None)
+    return getattr(cause, "constraint_name", None) or getattr(orig, "constraint_name", None)
+
+
 async def _bootstrap_session(
     mig_db: DatabaseManager,
     *,
@@ -897,14 +903,15 @@ async def test_attendance_rls_grants_lifecycle_faculty_isolation_and_concurrency
                     await sql_b.execute(
                         text(
                             "INSERT INTO attendance_records "
-                            "(id, tenant_id, attendance_session_id, student_id, "
-                            "course_registration_id, status, marked_at) VALUES "
-                            "(:id, :tb, :sid, :st, :reg, 'present', now())"
+                            "(id, tenant_id, attendance_session_id, course_section_id, "
+                            "student_id, course_registration_id, status, marked_at) VALUES "
+                            "(:id, :tb, :sid, :sec, :st, :reg, 'present', now())"
                         ),
                         {
                             "id": uuid.uuid4(),
                             "tb": tenant_b,
                             "sid": UUID(sess_id),
+                            "sec": sec_301a,
                             "st": stu_1_id,
                             "reg": reg_1_id,
                         },
@@ -1033,14 +1040,15 @@ async def test_attendance_rls_grants_lifecycle_faculty_isolation_and_concurrency
                             await tx2.execute(
                                 text(
                                     "INSERT INTO attendance_records "
-                                    "(id, tenant_id, attendance_session_id, student_id, "
-                                    "course_registration_id, status, marked_at) VALUES "
-                                    "(:id, :t, :sid, :st, :reg, 'present', now())"
+                                    "(id, tenant_id, attendance_session_id, course_section_id, "
+                                    "student_id, course_registration_id, status, marked_at) VALUES "
+                                    "(:id, :t, :sid, :sec, :st, :reg, 'present', now())"
                                 ),
                                 {
                                     "id": uuid.uuid4(),
                                     "t": tenant_a,
                                     "sid": UUID(sess2_id),
+                                    "sec": sec_301a,
                                     "st": stu_1_id,
                                     "reg": reg_1_id,
                                 },
@@ -1056,7 +1064,20 @@ async def test_attendance_rls_grants_lifecycle_faculty_isolation_and_concurrency
                 assert race_err is not None
                 assert "ATTENDANCE_SESSION_LOCKED" in str(race_err)
 
-        # 8. Alembic 0013 -> 0012 -> head roundtrip on disposable campusos_test
+        # 8. Alembic 0014 -> 0013 -> 0012 -> head roundtrip on disposable campusos_test
+        _run_alembic(migration_url, "downgrade", "20261226_0013")
+        async with mig_db.unscoped_session() as s:
+            col_gone = (
+                await s.execute(
+                    text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = 'attendance_records' "
+                        "AND column_name = 'course_section_id'"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert col_gone is None
+
         _run_alembic(migration_url, "downgrade", "20261226_0012")
         async with mig_db.unscoped_session() as s:
             for tbl in ATTENDANCE_TABLES:
@@ -1072,6 +1093,733 @@ async def test_attendance_rls_grants_lifecycle_faculty_isolation_and_concurrency
                     await s.execute(text("SELECT to_regclass(:t)"), {"t": f"public.{tbl}"})
                 ).scalar_one()
                 assert reg == tbl
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()
+
+
+async def test_attendance_relational_integrity_constraints_postgres() -> None:
+    """
+    CAMPUSOS-014R: Direct SQL verification via runtime `campusos_app` role proving
+    PostgreSQL enforces cross-entity consistency (Composite FKs, Check, and Triggers).
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=2,
+            DB_MAX_OVERFLOW=0,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "TRUNCATE TABLE attendance_audit_events, attendance_records, "
+                    "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
+                    "course_registrations, course_sections, course_offerings, "
+                    "student_academic_associations, students, student_number_counters, "
+                    "application_status_history, applications, applicants, "
+                    "admission_cycle_programs, admission_cycles, program_curricula, courses, "
+                    "programs, academic_terms, academic_years, authz_audit_events, "
+                    "membership_role_assignments, membership_invitations, "
+                    "institutional_memberships, departments, platform_role_assignments, "
+                    "auth_audit_events, user_sessions, user_credentials, users, "
+                    "tenant_settings, tenant_profiles, tenants CASCADE;"
+                )
+            )
+
+            tenant_a = uuid.uuid4()
+            tenant_b = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Alpha University', 'alpha-rel', 'IN', 'active'), "
+                    "(:tb, 'Beta University', 'beta-rel', 'IN', 'active')"
+                ),
+                {"ta": tenant_a, "tb": tenant_b},
+            )
+
+        dept_cs = uuid.uuid4()
+        dept_b = uuid.uuid4()
+        year_a = uuid.uuid4()
+        term_a = uuid.uuid4()
+        prog_a = uuid.uuid4()
+        c_301 = uuid.uuid4()
+        c_302 = uuid.uuid4()
+        off_301 = uuid.uuid4()
+        off_302 = uuid.uuid4()
+        sec_301 = uuid.uuid4()
+        sec_302 = uuid.uuid4()
+        rm_a = uuid.uuid4()
+        tt_a = uuid.uuid4()
+        tt_other = uuid.uuid4()
+        tts_301 = uuid.uuid4()
+        tts_302 = uuid.uuid4()
+        stu_a = uuid.uuid4()
+        stu_b = uuid.uuid4()
+        reg_a_301 = uuid.uuid4()
+        reg_b_301 = uuid.uuid4()
+        reg_b_302 = uuid.uuid4()
+        att_sess_301 = uuid.uuid4()
+        att_sess_302 = uuid.uuid4()
+        rec_a_301 = uuid.uuid4()
+
+        year_b = uuid.uuid4()
+        term_b = uuid.uuid4()
+        prog_b = uuid.uuid4()
+        c_b = uuid.uuid4()
+        off_b = uuid.uuid4()
+        sec_b = uuid.uuid4()
+        stu_beta = uuid.uuid4()
+        reg_beta = uuid.uuid4()
+
+        sd = date(2029, 8, 1)
+        ed = date(2029, 12, 20)
+        mon = _next_weekday(sd, 0)
+        tue = mon + timedelta(days=1)
+
+        # Populate Tenant A via app_db (campusos_app)
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="alpha-rel", source="rel-seed-a")
+        ) as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:d, :t, 'CS', 'Computer Science', 'active')"
+                ),
+                {"d": dept_cs, "t": tenant_a},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:y, :t, '2029-2030', 'AY29', :sd, :ed, 'active')"
+                ),
+                {"y": year_a, "t": tenant_a, "sd": sd, "ed": ed},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES (:tm, :t, :y, 'Monsoon 2029', 'MON29', :sd, :ed, 'active')"
+                ),
+                {"tm": term_a, "t": tenant_a, "y": year_a, "sd": sd, "ed": ed},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO programs (id, tenant_id, department_id, name, code, "
+                    "degree_type, duration_semesters, status) VALUES "
+                    "(:p, :t, :d, 'B.Tech CS', 'BTCS', 'undergraduate', 8, 'active')"
+                ),
+                {"p": prog_a, "t": tenant_a, "d": dept_cs},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO courses (id, tenant_id, department_id, code, title, credits, "
+                    "course_type, status) VALUES "
+                    "(:c1, :t, :d, 'CS301', 'Algorithms', 4, 'core', 'active'), "
+                    "(:c2, :t, :d, 'CS302', 'Systems', 4, 'core', 'active')"
+                ),
+                {"c1": c_301, "c2": c_302, "t": tenant_a, "d": dept_cs},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO course_offerings (id, tenant_id, department_id, course_id, "
+                    "academic_year_id, academic_term_id, program_id, status) VALUES "
+                    "(:o1, :t, :d, :c1, :y, :tm, :p, 'open'), "
+                    "(:o2, :t, :d, :c2, :y, :tm, :p, 'open')"
+                ),
+                {
+                    "o1": off_301,
+                    "o2": off_302,
+                    "t": tenant_a,
+                    "d": dept_cs,
+                    "c1": c_301,
+                    "c2": c_302,
+                    "y": year_a,
+                    "tm": term_a,
+                    "p": prog_a,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO course_sections (id, tenant_id, offering_id, section_code, "
+                    "section_name, max_capacity, current_enrollment, status) VALUES "
+                    "(:s1, :t, :o1, 'SEC-A', 'Section A', 60, 2, 'open'), "
+                    "(:s2, :t, :o2, 'SEC-B', 'Section B', 60, 1, 'open')"
+                ),
+                {"s1": sec_301, "s2": sec_302, "t": tenant_a, "o1": off_301, "o2": off_302},
+            )
+
+            cyc = uuid.uuid4()
+            await conn.execute(
+                text(
+                    "INSERT INTO admission_cycles (id, tenant_id, academic_year_id, name, code, "
+                    "start_date, end_date, application_open_date, application_close_date, "
+                    "status, form_schema, application_seq) VALUES "
+                    "(:cy, :t, :y, 'C29', 'CY29', :sd, :ed, :sd, :ed, 'open', "
+                    "'{\"fields\": []}'::jsonb, 10)"
+                ),
+                {"cy": cyc, "t": tenant_a, "y": year_a, "sd": sd, "ed": ed},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) VALUES "
+                    "(:id, :t, :cy, :p, 100)"
+                ),
+                {"id": uuid.uuid4(), "t": tenant_a, "cy": cyc, "p": prog_a},
+            )
+
+            for idx, (st_id, num, fname, em) in enumerate(
+                [
+                    (stu_a, "STU-2029-100001", "Student A", "sa@alpha.edu"),
+                    (stu_b, "STU-2029-100002", "Student B", "sb@alpha.edu"),
+                ],
+                start=1,
+            ):
+                ap = uuid.uuid4()
+                app_id = uuid.uuid4()
+                await conn.execute(
+                    text(
+                        "INSERT INTO applicants (id, tenant_id, full_name, normalized_email, "
+                        "status) VALUES (:id, :t, :fn, :em, 'active')"
+                    ),
+                    {"id": ap, "t": tenant_a, "fn": fname, "em": em},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO applications (id, tenant_id, cycle_id, applicant_id, "
+                        "program_id, application_number, status, submitted_data) VALUES "
+                        "(:id, :t, :cy, :ap, :p, :num, 'approved', '{}'::jsonb)"
+                    ),
+                    {
+                        "id": app_id,
+                        "t": tenant_a,
+                        "cy": cyc,
+                        "ap": ap,
+                        "p": prog_a,
+                        "num": f"APP-REL-{idx}",
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO students (id, tenant_id, student_number, "
+                        "admission_application_id, applicant_id, preferred_name, status, "
+                        "enrolled_at) VALUES (:id, :t, :sn, :app, :ap, :fn, 'enrolled', now())"
+                    ),
+                    {"id": st_id, "t": tenant_a, "sn": num, "app": app_id, "ap": ap, "fn": fname},
+                )
+
+            await conn.execute(
+                text(
+                    "INSERT INTO course_registrations (id, tenant_id, student_id, offering_id, "
+                    "section_id, status, registered_at) VALUES "
+                    "(:r1, :t, :sa, :o1, :s1, 'registered', now()), "
+                    "(:r2, :t, :sb, :o1, :s1, 'registered', now()), "
+                    "(:r3, :t, :sb, :o2, :s2, 'registered', now())"
+                ),
+                {
+                    "r1": reg_a_301,
+                    "r2": reg_b_301,
+                    "r3": reg_b_302,
+                    "t": tenant_a,
+                    "sa": stu_a,
+                    "sb": stu_b,
+                    "o1": off_301,
+                    "o2": off_302,
+                    "s1": sec_301,
+                    "s2": sec_302,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO academic_rooms (id, tenant_id, department_id, room_code, "
+                    "room_name, capacity, room_type, status) VALUES "
+                    "(:rm, :t, :d, 'REL-101', 'Room 101', 80, 'lecture_hall', 'active')"
+                ),
+                {"rm": rm_a, "t": tenant_a, "d": dept_cs},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO timetables (id, tenant_id, academic_year_id, academic_term_id, "
+                    "department_id, program_id, version_number, name, status, timezone, "
+                    "effective_start_date, effective_end_date) VALUES "
+                    "(:t1, :t, :y, :tm, :d, :p, 1, 'TT v1', 'draft', 'Asia/Kolkata', :sd, :ed), "
+                    "(:t2, :t, :y, :tm, :d, :p, 2, 'TT v2', 'draft', 'Asia/Kolkata', :sd, :ed)"
+                ),
+                {
+                    "t1": tt_a,
+                    "t2": tt_other,
+                    "t": tenant_a,
+                    "y": year_a,
+                    "tm": term_a,
+                    "d": dept_cs,
+                    "p": prog_a,
+                    "sd": sd,
+                    "ed": ed,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO timetable_sessions (id, tenant_id, timetable_id, "
+                    "course_offering_id, course_section_id, room_id, day_of_week, "
+                    "start_time, end_time, effective_start_date, effective_end_date, "
+                    "session_type) VALUES "
+                    "(:ts1, :t, :t1, :o1, :s1, :rm, 'monday', :st, :et, :sd, :ed, 'lecture'), "
+                    "(:ts2, :t, :t1, :o2, :s2, :rm, 'tuesday', :st, :et, :sd, :ed, 'lecture')"
+                ),
+                {
+                    "ts1": tts_301,
+                    "ts2": tts_302,
+                    "t": tenant_a,
+                    "t1": tt_a,
+                    "o1": off_301,
+                    "o2": off_302,
+                    "s1": sec_301,
+                    "s2": sec_302,
+                    "rm": rm_a,
+                    "st": time(9, 0),
+                    "et": time(10, 0),
+                    "sd": sd,
+                    "ed": ed,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO attendance_sessions (id, tenant_id, academic_year_id, "
+                    "academic_term_id, department_id, timetable_id, timetable_session_id, "
+                    "course_offering_id, course_section_id, occurrence_date, "
+                    "scheduled_start_time, scheduled_end_time, timezone, status, opened_at) "
+                    "VALUES "
+                    "(:as1, :t, :y, :tm, :d, :tt, :ts1, :o1, :s1, :mon, "
+                    ":st, :et, 'Asia/Kolkata', 'open', now()), "
+                    "(:as2, :t, :y, :tm, :d, :tt, :ts2, :o2, :s2, :tue, "
+                    ":st, :et, 'Asia/Kolkata', 'open', now())"
+                ),
+                {
+                    "as1": att_sess_301,
+                    "as2": att_sess_302,
+                    "t": tenant_a,
+                    "y": year_a,
+                    "tm": term_a,
+                    "d": dept_cs,
+                    "tt": tt_a,
+                    "ts1": tts_301,
+                    "ts2": tts_302,
+                    "o1": off_301,
+                    "o2": off_302,
+                    "s1": sec_301,
+                    "s2": sec_302,
+                    "mon": mon,
+                    "tue": tue,
+                    "st": time(9, 0),
+                    "et": time(10, 0),
+                },
+            )
+            # Valid record and valid session-level + record-level audit events succeed
+            await conn.execute(
+                text(
+                    "INSERT INTO attendance_records (id, tenant_id, attendance_session_id, "
+                    "course_section_id, student_id, course_registration_id, status, marked_at) "
+                    "VALUES (:rid, :t, :as1, :s1, :sa, :r1, 'present', now())"
+                ),
+                {
+                    "rid": rec_a_301,
+                    "t": tenant_a,
+                    "as1": att_sess_301,
+                    "s1": sec_301,
+                    "sa": stu_a,
+                    "r1": reg_a_301,
+                },
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO attendance_audit_events (id, tenant_id, attendance_session_id, "
+                    "attendance_record_id, student_id, action, new_status) VALUES "
+                    "(:e1, :t, :as1, NULL, NULL, 'session_opened', 'open'), "
+                    "(:e2, :t, :as1, :rid, :sa, 'record_corrected', 'present')"
+                ),
+                {
+                    "e1": uuid.uuid4(),
+                    "e2": uuid.uuid4(),
+                    "t": tenant_a,
+                    "as1": att_sess_301,
+                    "rid": rec_a_301,
+                    "sa": stu_a,
+                },
+            )
+
+        # Populate Tenant B registration for cross-tenant registration FK test
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_b, tenant_slug="beta-rel", source="rel-seed-b")
+        ) as conn_b:
+            await conn_b.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:d, :t, 'BG', 'Beta Gen', 'active')"
+                ),
+                {"d": dept_b, "t": tenant_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:y, :t, '2029-2030', 'BY29', :sd, :ed, 'active')"
+                ),
+                {"y": year_b, "t": tenant_b, "sd": sd, "ed": ed},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES (:tm, :t, :y, 'BM29', 'BM29', :sd, :ed, 'active')"
+                ),
+                {"tm": term_b, "t": tenant_b, "y": year_b, "sd": sd, "ed": ed},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO programs (id, tenant_id, department_id, name, code, "
+                    "degree_type, duration_semesters, status) VALUES "
+                    "(:p, :t, :d, 'Beta Prog', 'BP1', 'undergraduate', 8, 'active')"
+                ),
+                {"p": prog_b, "t": tenant_b, "d": dept_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO courses (id, tenant_id, department_id, code, title, credits, "
+                    "course_type, status) VALUES "
+                    "(:c, :t, :d, 'B101', 'Beta Course', 4, 'core', 'active')"
+                ),
+                {"c": c_b, "t": tenant_b, "d": dept_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO course_offerings (id, tenant_id, department_id, course_id, "
+                    "academic_year_id, academic_term_id, program_id, status) VALUES "
+                    "(:o, :t, :d, :c, :y, :tm, :p, 'open')"
+                ),
+                {
+                    "o": off_b,
+                    "t": tenant_b,
+                    "d": dept_b,
+                    "c": c_b,
+                    "y": year_b,
+                    "tm": term_b,
+                    "p": prog_b,
+                },
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO course_sections (id, tenant_id, offering_id, section_code, "
+                    "section_name, max_capacity, current_enrollment, status) VALUES "
+                    "(:s, :t, :o, 'B-A', 'Beta Sec', 60, 1, 'open')"
+                ),
+                {"s": sec_b, "t": tenant_b, "o": off_b},
+            )
+            cyc_b = uuid.uuid4()
+            ap_b = uuid.uuid4()
+            app_b = uuid.uuid4()
+            await conn_b.execute(
+                text(
+                    "INSERT INTO admission_cycles (id, tenant_id, academic_year_id, name, code, "
+                    "start_date, end_date, application_open_date, application_close_date, "
+                    "status, form_schema, application_seq) VALUES "
+                    "(:cy, :t, :y, 'BC29', 'BC29', :sd, :ed, :sd, :ed, 'open', "
+                    "'{\"fields\": []}'::jsonb, 1)"
+                ),
+                {"cy": cyc_b, "t": tenant_b, "y": year_b, "sd": sd, "ed": ed},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) VALUES "
+                    "(:id, :t, :cy, :p, 50)"
+                ),
+                {"id": uuid.uuid4(), "t": tenant_b, "cy": cyc_b, "p": prog_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO applicants (id, tenant_id, full_name, normalized_email, "
+                    "status) VALUES (:id, :t, 'Beta Stu', 'bs@beta.edu', 'active')"
+                ),
+                {"id": ap_b, "t": tenant_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO applications (id, tenant_id, cycle_id, applicant_id, "
+                    "program_id, application_number, status, submitted_data) VALUES "
+                    "(:id, :t, :cy, :ap, :p, 'BAPP-1', 'approved', '{}'::jsonb)"
+                ),
+                {"id": app_b, "t": tenant_b, "cy": cyc_b, "ap": ap_b, "p": prog_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO students (id, tenant_id, student_number, "
+                    "admission_application_id, applicant_id, preferred_name, status, "
+                    "enrolled_at) VALUES (:id, :t, 'BSTU-1', :app, :ap, 'Beta Stu', "
+                    "'enrolled', now())"
+                ),
+                {"id": stu_beta, "t": tenant_b, "app": app_b, "ap": ap_b},
+            )
+            await conn_b.execute(
+                text(
+                    "INSERT INTO course_registrations (id, tenant_id, student_id, offering_id, "
+                    "section_id, status, registered_at) VALUES "
+                    "(:r, :t, :st, :o, :s, 'registered', now())"
+                ),
+                {"r": reg_beta, "t": tenant_b, "st": stu_beta, "o": off_b, "s": sec_b},
+            )
+
+        ctx_a = TenantContext(tenant_id=tenant_a, tenant_slug="alpha-rel", source="rel-sql-checks")
+
+        # Test 1: AttendanceRecord Student B + Student A's registration
+        async with app_db.tenant_session(ctx_a) as c1:
+            with pytest.raises(IntegrityError) as exc1:
+                await c1.execute(
+                    text(
+                        "INSERT INTO attendance_records (id, tenant_id, attendance_session_id, "
+                        "course_section_id, student_id, course_registration_id, status, "
+                        "marked_at) VALUES (:id, :t, :as1, :s1, :sb, :r_a, 'present', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as1": att_sess_301,
+                        "s1": sec_301,
+                        "sb": stu_b,
+                        "r_a": reg_a_301,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc1.value) == "23503"
+            assert _extract_pg_constraint(exc1.value) == "fk_att_records_tenant_reg_sec_student"
+
+        # Test 2a: AttendanceRecord references registration belonging to a different CourseSection
+        async with app_db.tenant_session(ctx_a) as c2a:
+            with pytest.raises(IntegrityError) as exc2a:
+                await c2a.execute(
+                    text(
+                        "INSERT INTO attendance_records (id, tenant_id, attendance_session_id, "
+                        "course_section_id, student_id, course_registration_id, status, "
+                        "marked_at) VALUES (:id, :t, :as1, :s1, :sb, :r302, 'present', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as1": att_sess_301,
+                        "s1": sec_301,
+                        "sb": stu_b,
+                        "r302": reg_b_302,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc2a.value) == "23503"
+            assert _extract_pg_constraint(exc2a.value) == "fk_att_records_tenant_reg_sec_student"
+
+        # Test 2b: Attempting to spoof course_section_id to match reg_302 fails against session FK
+        async with app_db.tenant_session(ctx_a) as c2b:
+            with pytest.raises(IntegrityError) as exc2b:
+                await c2b.execute(
+                    text(
+                        "INSERT INTO attendance_records (id, tenant_id, attendance_session_id, "
+                        "course_section_id, student_id, course_registration_id, status, "
+                        "marked_at) VALUES (:id, :t, :as1, :s2, :sb, :r302, 'present', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as1": att_sess_301,
+                        "s2": sec_302,
+                        "sb": stu_b,
+                        "r302": reg_b_302,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc2b.value) == "23503"
+            assert _extract_pg_constraint(exc2b.value) == "fk_att_records_tenant_session_section"
+
+        # Test 3: AttendanceRecord references Tenant B's registration
+        async with app_db.tenant_session(ctx_a) as c3:
+            with pytest.raises(IntegrityError) as exc3:
+                await c3.execute(
+                    text(
+                        "INSERT INTO attendance_records (id, tenant_id, attendance_session_id, "
+                        "course_section_id, student_id, course_registration_id, status, "
+                        "marked_at) VALUES (:id, :t, :as1, :s1, :sb, :rbeta, 'present', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as1": att_sess_301,
+                        "s1": sec_301,
+                        "sb": stu_b,
+                        "rbeta": reg_beta,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc3.value) == "23503"
+            assert _extract_pg_constraint(exc3.value) in {
+                "fk_att_records_tenant_reg_sec_student",
+                "fk_att_records_tenant_registration",
+            }
+
+        # Test 4: AttendanceSession references TimetableSession but wrong timetable_id
+        async with app_db.tenant_session(ctx_a) as c4:
+            with pytest.raises(IntegrityError) as exc4:
+                await c4.execute(
+                    text(
+                        "INSERT INTO attendance_sessions (id, tenant_id, academic_year_id, "
+                        "academic_term_id, department_id, timetable_id, timetable_session_id, "
+                        "course_offering_id, course_section_id, occurrence_date, "
+                        "scheduled_start_time, scheduled_end_time, timezone, status, opened_at) "
+                        "VALUES (:id, :t, :y, :tm, :d, :tt_bad, :ts1, :o1, :s1, :od, "
+                        ":st, :et, 'Asia/Kolkata', 'open', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "y": year_a,
+                        "tm": term_a,
+                        "d": dept_cs,
+                        "tt_bad": tt_other,
+                        "ts1": tts_301,
+                        "o1": off_301,
+                        "s1": sec_301,
+                        "od": mon + timedelta(days=7),
+                        "st": time(9, 0),
+                        "et": time(10, 0),
+                    },
+                )
+            assert _extract_pg_sqlstate(exc4.value) == "23503"
+            assert _extract_pg_constraint(exc4.value) == "fk_att_sessions_tenant_tt_ctx"
+
+        # Test 5: AttendanceSession references TimetableSession but mismatched offering/section
+        async with app_db.tenant_session(ctx_a) as c5:
+            with pytest.raises(IntegrityError) as exc5:
+                await c5.execute(
+                    text(
+                        "INSERT INTO attendance_sessions (id, tenant_id, academic_year_id, "
+                        "academic_term_id, department_id, timetable_id, timetable_session_id, "
+                        "course_offering_id, course_section_id, occurrence_date, "
+                        "scheduled_start_time, scheduled_end_time, timezone, status, opened_at) "
+                        "VALUES (:id, :t, :y, :tm, :d, :tt, :ts1, :o2, :s2, :od, "
+                        ":st, :et, 'Asia/Kolkata', 'open', now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "y": year_a,
+                        "tm": term_a,
+                        "d": dept_cs,
+                        "tt": tt_a,
+                        "ts1": tts_301,
+                        "o2": off_302,
+                        "s2": sec_302,
+                        "od": mon + timedelta(days=14),
+                        "st": time(9, 0),
+                        "et": time(10, 0),
+                    },
+                )
+            assert _extract_pg_sqlstate(exc5.value) == "23503"
+            assert _extract_pg_constraint(exc5.value) == "fk_att_sessions_tenant_tt_ctx"
+
+        # Test 6a: AttendanceAuditEvent references a record with wrong student_id
+        async with app_db.tenant_session(ctx_a) as c6a:
+            with pytest.raises(IntegrityError) as exc6a:
+                await c6a.execute(
+                    text(
+                        "INSERT INTO attendance_audit_events (id, tenant_id, "
+                        "attendance_session_id, attendance_record_id, student_id, action, "
+                        "new_status) VALUES (:id, :t, :as1, :rid, :sb, 'record_corrected', "
+                        "'late')"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as1": att_sess_301,
+                        "rid": rec_a_301,
+                        "sb": stu_b,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc6a.value) == "23503"
+            assert _extract_pg_constraint(exc6a.value) == "fk_att_audit_tenant_record_ctx"
+
+        # Test 6b: AttendanceAuditEvent with non-null attendance_record_id must supply student_id
+        async with app_db.tenant_session(ctx_a) as c6b:
+            with pytest.raises(IntegrityError) as exc6b:
+                await c6b.execute(
+                    text(
+                        "INSERT INTO attendance_audit_events (id, tenant_id, "
+                        "attendance_session_id, attendance_record_id, student_id, action, "
+                        "new_status) VALUES (:id, :t, :as1, :rid, NULL, 'record_corrected', "
+                        "'late')"
+                    ),
+                    {"id": uuid.uuid4(), "t": tenant_a, "as1": att_sess_301, "rid": rec_a_301},
+                )
+            assert _extract_pg_sqlstate(exc6b.value) == "23514"
+            assert (
+                _extract_pg_constraint(exc6b.value)
+                == "ck_attendance_audit_events_ck_att_audit_record_requires_student"
+            )
+
+        # Test 7: AttendanceAuditEvent references record from session 301 under session 302
+        async with app_db.tenant_session(ctx_a) as c7:
+            with pytest.raises(IntegrityError) as exc7:
+                await c7.execute(
+                    text(
+                        "INSERT INTO attendance_audit_events (id, tenant_id, "
+                        "attendance_session_id, attendance_record_id, student_id, action, "
+                        "new_status) VALUES (:id, :t, :as2, :rid, :sa, 'record_corrected', "
+                        "'late')"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "t": tenant_a,
+                        "as2": att_sess_302,
+                        "rid": rec_a_301,
+                        "sa": stu_a,
+                    },
+                )
+            assert _extract_pg_sqlstate(exc7.value) == "23503"
+            assert _extract_pg_constraint(exc7.value) == "fk_att_audit_tenant_record_ctx"
+
+        # Test 8a: Mutating identity keys on existing AttendanceRecord rejected by trigger
+        async with app_db.tenant_session(ctx_a) as c8a:
+            with pytest.raises(DBAPIError) as exc8a:
+                await c8a.execute(
+                    text(
+                        "UPDATE attendance_records SET student_id = :sb, "
+                        "course_registration_id = :rb WHERE id = :rid"
+                    ),
+                    {"sb": stu_b, "rb": reg_b_301, "rid": rec_a_301},
+                )
+            assert _extract_pg_sqlstate(exc8a.value) == "P0001"
+            assert "ATTENDANCE_RECORD_KEY_IMMUTABLE" in str(exc8a.value)
+
+        # Test 8b: Mutating context keys on AttendanceSession rejected by trigger
+        async with app_db.tenant_session(ctx_a) as c8b:
+            with pytest.raises(DBAPIError) as exc8b:
+                await c8b.execute(
+                    text("UPDATE attendance_sessions SET course_section_id = :s2 WHERE id = :as2"),
+                    {"s2": sec_301, "as2": att_sess_302},
+                )
+            assert _extract_pg_sqlstate(exc8b.value) == "P0001"
+            assert "ATTENDANCE_SESSION_KEY_IMMUTABLE" in str(exc8b.value)
     finally:
         await app_db.dispose()
         await mig_db.dispose()
