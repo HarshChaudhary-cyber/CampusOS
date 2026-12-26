@@ -30,7 +30,11 @@
 - **Effective Date Range Overlap (Closed `[effective_start_date, effective_end_date]`)**: `a_start <= b_end and b_start <= a_end`.
 - **Cross-Timezone Extreme Spread & DST Policy (`O(W)` weekly complexity)**:
   - **Weekday Search Window (`k ∈ {-2, -1, 0, +1, +2}`)**: Because single-day local intervals span `[00:00, 24:00)` and valid Earth IANA offsets span `[-12h, +14h]` (`|O_B - O_A| ≤ 26h`), `(s_A - e_B) + (O_B - O_A) < 24k < (e_A - s_B) + (O_B - O_A)` yields `-50h < 24k < +50h` (`k ∈ {-2, -1, 0, +1, +2}`), catching extreme two-day collisions such as `UTC-12` Monday `22:00–23:59` (`Tue 10:00–11:59 UTC`) vs `UTC+14` Wednesday `00:00–02:00` (`Tue 10:00–12:00 UTC`).
-  - **DST Ambiguous/Nonexistent Time Policy**: Sessions hitting a spring-forward gap (`DST_NONEXISTENT_TIME`) or fall-back repeated hour (`DST_AMBIGUOUS_TIME`) on any recurring occurrence are flagged `blocking` (failing review/approval/publication closed with explicit local date/timezone guidance), while half-open boundaries ending at a transition (`00:00–01:00`) remain valid and cross-timezone ambiguity uses a conservative union envelope `[min(fold=0), max(fold=1))`.
+  - **DST Interval-Wide Transition Policy (`CAMPUSOS-013T`)**: Every weekly occurrence of `[start_time, end_time)` in non-fixed-offset zones is inspected across the entire interval using `check_interval_dst`:
+    - Endpoint classification probes `start_time` and `end_probe = end_time - 1µs` so clean half-open boundaries ending exactly at a transition (e.g., `00:00–01:00` before `01:00`) or starting immediately after one remain valid.
+    - Spanning classification compares `utcoffset(start_time)` against `utcoffset(end_probe)`: under single-day scheduling (`00:00 <= start_time < end_time < 24:00`) and standard IANA timezones with at most one DST transition per local calendar day, any spring-forward offset increase (`utcoffset(end_probe) > utcoffset(start_time)`) or fall-back offset decrease (`utcoffset(end_probe) < utcoffset(start_time)`) strictly inside `[start_time, end_time)`—including multi-hour spans like `00:30–02:30` and non-1-hour shifts—is detected analytically without fixed-step sampling.
+    - **Spring-forward gap (`DST_NONEXISTENT_TIME`, `blocking`)**: Flagged whenever any occurrence contains nonexistent local times or spans across a spring-forward gap. Intervals with nonexistent endpoints return `None` from UTC instant normalization instead of silently shifting to post-gap UTC times.
+    - **Fall-back fold (`DST_AMBIGUOUS_TIME`, `blocking`)**: Flagged whenever any occurrence falls inside or spans across a repeated hour. Cross-timezone comparisons cover the conservative union envelope `[min(fold=0), max(fold=1))` so overlaps in either fold are never missed.
 
 ### Evaluated Conflict Categories
 
@@ -82,4 +86,4 @@ All write endpoints require valid session cookies + `X-CSRF-Token`, reject unmod
 ## 7. Known Limitations & Planned Extensions
 
 - **Attendance, Examinations & Self-Service Portals**: Attendance marking (`M4`), exam timetabling (`M5`), faculty teaching-schedule portals, and student personal schedule views remain planned for subsequent milestones.
-- **Optimization & Constraints**: Automated solver scheduling, faculty credit-hour load balancing, and holiday-calendar single-date exceptions are out of scope for `CAMPUSOS-013`.
+- **Optimization, Constraints & DST Assumptions**: Automated solver scheduling, faculty credit-hour load balancing, and holiday-calendar single-date exceptions are out of scope for `CAMPUSOS-013`. Additionally, the analytical endpoint-offset DST detector assumes single-day sessions (`00:00 <= start_time < end_time < 24:00`) and IANA timezones with at most one offset transition within a single local calendar day.

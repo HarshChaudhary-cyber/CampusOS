@@ -818,3 +818,260 @@ def test_dst_ambiguous_and_nonexistent_local_time_policy() -> None:
         )
         == []
     )
+
+
+def test_dst_interval_spanning_transitions_and_clean_boundaries() -> None:
+    """
+    CAMPUSOS-013T: Verify interval-wide DST transition detection when sessions span
+    ACROSS a transition (both endpoints individually valid) vs inside vs clean adjacent bounds.
+    """
+    # --- SPRING-FORWARD: Europe/London Sunday 2029-03-25 (01:00 GMT -> 02:00 BST) ---
+    # 1. Spanning 00:30-02:30 (endpoints valid, crosses gap) over multi-week range
+    ldn_spring_span = _snap(
+        course_code="UK201",
+        day="sunday",
+        start=time(0, 30),
+        end=time(2, 30),
+        eff_start=date(2029, 3, 4),
+        eff_end=date(2029, 4, 29),
+        tz="Europe/London",
+    )
+    c_ldn_ss = evaluate_sessions_conflicts(
+        primary_sessions=[ldn_spring_span],
+        comparison_sessions=[],
+        students_by_section={},
+    )
+    assert len(c_ldn_ss) == 1
+    assert c_ldn_ss[0].conflict_type == "DST_NONEXISTENT_TIME"
+    assert c_ldn_ss[0].severity == "blocking"
+    assert "2029-03-25" in c_ldn_ss[0].explanation
+    assert "Europe/London" in c_ldn_ss[0].explanation
+
+    # 2. Purely nonexistent 01:15-01:45 must NOT silently normalize to 02:15-02:45 BST
+    ov_phantom, _, _ = sessions_temporally_overlap(
+        day_a="sunday",
+        start_a=time(1, 15),
+        end_a=time(1, 45),
+        eff_start_a=date(2029, 3, 25),
+        eff_end_a=date(2029, 3, 25),
+        tz_a="Europe/London",
+        day_b="sunday",
+        start_b=time(1, 15),
+        end_b=time(1, 45),
+        eff_start_b=date(2029, 3, 25),
+        eff_end_b=date(2029, 3, 25),
+        tz_b="UTC",
+    )
+    assert ov_phantom is False
+
+    # 3. Clean sessions ending AT transition (00:00-01:00) & starting AFTER (02:00-03:00)
+    ldn_before_sp = _snap(
+        course_code="UK202",
+        day="sunday",
+        start=time(0, 0),
+        end=time(1, 0),
+        eff_start=date(2029, 3, 4),
+        eff_end=date(2029, 4, 29),
+        tz="Europe/London",
+    )
+    ldn_after_sp = _snap(
+        course_code="UK203",
+        day="sunday",
+        start=time(2, 0),
+        end=time(3, 0),
+        eff_start=date(2029, 3, 4),
+        eff_end=date(2029, 4, 29),
+        tz="Europe/London",
+    )
+    assert (
+        evaluate_sessions_conflicts(
+            primary_sessions=[ldn_before_sp, ldn_after_sp],
+            comparison_sessions=[],
+            students_by_section={},
+        )
+        == []
+    )
+
+    # 4. Equivalent America/New_York spring-forward (2030-03-10 skips 02:00 EST -> 03:00 EDT)
+    ny_span = _snap(
+        course_code="US301",
+        day="sunday",
+        start=time(1, 30),
+        end=time(3, 30),
+        eff_start=date(2030, 3, 3),
+        eff_end=date(2030, 3, 31),
+        tz="America/New_York",
+    )
+    ny_ss = evaluate_sessions_conflicts(
+        primary_sessions=[ny_span], comparison_sessions=[], students_by_section={}
+    )
+    assert len(ny_ss) == 1
+    assert ny_ss[0].conflict_type == "DST_NONEXISTENT_TIME"
+    assert ny_ss[0].severity == "blocking"
+    assert "2030-03-10" in ny_ss[0].explanation
+    assert "America/New_York" in ny_ss[0].explanation
+
+    ny_before = _snap(
+        course_code="US302",
+        day="sunday",
+        start=time(1, 0),
+        end=time(2, 0),
+        eff_start=date(2030, 3, 3),
+        eff_end=date(2030, 3, 31),
+        tz="America/New_York",
+    )
+    ny_after = _snap(
+        course_code="US303",
+        day="sunday",
+        start=time(3, 0),
+        end=time(4, 0),
+        eff_start=date(2030, 3, 3),
+        eff_end=date(2030, 3, 31),
+        tz="America/New_York",
+    )
+    assert (
+        evaluate_sessions_conflicts(
+            primary_sessions=[ny_before, ny_after],
+            comparison_sessions=[],
+            students_by_section={},
+        )
+        == []
+    )
+
+    # --- FALL-BACK: Europe/London Sunday 2029-10-28 (repeats 01:00-02:00) ---
+    # 5. Spanning 00:30-02:30 (endpoints valid, crosses repeated hour)
+    ldn_fall_span = _snap(
+        course_code="UK204",
+        day="sunday",
+        start=time(0, 30),
+        end=time(2, 30),
+        eff_start=date(2029, 9, 30),
+        eff_end=date(2029, 11, 25),
+        tz="Europe/London",
+    )
+    c_ldn_fs = evaluate_sessions_conflicts(
+        primary_sessions=[ldn_fall_span],
+        comparison_sessions=[],
+        students_by_section={},
+    )
+    assert len(c_ldn_fs) == 1
+    assert c_ldn_fs[0].conflict_type == "DST_AMBIGUOUS_TIME"
+    assert c_ldn_fs[0].severity == "blocking"
+    assert "2029-10-28" in c_ldn_fs[0].explanation
+    assert "Europe/London" in c_ldn_fs[0].explanation
+
+    # Spanning 00:30-02:30 must detect overlap with BOTH folds (BST 00:15-00:45Z & GMT 01:15-01:45Z)
+    for utc_start_t, utc_end_t in ((time(0, 15), time(0, 45)), (time(1, 15), time(1, 45))):
+        ov_f, _, _ = sessions_temporally_overlap(
+            day_a="sunday",
+            start_a=time(0, 30),
+            end_a=time(2, 30),
+            eff_start_a=date(2029, 10, 28),
+            eff_end_a=date(2029, 10, 28),
+            tz_a="Europe/London",
+            day_b="sunday",
+            start_b=utc_start_t,
+            end_b=utc_end_t,
+            eff_start_b=date(2029, 10, 28),
+            eff_end_b=date(2029, 10, 28),
+            tz_b="UTC",
+        )
+        assert ov_f is True
+
+    # Also verify 01:15-01:45 detects fold=0 (00:15-00:45Z) as well as fold=1 (01:15-01:45Z)
+    ov_fold0, _, _ = sessions_temporally_overlap(
+        day_a="sunday",
+        start_a=time(1, 15),
+        end_a=time(1, 45),
+        eff_start_a=date(2029, 10, 28),
+        eff_end_a=date(2029, 10, 28),
+        tz_a="Europe/London",
+        day_b="sunday",
+        start_b=time(0, 15),
+        end_b=time(0, 45),
+        eff_start_b=date(2029, 10, 28),
+        eff_end_b=date(2029, 10, 28),
+        tz_b="UTC",
+    )
+    assert ov_fold0 is True
+
+    # 6. Clean fall-back boundaries (00:00-01:00 and 02:00-03:00 on 2029-10-28):
+    #    Valid + exact adjacent non-overlap against 00:15-00:45Z and 01:15-01:45Z
+    ldn_before_fb = _snap(
+        course_code="UK205",
+        day="sunday",
+        start=time(0, 0),
+        end=time(1, 0),
+        eff_start=date(2029, 9, 30),
+        eff_end=date(2029, 11, 25),
+        tz="Europe/London",
+    )
+    ldn_after_fb = _snap(
+        course_code="UK206",
+        day="sunday",
+        start=time(2, 0),
+        end=time(3, 0),
+        eff_start=date(2029, 9, 30),
+        eff_end=date(2029, 11, 25),
+        tz="Europe/London",
+    )
+    assert (
+        evaluate_sessions_conflicts(
+            primary_sessions=[ldn_before_fb, ldn_after_fb],
+            comparison_sessions=[],
+            students_by_section={},
+        )
+        == []
+    )
+    ov_clean_b, _, _ = sessions_temporally_overlap(
+        day_a="sunday",
+        start_a=time(0, 0),
+        end_a=time(1, 0),
+        eff_start_a=date(2029, 10, 28),
+        eff_end_a=date(2029, 10, 28),
+        tz_a="Europe/London",
+        day_b="sunday",
+        start_b=time(0, 0),
+        end_b=time(1, 0),
+        eff_start_b=date(2029, 10, 28),
+        eff_end_b=date(2029, 10, 28),
+        tz_b="UTC",
+    )
+    assert ov_clean_b is False
+
+    # 7. Equivalent America/New_York fall-back (2029-11-04 repeats 01:00-02:00)
+    ny_fall_span = _snap(
+        course_code="US304",
+        day="sunday",
+        start=time(0, 30),
+        end=time(2, 30),
+        eff_start=date(2029, 10, 7),
+        eff_end=date(2029, 11, 25),
+        tz="America/New_York",
+    )
+    ny_fs = evaluate_sessions_conflicts(
+        primary_sessions=[ny_fall_span], comparison_sessions=[], students_by_section={}
+    )
+    assert len(ny_fs) == 1
+    assert ny_fs[0].conflict_type == "DST_AMBIGUOUS_TIME"
+    assert ny_fs[0].severity == "blocking"
+    assert "2029-11-04" in ny_fs[0].explanation
+    assert "America/New_York" in ny_fs[0].explanation
+
+    # 8. Non-1-hour DST shift: Australia/Lord_Howe 30-min spring-forward on 2029-10-07
+    lh_span = _snap(
+        course_code="LH101",
+        day="sunday",
+        start=time(1, 45),
+        end=time(2, 45),
+        eff_start=date(2029, 10, 7),
+        eff_end=date(2029, 10, 14),
+        tz="Australia/Lord_Howe",
+    )
+    lh_res = evaluate_sessions_conflicts(
+        primary_sessions=[lh_span], comparison_sessions=[], students_by_section={}
+    )
+    assert len(lh_res) == 1
+    assert lh_res[0].conflict_type == "DST_NONEXISTENT_TIME"
+    assert "2029-10-07" in lh_res[0].explanation
+    assert "Australia/Lord_Howe" in lh_res[0].explanation

@@ -81,6 +81,12 @@ def _local_overlap_bounds(
     return fallback_start, fallback_end
 
 
+@dataclass(frozen=True, slots=True)
+class IntervalDstResult:
+    status: Literal["valid", "ambiguous", "nonexistent"]
+    crosses_transition: bool
+
+
 def classify_local_dst_status(
     occ_date: date, local_t: time, tz: tzinfo
 ) -> Literal["valid", "ambiguous", "nonexistent"]:
@@ -100,24 +106,47 @@ def classify_local_dst_status(
     return "valid"
 
 
-def check_interval_dst_status(
-    occ_date: date, start_t: time, end_t: time, tz: tzinfo
-) -> Literal["valid", "ambiguous", "nonexistent"]:
+def check_interval_dst(occ_date: date, start_t: time, end_t: time, tz: tzinfo) -> IntervalDstResult:
     """
-    Evaluate DST validity for a half-open daily interval `[start_t, end_t)` on `occ_date`.
+    Evaluate DST validity across the ENTIRE half-open interval `[start_t, end_t)` on `occ_date`.
 
-    Probes `start_t` and `(end_t - 1s)` so intervals whose exclusive upper bound coincides
-    cleanly with the start of a transition (e.g., 00:00-01:00 before 01:00 transition) remain
-    unambiguous/valid, whereas intervals starting inside or spanning into a gap/fold are caught.
+    Method & Correctness Proof:
+    - Because every single-day session satisfies `00:00 <= start_t < end_t < 24:00` and Earth
+      IANA timezones experience at most one DST transition per local calendar day, any gap or
+      fold inside `[start_t, end_t)` falls into one of two cases:
+      1. Endpoint case: `start_t` or `end_probe = end_t - 1us` lies inside a skipped gap
+         (`nonexistent`) or repeated fold (`ambiguous`).
+      2. Spanning case: both endpoints are individually valid, yet the UTC offset changes inside
+         `[start_t, end_probe]` (`utcoffset(end_probe) > utcoffset(start_t)` for spring-forward
+         gaps; `utcoffset(end_probe) < utcoffset(start_t)` for fall-back repeated hours).
+    - Probing `end_probe = end_t - 1us` ensures intervals ending cleanly AT a transition boundary
+      (e.g., `00:00-01:00`) do not cross the transition, while detecting transitions of arbitrary
+      shift magnitude (30m, 45m, 60m) and sessions of arbitrary duration without coarse sampling.
     """
-    end_probe = (datetime.combine(occ_date, end_t) - timedelta(seconds=1)).time()
+    end_probe = (datetime.combine(occ_date, end_t) - timedelta(microseconds=1)).time()
     s_stat = classify_local_dst_status(occ_date, start_t, tz)
     e_stat = classify_local_dst_status(occ_date, end_probe, tz)
     if "nonexistent" in (s_stat, e_stat):
-        return "nonexistent"
+        return IntervalDstResult("nonexistent", crosses_transition=False)
     if "ambiguous" in (s_stat, e_stat):
-        return "ambiguous"
-    return "valid"
+        return IntervalDstResult("ambiguous", crosses_transition=False)
+
+    off_s = datetime.combine(occ_date, start_t).replace(tzinfo=tz, fold=0).utcoffset()
+    off_e = datetime.combine(occ_date, end_probe).replace(tzinfo=tz, fold=0).utcoffset()
+    if off_s is not None and off_e is not None:
+        if off_e > off_s:
+            return IntervalDstResult("nonexistent", crosses_transition=True)
+        if off_e < off_s:
+            return IntervalDstResult("ambiguous", crosses_transition=True)
+
+    return IntervalDstResult("valid", crosses_transition=False)
+
+
+def check_interval_dst_status(
+    occ_date: date, start_t: time, end_t: time, tz: tzinfo
+) -> Literal["valid", "ambiguous", "nonexistent"]:
+    """Convenience wrapper returning the categorical DST status for `[start_t, end_t)`."""
+    return check_interval_dst(occ_date, start_t, end_t, tz).status
 
 
 def _occurrence_utc_interval(
@@ -128,12 +157,15 @@ def _occurrence_utc_interval(
     interval `[utc_start, utc_end)`.
 
     Policy:
-    - Nonexistent (skipped gap): if both endpoints collapse cleanly to zero duration (entire
-      session inside skipped hour), return `None` for instant overlap (still flagged blocking
-      as `DST_NONEXISTENT_TIME` by `evaluate_sessions_conflicts`). Partial overlaps clamp safely.
-    - Ambiguous (repeated fall-back hour): conservatively cover the union envelope `[min(fold=0),
-      max(fold=1))` so overlapping either fold is caught, while also flagged blocking as
-      `DST_AMBIGUOUS_TIME` by `evaluate_sessions_conflicts`.
+    - Nonexistent endpoint (`nonexistent`, `crosses_transition=False`): at least one endpoint
+      does not exist in real wall-clock time; return `None` rather than silently normalizing a
+      nonexistent time into an ordinary UTC instant (blocked via `DST_NONEXISTENT_TIME`).
+    - Spring-forward spanning (`nonexistent`, `crosses_transition=True`): both endpoints are real
+      UTC instants (`[u_s0, u_e0)`), returned for peer overlap checks while also blocked via
+      `DST_NONEXISTENT_TIME`.
+    - Ambiguous (`ambiguous`, endpoint or spanning): conservatively return the union envelope
+      `[min(fold=0), max(fold=1))` so conflicts in either repeated pass are never missed, while
+      also blocked via `DST_AMBIGUOUS_TIME`.
     """
     dt_naive_s = datetime.combine(occ_date, start_t)
     dt_naive_e = datetime.combine(occ_date, end_t)
@@ -142,16 +174,12 @@ def _occurrence_utc_interval(
     u_e0 = dt_naive_e.replace(tzinfo=tz, fold=0).astimezone(UTC)
     u_e1 = dt_naive_e.replace(tzinfo=tz, fold=1).astimezone(UTC)
 
-    status = check_interval_dst_status(occ_date, start_t, end_t, tz)
-    if status == "nonexistent":
-        s_stat = classify_local_dst_status(occ_date, start_t, tz)
-        e_stat = classify_local_dst_status(occ_date, end_t, tz)
-        if s_stat == "nonexistent" and e_stat == "nonexistent" and u_s0 == u_e0:
+    dst_res = check_interval_dst(occ_date, start_t, end_t, tz)
+    if dst_res.status == "nonexistent":
+        if not dst_res.crosses_transition:
             return None
-        if u_s0 < u_e0:
-            return u_s0, u_e0
-        return None
-    if status == "ambiguous":
+        return (u_s0, u_e0) if u_s0 < u_e0 else None
+    if dst_res.status == "ambiguous":
         utc_start = min(u_s0, u_s1)
         utc_end = max(u_e0, u_e1)
         return (utc_start, utc_end) if utc_start < utc_end else None
@@ -380,19 +408,27 @@ def evaluate_sessions_conflicts(
                     days=(wd_s - sess.effective_start_date.weekday()) % 7
                 )
                 step = timedelta(days=7)
-                seen_nonexist: date | None = None
-                seen_ambig: date | None = None
+                seen_nonexist: tuple[date, bool] | None = None
+                seen_ambig: tuple[date, bool] | None = None
                 while occ <= sess.effective_end_date:
-                    dst_st = check_interval_dst_status(occ, sess.start_time, sess.end_time, tz_obj)
-                    if dst_st == "nonexistent" and seen_nonexist is None:
-                        seen_nonexist = occ
-                    elif dst_st == "ambiguous" and seen_ambig is None:
-                        seen_ambig = occ
+                    dst_res = check_interval_dst(occ, sess.start_time, sess.end_time, tz_obj)
+                    if dst_res.status == "nonexistent" and seen_nonexist is None:
+                        seen_nonexist = (occ, dst_res.crosses_transition)
+                    elif dst_res.status == "ambiguous" and seen_ambig is None:
+                        seen_ambig = (occ, dst_res.crosses_transition)
                     if seen_nonexist is not None and seen_ambig is not None:
                         break
                     occ += step
 
                 if seen_nonexist is not None:
+                    nx_date, nx_crosses = seen_nonexist
+                    nx_detail = (
+                        "spans across a spring-forward daylight-saving transition gap "
+                        "(elapsed real duration differs from local wall-clock duration)."
+                        if nx_crosses
+                        else "falls inside a spring-forward daylight-saving gap "
+                        "(nonexistent local clock time)."
+                    )
                     conflicts.append(
                         ScheduleConflictItem(
                             conflict_type="DST_NONEXISTENT_TIME",
@@ -408,10 +444,9 @@ def evaluate_sessions_conflicts(
                             course_codes=[sess.course_code],
                             explanation=(
                                 f"Session {sess.course_code} ({sess.section_code}) on "
-                                f"{seen_nonexist.isoformat()} ({sess.start_time.strftime('%H:%M')}"
+                                f"{nx_date.isoformat()} ({sess.start_time.strftime('%H:%M')}"
                                 f"–{sess.end_time.strftime('%H:%M')} {sess.timetable_timezone}) "
-                                "falls inside a spring-forward daylight-saving gap (nonexistent "
-                                "local clock time)."
+                                f"{nx_detail}"
                             ),
                             suggested_resolution=(
                                 "Shift the session time outside the spring-forward transition "
@@ -420,6 +455,14 @@ def evaluate_sessions_conflicts(
                         )
                     )
                 if seen_ambig is not None:
+                    am_date, am_crosses = seen_ambig
+                    am_detail = (
+                        "spans across a fall-back daylight-saving repeated hour "
+                        "(contains repeated local clock times)."
+                        if am_crosses
+                        else "falls in a fall-back daylight-saving repeated hour "
+                        "(ambiguous local time)."
+                    )
                     conflicts.append(
                         ScheduleConflictItem(
                             conflict_type="DST_AMBIGUOUS_TIME",
@@ -435,10 +478,9 @@ def evaluate_sessions_conflicts(
                             course_codes=[sess.course_code],
                             explanation=(
                                 f"Session {sess.course_code} ({sess.section_code}) on "
-                                f"{seen_ambig.isoformat()} ({sess.start_time.strftime('%H:%M')}"
+                                f"{am_date.isoformat()} ({sess.start_time.strftime('%H:%M')}"
                                 f"–{sess.end_time.strftime('%H:%M')} {sess.timetable_timezone}) "
-                                "falls in a fall-back daylight-saving repeated hour (ambiguous "
-                                "local time)."
+                                f"{am_detail}"
                             ),
                             suggested_resolution=(
                                 "Shift the session time outside the repeated transition hour or "
