@@ -1,9 +1,11 @@
-from datetime import UTC, date, datetime, time
+import hashlib
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +17,6 @@ from app.modules.academics.conflict_service import (
     check_interval_dst,
     dates_overlap,
     resolve_iana_tzinfo,
-    times_overlap,
 )
 from app.modules.academics.models import (
     AcademicRoom,
@@ -118,6 +119,54 @@ _CATEGORY_TO_COMPONENT_TYPE: dict[str, str] = {
     "internal": "internal",
     "combined": "theory",
 }
+
+
+def resolve_session_utc_interval(
+    session_date: date,
+    start_t: time,
+    end_t: time,
+    tz_name: str,
+) -> tuple[datetime, datetime]:
+    """
+    Convert a single-day local interval `[start_t, end_t)` on `session_date` in `tz_name`
+    into an unambiguous UTC half-open interval `[utc_start, utc_end)`.
+
+    Fails closed (raises `ValueError`) for unknown timezones, non-positive intervals, and
+    DST spring-forward gaps or fall-back ambiguous hours.
+    """
+    if start_t >= end_t:
+        raise ValueError("start_time must be earlier than end_time.")
+    tz = resolve_iana_tzinfo(tz_name)
+    dst_res = check_interval_dst(session_date, start_t, end_t, tz)
+    if dst_res.status == "nonexistent":
+        raise ValueError(
+            f"Interval {start_t.isoformat()}-{end_t.isoformat()} on {session_date.isoformat()} "
+            f"crosses or falls inside a DST spring-forward gap in '{tz_name}'."
+        )
+    if dst_res.status == "ambiguous":
+        raise ValueError(
+            f"Interval {start_t.isoformat()}-{end_t.isoformat()} on {session_date.isoformat()} "
+            f"crosses or falls inside a DST fall-back ambiguous hour in '{tz_name}'."
+        )
+    utc_start = datetime.combine(session_date, start_t).replace(tzinfo=tz, fold=0).astimezone(UTC)
+    utc_end = datetime.combine(session_date, end_t).replace(tzinfo=tz, fold=0).astimezone(UTC)
+    return utc_start, utc_end
+
+
+def utc_intervals_overlap(
+    a_start: datetime,
+    a_end: datetime,
+    b_start: datetime,
+    b_end: datetime,
+) -> bool:
+    """Return True if half-open UTC intervals `[a_start, a_end)` and `[b_start, b_end)` clash."""
+    return a_start < b_end and b_start < a_end
+
+
+def _advisory_lock_key(kind: str, tenant_id: UUID, resource_id: UUID) -> int:
+    """Derive a deterministic signed 64-bit PostgreSQL advisory lock key."""
+    digest = hashlib.sha256(f"exam_sched:{kind}:{tenant_id}:{resource_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
 
 
 class ExaminationManagementService:
@@ -455,6 +504,52 @@ class ExaminationManagementService:
             updated_at=sess.updated_at,
         )
 
+    async def _acquire_scheduling_locks(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: UUID,
+        exam_id: UUID,
+        room_ids: Sequence[UUID],
+        invigilator_user_ids: Sequence[UUID | None],
+        student_ids: Sequence[UUID],
+    ) -> None:
+        """
+        Acquire transaction-local PostgreSQL advisory locks (`pg_advisory_xact_lock`) for
+        all shared scheduling resources (examination, rooms, invigilators, and students) in
+        strictly sorted key order to eliminate concurrent cross-exam races and ABBA deadlocks.
+        """
+        keys: set[int] = {_advisory_lock_key("exam", tenant_id, exam_id)}
+        for rid in room_ids:
+            keys.add(_advisory_lock_key("room", tenant_id, rid))
+        for inv_id in invigilator_user_ids:
+            if inv_id is not None:
+                keys.add(_advisory_lock_key("invig", tenant_id, inv_id))
+        for sid in student_ids:
+            keys.add(_advisory_lock_key("student", tenant_id, sid))
+
+        for lock_key in sorted(keys):
+            await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": lock_key})
+
+    async def _get_section_student_ids(
+        self, db: AsyncSession, *, tenant_id: UUID, course_section_id: UUID
+    ) -> list[UUID]:
+        return list(
+            (
+                await db.execute(
+                    select(CourseRegistration.student_id)
+                    .where(
+                        CourseRegistration.tenant_id == tenant_id,
+                        CourseRegistration.section_id == course_section_id,
+                        CourseRegistration.status == "registered",
+                    )
+                    .order_by(CourseRegistration.student_id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
     async def _detect_session_conflicts(
         self,
         db: AsyncSession,
@@ -526,7 +621,8 @@ class ExaminationManagementService:
                     ),
                 )
             )
-        elif dst_res.status == "ambiguous":
+            return conflicts
+        if dst_res.status == "ambiguous":
             conflicts.append(
                 ExamConflictItem(
                     conflict_type="DST_AMBIGUOUS_TIME",
@@ -538,8 +634,20 @@ class ExaminationManagementService:
                     ),
                 )
             )
+            return conflicts
 
-        # 3. Room conflicts with other active examination sessions on the same date
+        utc_start, utc_end = resolve_session_utc_interval(session_date, start_t, end_t, tz_name)
+        # Any Earth IANA zone (UTC-12 to UTC+14) local calendar date intersecting
+        # `[utc_start, utc_end)` must lie within `[utc_start.date() - 1d, utc_end.date() + 1d]`.
+        min_cand_date = utc_start.date() - timedelta(days=1)
+        max_cand_date = utc_end.date() + timedelta(days=1)
+        cand_dates = [
+            min_cand_date + timedelta(days=offset)
+            for offset in range((max_cand_date - min_cand_date).days + 1)
+        ]
+        cand_weekdays = sorted({_PYTHON_WEEKDAY_TO_NAME[d.weekday()] for d in cand_dates})
+
+        # 3. Room conflicts with other active examination sessions across all timezones
         other_exam_sess_q = (
             select(ExaminationSession, Examination.code)
             .join(
@@ -551,7 +659,7 @@ class ExaminationManagementService:
             )
             .where(
                 ExaminationSession.tenant_id == tenant_id,
-                ExaminationSession.session_date == session_date,
+                ExaminationSession.session_date.between(min_cand_date, max_cand_date),
                 ExaminationSession.status != "cancelled",
                 ExaminationSession.room_id == room.id,
             )
@@ -561,7 +669,13 @@ class ExaminationManagementService:
                 ExaminationSession.id != exclude_session_id
             )
         for other_sess, other_exam_code in (await db.execute(other_exam_sess_q)).all():
-            if times_overlap(start_t, end_t, other_sess.start_time, other_sess.end_time):
+            other_utc_s, other_utc_e = resolve_session_utc_interval(
+                other_sess.session_date,
+                other_sess.start_time,
+                other_sess.end_time,
+                other_sess.timezone,
+            )
+            if utc_intervals_overlap(utc_start, utc_end, other_utc_s, other_utc_e):
                 conflicts.append(
                     ExamConflictItem(
                         conflict_type="ROOM_CONFLICT",
@@ -569,19 +683,19 @@ class ExaminationManagementService:
                         message=(
                             f"Room '{room.room_code}' is already booked by exam "
                             f"'{other_exam_code}' "
-                            f"({other_sess.start_time.strftime('%H:%M')}-"
-                            f"{other_sess.end_time.strftime('%H:%M')})."
+                            f"({other_sess.session_date.isoformat()} "
+                            f"{other_sess.start_time.strftime('%H:%M')}-"
+                            f"{other_sess.end_time.strftime('%H:%M')} {other_sess.timezone})."
                         ),
                         conflicting_entity_id=other_sess.id,
                         conflicting_code=other_exam_code,
                     )
                 )
 
-        # 4. Room conflicts against published TimetableSessions on that weekday
-        weekday_name = _PYTHON_WEEKDAY_TO_NAME[session_date.weekday()]
+        # 4. Room conflicts against published TimetableSessions (UTC via Timetable.timezone)
         tt_room_rows = (
             await db.execute(
-                select(TimetableSession, Timetable.name)
+                select(TimetableSession, Timetable.name, Timetable.timezone)
                 .join(
                     Timetable,
                     and_(
@@ -593,30 +707,41 @@ class ExaminationManagementService:
                     TimetableSession.tenant_id == tenant_id,
                     Timetable.status == "published",
                     TimetableSession.room_id == room.id,
-                    TimetableSession.day_of_week == weekday_name,
-                    TimetableSession.effective_start_date <= session_date,
-                    TimetableSession.effective_end_date >= session_date,
+                    TimetableSession.day_of_week.in_(cand_weekdays),
+                    TimetableSession.effective_start_date <= max_cand_date,
+                    TimetableSession.effective_end_date >= min_cand_date,
                 )
             )
         ).all()
-        for tt_sess, tt_name in tt_rows_iterable(tt_room_rows):
-            if times_overlap(start_t, end_t, tt_sess.start_time, tt_sess.end_time):
-                conflicts.append(
-                    ExamConflictItem(
-                        conflict_type="ROOM_TIMETABLE_CONFLICT",
-                        severity="blocking",
-                        message=(
-                            f"Room '{room.room_code}' has a published class in timetable "
-                            f"'{tt_name}' on {session_date.isoformat()} "
-                            f"({tt_sess.start_time.strftime('%H:%M')}-"
-                            f"{tt_sess.end_time.strftime('%H:%M')})."
-                        ),
-                        conflicting_entity_id=tt_sess.id,
-                        conflicting_code=tt_name,
-                    )
+        for tt_sess, tt_name, tt_tz_name in tt_rows_iterable(tt_room_rows):
+            for occ_date in cand_dates:
+                if _PYTHON_WEEKDAY_TO_NAME[occ_date.weekday()] != tt_sess.day_of_week:
+                    continue
+                if not (
+                    tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date
+                ):
+                    continue
+                tt_utc_s, tt_utc_e = resolve_session_utc_interval(
+                    occ_date, tt_sess.start_time, tt_sess.end_time, tt_tz_name
                 )
+                if utc_intervals_overlap(utc_start, utc_end, tt_utc_s, tt_utc_e):
+                    conflicts.append(
+                        ExamConflictItem(
+                            conflict_type="ROOM_TIMETABLE_CONFLICT",
+                            severity="blocking",
+                            message=(
+                                f"Room '{room.room_code}' has a published class in timetable "
+                                f"'{tt_name}' on {occ_date.isoformat()} "
+                                f"({tt_sess.start_time.strftime('%H:%M')}-"
+                                f"{tt_sess.end_time.strftime('%H:%M')} {tt_tz_name})."
+                            ),
+                            conflicting_entity_id=tt_sess.id,
+                            conflicting_code=tt_name,
+                        )
+                    )
+                    break
 
-        # 5. Invigilator conflicts (other exam sessions + published timetable sessions)
+        # 5. Invigilator conflicts (other exam sessions + published timetable sessions in UTC)
         if invigilator_user_id is not None:
             invig_sess_q = (
                 select(ExaminationSession, Examination.code)
@@ -629,7 +754,7 @@ class ExaminationManagementService:
                 )
                 .where(
                     ExaminationSession.tenant_id == tenant_id,
-                    ExaminationSession.session_date == session_date,
+                    ExaminationSession.session_date.between(min_cand_date, max_cand_date),
                     ExaminationSession.status != "cancelled",
                     ExaminationSession.invigilator_user_id == invigilator_user_id,
                 )
@@ -637,15 +762,22 @@ class ExaminationManagementService:
             if exclude_session_id is not None:
                 invig_sess_q = invig_sess_q.where(ExaminationSession.id != exclude_session_id)
             for other_sess, other_exam_code in (await db.execute(invig_sess_q)).all():
-                if times_overlap(start_t, end_t, other_sess.start_time, other_sess.end_time):
+                other_utc_s, other_utc_e = resolve_session_utc_interval(
+                    other_sess.session_date,
+                    other_sess.start_time,
+                    other_sess.end_time,
+                    other_sess.timezone,
+                )
+                if utc_intervals_overlap(utc_start, utc_end, other_utc_s, other_utc_e):
                     conflicts.append(
                         ExamConflictItem(
                             conflict_type="INVIGILATOR_CONFLICT",
                             severity="blocking",
                             message=(
                                 f"Assigned invigilator is already scheduled for exam "
-                                f"'{other_exam_code}' ({other_sess.start_time.strftime('%H:%M')}-"
-                                f"{other_sess.end_time.strftime('%H:%M')})."
+                                f"'{other_exam_code}' ({other_sess.session_date.isoformat()} "
+                                f"{other_sess.start_time.strftime('%H:%M')}-"
+                                f"{other_sess.end_time.strftime('%H:%M')} {other_sess.timezone})."
                             ),
                             conflicting_entity_id=other_sess.id,
                             conflicting_code=other_exam_code,
@@ -654,7 +786,7 @@ class ExaminationManagementService:
 
             invig_tt_rows = (
                 await db.execute(
-                    select(TimetableSession, Timetable.name)
+                    select(TimetableSession, Timetable.name, Timetable.timezone)
                     .join(
                         Timetable,
                         and_(
@@ -666,41 +798,45 @@ class ExaminationManagementService:
                         TimetableSession.tenant_id == tenant_id,
                         Timetable.status == "published",
                         TimetableSession.faculty_user_id == invigilator_user_id,
-                        TimetableSession.day_of_week == weekday_name,
-                        TimetableSession.effective_start_date <= session_date,
-                        TimetableSession.effective_end_date >= session_date,
+                        TimetableSession.day_of_week.in_(cand_weekdays),
+                        TimetableSession.effective_start_date <= max_cand_date,
+                        TimetableSession.effective_end_date >= min_cand_date,
                     )
                 )
             ).all()
-            for tt_sess, tt_name in invig_tt_rows:
-                if times_overlap(start_t, end_t, tt_sess.start_time, tt_sess.end_time):
-                    conflicts.append(
-                        ExamConflictItem(
-                            conflict_type="INVIGILATOR_TIMETABLE_CONFLICT",
-                            severity="blocking",
-                            message=(
-                                f"Assigned invigilator has a published teaching session in "
-                                f"'{tt_name}' ({tt_sess.start_time.strftime('%H:%M')}-"
-                                f"{tt_sess.end_time.strftime('%H:%M')})."
-                            ),
-                            conflicting_entity_id=tt_sess.id,
-                            conflicting_code=tt_name,
+            for tt_sess, tt_name, tt_tz_name in invig_tt_rows:
+                for occ_date in cand_dates:
+                    if _PYTHON_WEEKDAY_TO_NAME[occ_date.weekday()] != tt_sess.day_of_week:
+                        continue
+                    if not (
+                        tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date
+                    ):
+                        continue
+                    tt_utc_s, tt_utc_e = resolve_session_utc_interval(
+                        occ_date, tt_sess.start_time, tt_sess.end_time, tt_tz_name
+                    )
+                    if utc_intervals_overlap(utc_start, utc_end, tt_utc_s, tt_utc_e):
+                        conflicts.append(
+                            ExamConflictItem(
+                                conflict_type="INVIGILATOR_TIMETABLE_CONFLICT",
+                                severity="blocking",
+                                message=(
+                                    f"Assigned invigilator has a published teaching session in "
+                                    f"'{tt_name}' on {occ_date.isoformat()} "
+                                    f"({tt_sess.start_time.strftime('%H:%M')}-"
+                                    f"{tt_sess.end_time.strftime('%H:%M')} {tt_tz_name})."
+                                ),
+                                conflicting_entity_id=tt_sess.id,
+                                conflicting_code=tt_name,
+                            )
                         )
-                    )
+                        break
 
-        # 6. Student exam clash checks: any active candidate/registered student in this exam's
-        # section who is also an eligible/pending candidate in another examination with an
-        # overlapping sitting on `session_date`.
-        section_student_ids = list(
-            (
-                await db.execute(
-                    select(CourseRegistration.student_id).where(
-                        CourseRegistration.tenant_id == tenant_id,
-                        CourseRegistration.section_id == exam.course_section_id,
-                        CourseRegistration.status == "registered",
-                    )
-                )
-            ).scalars().all()
+        # 6. Student exam clash checks in UTC across timezones & date boundaries:
+        #    any actively registered student in this exam's section who also holds an
+        #    active/eligible/pending candidacy in another exam with overlapping UTC sitting.
+        section_student_ids = await self._get_section_student_ids(
+            db, tenant_id=tenant_id, course_section_id=exam.course_section_id
         )
         if section_student_ids:
             other_stu_exams = (
@@ -733,7 +869,7 @@ class ExaminationManagementService:
                     )
                     .where(
                         ExaminationSession.tenant_id == tenant_id,
-                        ExaminationSession.session_date == session_date,
+                        ExaminationSession.session_date.between(min_cand_date, max_cand_date),
                         ExaminationSession.status != "cancelled",
                         ExaminationSession.examination_id != exam.id,
                         ExaminationCandidate.student_id.in_(section_student_ids),
@@ -746,7 +882,13 @@ class ExaminationManagementService:
             ).all()
             seen_clash_pairs: set[tuple[UUID, str]] = set()
             for other_sess, other_exam_code, stu_num in other_stu_exams:
-                if times_overlap(start_t, end_t, other_sess.start_time, other_sess.end_time):
+                other_utc_s, other_utc_e = resolve_session_utc_interval(
+                    other_sess.session_date,
+                    other_sess.start_time,
+                    other_sess.end_time,
+                    other_sess.timezone,
+                )
+                if utc_intervals_overlap(utc_start, utc_end, other_utc_s, other_utc_e):
                     key = (other_sess.id, stu_num)
                     if key in seen_clash_pairs:
                         continue
@@ -757,9 +899,9 @@ class ExaminationManagementService:
                             severity="blocking",
                             message=(
                                 f"Student '{stu_num}' is also scheduled for exam "
-                                f"'{other_exam_code}' on {session_date.isoformat()} "
+                                f"'{other_exam_code}' on {other_sess.session_date.isoformat()} "
                                 f"({other_sess.start_time.strftime('%H:%M')}-"
-                                f"{other_sess.end_time.strftime('%H:%M')})."
+                                f"{other_sess.end_time.strftime('%H:%M')} {other_sess.timezone})."
                             ),
                             conflicting_entity_id=other_sess.id,
                             conflicting_code=other_exam_code,
@@ -1723,17 +1865,15 @@ class ExaminationManagementService:
         payload: ExamSessionCreateRequest,
     ) -> ExamSessionItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
-            exam = (
+            exam_meta = (
                 await db.execute(
-                    select(Examination)
-                    .where(
+                    select(Examination).where(
                         Examination.tenant_id == tenant_ctx.tenant_id,
                         Examination.id == examination_id,
                     )
-                    .with_for_update()
                 )
             ).scalar_one_or_none()
-            if exam is None:
+            if exam_meta is None:
                 raise CampusOSError(
                     status_code=status.HTTP_404_NOT_FOUND,
                     code="EXAM_NOT_FOUND",
@@ -1745,91 +1885,120 @@ class ExaminationManagementService:
                 identity=identity,
                 tenant_id=tenant_ctx.tenant_id,
                 permission="exams.schedule.manage",
-                exam=exam,
+                exam=exam_meta,
                 db_manager=self._db_manager,
             )
-            if exam.status in ("approved", "published", "archived"):
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="EXAM_LOCKED",
-                    title="Examination Locked",
-                    detail="Cannot schedule sessions for an approved, published, or archived exam.",
-                )
 
-            cycle = (
-                await db.execute(
-                    select(ExaminationCycle).where(
-                        ExaminationCycle.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationCycle.id == exam.cycle_id,
-                    )
-                )
-            ).scalar_one()
-            room = (
-                await db.execute(
-                    select(AcademicRoom)
-                    .where(
-                        AcademicRoom.tenant_id == tenant_ctx.tenant_id,
-                        AcademicRoom.id == payload.room_id,
-                    )
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if room is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="ACADEMIC_ROOM_NOT_FOUND",
-                    title="Room Not Found",
-                    detail="Referenced academic room does not exist in this institution.",
-                )
-            if room.status != "active":
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="ROOM_NOT_ACTIVE",
-                    title="Room Not Active",
-                    detail=(
-                        f"Room '{room.room_code}' is currently '{room.status}' and cannot be "
-                        "scheduled."
-                    ),
-                )
-
-            conflicts = await self._detect_session_conflicts(
+            section_student_ids = await self._get_section_student_ids(
                 db,
                 tenant_id=tenant_ctx.tenant_id,
-                exam=exam,
-                cycle=cycle,
-                room=room,
-                session_date=payload.session_date,
-                start_t=payload.start_time,
-                end_t=payload.end_time,
-                tz_name=payload.timezone,
-                allocated_capacity=payload.allocated_capacity,
-                invigilator_user_id=payload.invigilator_user_id,
-            )
-            blocking = [c for c in conflicts if c.severity == "blocking"]
-            if blocking:
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="EXAM_SCHEDULING_CONFLICT",
-                    title="Examination Scheduling Conflict",
-                    detail=" ".join(c.message for c in blocking[:3]),
-                )
-
-            sess = ExaminationSession(
-                tenant_id=tenant_ctx.tenant_id,
-                examination_id=exam.id,
-                room_id=room.id,
-                invigilator_user_id=payload.invigilator_user_id,
-                session_date=payload.session_date,
-                start_time=payload.start_time,
-                end_time=payload.end_time,
-                timezone=payload.timezone,
-                allocated_capacity=payload.allocated_capacity,
-                status="scheduled",
-                notes=payload.notes,
-                created_by_user_id=identity.user_id,
-                updated_by_user_id=identity.user_id,
+                course_section_id=exam_meta.course_section_id,
             )
             try:
+                # Acquire shared-resource advisory locks BEFORE row locking & conflict reads so
+                # concurrent cross-exam writes serialize cleanly in READ COMMITTED.
+                await self._acquire_scheduling_locks(
+                    db,
+                    tenant_id=tenant_ctx.tenant_id,
+                    exam_id=exam_meta.id,
+                    room_ids=[payload.room_id],
+                    invigilator_user_ids=[payload.invigilator_user_id],
+                    student_ids=section_student_ids,
+                )
+
+                exam = (
+                    await db.execute(
+                        select(Examination)
+                        .where(
+                            Examination.tenant_id == tenant_ctx.tenant_id,
+                            Examination.id == examination_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                if exam.status in ("approved", "published", "archived"):
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="EXAM_LOCKED",
+                        title="Examination Locked",
+                        detail=(
+                            "Cannot schedule sessions for an approved, published, or archived exam."
+                        ),
+                    )
+
+                cycle = (
+                    await db.execute(
+                        select(ExaminationCycle).where(
+                            ExaminationCycle.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationCycle.id == exam.cycle_id,
+                        )
+                    )
+                ).scalar_one()
+                room = (
+                    await db.execute(
+                        select(AcademicRoom)
+                        .where(
+                            AcademicRoom.tenant_id == tenant_ctx.tenant_id,
+                            AcademicRoom.id == payload.room_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if room is None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        code="ACADEMIC_ROOM_NOT_FOUND",
+                        title="Room Not Found",
+                        detail="Referenced academic room does not exist in this institution.",
+                    )
+                if room.status != "active":
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="ROOM_NOT_ACTIVE",
+                        title="Room Not Active",
+                        detail=(
+                            f"Room '{room.room_code}' is currently '{room.status}' and cannot be "
+                            "scheduled."
+                        ),
+                    )
+
+                conflicts = await self._detect_session_conflicts(
+                    db,
+                    tenant_id=tenant_ctx.tenant_id,
+                    exam=exam,
+                    cycle=cycle,
+                    room=room,
+                    session_date=payload.session_date,
+                    start_t=payload.start_time,
+                    end_t=payload.end_time,
+                    tz_name=payload.timezone,
+                    allocated_capacity=payload.allocated_capacity,
+                    invigilator_user_id=payload.invigilator_user_id,
+                )
+                blocking = [c for c in conflicts if c.severity == "blocking"]
+                if blocking:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="EXAM_SCHEDULING_CONFLICT",
+                        title="Examination Scheduling Conflict",
+                        detail=" ".join(c.message for c in blocking[:3]),
+                    )
+
+                sess = ExaminationSession(
+                    tenant_id=tenant_ctx.tenant_id,
+                    examination_id=exam.id,
+                    room_id=room.id,
+                    invigilator_user_id=payload.invigilator_user_id,
+                    session_date=payload.session_date,
+                    start_time=payload.start_time,
+                    end_time=payload.end_time,
+                    timezone=payload.timezone,
+                    allocated_capacity=payload.allocated_capacity,
+                    status="scheduled",
+                    notes=payload.notes,
+                    created_by_user_id=identity.user_id,
+                    updated_by_user_id=identity.user_id,
+                )
                 db.add(sess)
                 await db.flush()
                 if exam.status == "draft":
@@ -1866,28 +2035,26 @@ class ExaminationManagementService:
         payload: ExamSessionUpdateRequest,
     ) -> ExamSessionItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
-            sess = (
+            sess_meta = (
                 await db.execute(
-                    select(ExaminationSession)
-                    .where(
+                    select(ExaminationSession).where(
                         ExaminationSession.tenant_id == tenant_ctx.tenant_id,
                         ExaminationSession.id == session_id,
                     )
-                    .with_for_update()
                 )
             ).scalar_one_or_none()
-            if sess is None:
+            if sess_meta is None:
                 raise CampusOSError(
                     status_code=status.HTTP_404_NOT_FOUND,
                     code="EXAM_SESSION_NOT_FOUND",
                     title="Examination Session Not Found",
                     detail="Examination session does not exist.",
                 )
-            exam = (
+            exam_meta = (
                 await db.execute(
                     select(Examination).where(
                         Examination.tenant_id == tenant_ctx.tenant_id,
-                        Examination.id == sess.examination_id,
+                        Examination.id == sess_meta.examination_id,
                     )
                 )
             ).scalar_one()
@@ -1896,137 +2063,187 @@ class ExaminationManagementService:
                 identity=identity,
                 tenant_id=tenant_ctx.tenant_id,
                 permission="exams.schedule.manage",
-                exam=exam,
+                exam=exam_meta,
                 db_manager=self._db_manager,
             )
-            if exam.status in ("approved", "published", "archived"):
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="EXAM_LOCKED",
-                    title="Examination Locked",
-                    detail="Cannot update sessions of an approved, published, or archived exam.",
-                )
 
-            new_room_id = payload.room_id or sess.room_id
-            new_date = payload.session_date or sess.session_date
-            new_start = payload.start_time or sess.start_time
-            new_end = payload.end_time or sess.end_time
-            new_tz = payload.timezone or sess.timezone
-            new_cap = (
-                payload.allocated_capacity
-                if payload.allocated_capacity is not None
-                else sess.allocated_capacity
-            )
-            new_invig = (
+            target_room_id = payload.room_id or sess_meta.room_id
+            target_invig = (
                 None
                 if payload.clear_invigilator
                 else (
                     payload.invigilator_user_id
                     if payload.invigilator_user_id is not None
-                    else sess.invigilator_user_id
+                    else sess_meta.invigilator_user_id
                 )
             )
-            new_status = payload.status or sess.status
-            if new_start >= new_end:
-                raise CampusOSError(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    code="INVALID_TIME_RANGE",
-                    title="Invalid Session Time Range",
-                    detail="start_time must be earlier than end_time.",
+            section_student_ids = await self._get_section_student_ids(
+                db,
+                tenant_id=tenant_ctx.tenant_id,
+                course_section_id=exam_meta.course_section_id,
+            )
+            try:
+                await self._acquire_scheduling_locks(
+                    db,
+                    tenant_id=tenant_ctx.tenant_id,
+                    exam_id=exam_meta.id,
+                    room_ids=[sess_meta.room_id, target_room_id],
+                    invigilator_user_ids=[sess_meta.invigilator_user_id, target_invig],
+                    student_ids=section_student_ids,
                 )
 
-            room = (
-                await db.execute(
-                    select(AcademicRoom)
-                    .where(
-                        AcademicRoom.tenant_id == tenant_ctx.tenant_id,
-                        AcademicRoom.id == new_room_id,
-                    )
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if room is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="ACADEMIC_ROOM_NOT_FOUND",
-                    title="Room Not Found",
-                    detail="Academic room does not exist.",
-                )
-            if new_status != "cancelled":
-                cycle = (
+                sess = (
                     await db.execute(
-                        select(ExaminationCycle).where(
-                            ExaminationCycle.tenant_id == tenant_ctx.tenant_id,
-                            ExaminationCycle.id == exam.cycle_id,
+                        select(ExaminationSession)
+                        .where(
+                            ExaminationSession.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationSession.id == session_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                exam = (
+                    await db.execute(
+                        select(Examination)
+                        .where(
+                            Examination.tenant_id == tenant_ctx.tenant_id,
+                            Examination.id == sess.examination_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                if exam.status in ("approved", "published", "archived"):
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="EXAM_LOCKED",
+                        title="Examination Locked",
+                        detail=(
+                            "Cannot update sessions of an approved, published, or archived exam."
+                        ),
+                    )
+
+                new_room_id = payload.room_id or sess.room_id
+                new_date = payload.session_date or sess.session_date
+                new_start = payload.start_time or sess.start_time
+                new_end = payload.end_time or sess.end_time
+                new_tz = payload.timezone or sess.timezone
+                new_cap = (
+                    payload.allocated_capacity
+                    if payload.allocated_capacity is not None
+                    else sess.allocated_capacity
+                )
+                new_invig = (
+                    None
+                    if payload.clear_invigilator
+                    else (
+                        payload.invigilator_user_id
+                        if payload.invigilator_user_id is not None
+                        else sess.invigilator_user_id
+                    )
+                )
+                new_status = payload.status or sess.status
+                if new_start >= new_end:
+                    raise CampusOSError(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        code="INVALID_TIME_RANGE",
+                        title="Invalid Session Time Range",
+                        detail="start_time must be earlier than end_time.",
+                    )
+
+                room = (
+                    await db.execute(
+                        select(AcademicRoom)
+                        .where(
+                            AcademicRoom.tenant_id == tenant_ctx.tenant_id,
+                            AcademicRoom.id == new_room_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if room is None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        code="ACADEMIC_ROOM_NOT_FOUND",
+                        title="Room Not Found",
+                        detail="Academic room does not exist.",
+                    )
+                if new_status != "cancelled":
+                    cycle = (
+                        await db.execute(
+                            select(ExaminationCycle).where(
+                                ExaminationCycle.tenant_id == tenant_ctx.tenant_id,
+                                ExaminationCycle.id == exam.cycle_id,
+                            )
+                        )
+                    ).scalar_one()
+                    conflicts = await self._detect_session_conflicts(
+                        db,
+                        tenant_id=tenant_ctx.tenant_id,
+                        exam=exam,
+                        cycle=cycle,
+                        room=room,
+                        session_date=new_date,
+                        start_t=new_start,
+                        end_t=new_end,
+                        tz_name=new_tz,
+                        allocated_capacity=new_cap,
+                        invigilator_user_id=new_invig,
+                        exclude_session_id=sess.id,
+                    )
+                    blocking = [c for c in conflicts if c.severity == "blocking"]
+                    if blocking:
+                        raise CampusOSError(
+                            status_code=status.HTTP_409_CONFLICT,
+                            code="EXAM_SCHEDULING_CONFLICT",
+                            title="Examination Scheduling Conflict",
+                            detail=" ".join(c.message for c in blocking[:3]),
+                        )
+
+                assigned_count = (
+                    await db.execute(
+                        select(func.count(ExaminationSeating.id)).where(
+                            ExaminationSeating.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationSeating.examination_session_id == sess.id,
+                            ExaminationSeating.status == "assigned",
                         )
                     )
                 ).scalar_one()
-                conflicts = await self._detect_session_conflicts(
-                    db,
-                    tenant_id=tenant_ctx.tenant_id,
-                    exam=exam,
-                    cycle=cycle,
-                    room=room,
-                    session_date=new_date,
-                    start_t=new_start,
-                    end_t=new_end,
-                    tz_name=new_tz,
-                    allocated_capacity=new_cap,
-                    invigilator_user_id=new_invig,
-                    exclude_session_id=sess.id,
-                )
-                blocking = [c for c in conflicts if c.severity == "blocking"]
-                if blocking:
+                if new_cap < int(assigned_count):
                     raise CampusOSError(
                         status_code=status.HTTP_409_CONFLICT,
-                        code="EXAM_SCHEDULING_CONFLICT",
-                        title="Examination Scheduling Conflict",
-                        detail=" ".join(c.message for c in blocking[:3]),
+                        code="EXAM_SESSION_CAPACITY_EXCEEDED",
+                        title="Capacity Below Assigned Seats",
+                        detail=(
+                            f"Cannot reduce allocated capacity ({new_cap}) below already assigned "
+                            f"seats ({assigned_count})."
+                        ),
                     )
 
-            assigned_count = (
-                await db.execute(
-                    select(func.count(ExaminationSeating.id)).where(
-                        ExaminationSeating.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationSeating.examination_session_id == sess.id,
-                        ExaminationSeating.status == "assigned",
-                    )
-                )
-            ).scalar_one()
-            if new_cap < int(assigned_count):
-                raise CampusOSError(
-                    status_code=status.HTTP_409_CONFLICT,
-                    code="EXAM_SESSION_CAPACITY_EXCEEDED",
-                    title="Capacity Below Assigned Seats",
-                    detail=(
-                        f"Cannot reduce allocated capacity ({new_cap}) below already assigned "
-                        f"seats ({assigned_count})."
-                    ),
-                )
+                sess.room_id = new_room_id
+                sess.session_date = new_date
+                sess.start_time = new_start
+                sess.end_time = new_end
+                sess.timezone = new_tz
+                sess.allocated_capacity = new_cap
+                sess.invigilator_user_id = new_invig
+                sess.status = new_status
+                if payload.notes is not None:
+                    sess.notes = payload.notes
+                sess.updated_by_user_id = identity.user_id
 
-            sess.room_id = new_room_id
-            sess.session_date = new_date
-            sess.start_time = new_start
-            sess.end_time = new_end
-            sess.timezone = new_tz
-            sess.allocated_capacity = new_cap
-            sess.invigilator_user_id = new_invig
-            sess.status = new_status
-            if payload.notes is not None:
-                sess.notes = payload.notes
-            sess.updated_by_user_id = identity.user_id
-
-            add_exam_audit_event(
-                db,
-                tenant_id=tenant_ctx.tenant_id,
-                actor_user_id=identity.user_id,
-                action="exam_session_updated",
-                cycle_id=exam.cycle_id,
-                examination_id=exam.id,
-                examination_session_id=sess.id,
-                new_value={"status": sess.status, "allocated_capacity": sess.allocated_capacity},
-            )
-            try:
+                add_exam_audit_event(
+                    db,
+                    tenant_id=tenant_ctx.tenant_id,
+                    actor_user_id=identity.user_id,
+                    action="exam_session_updated",
+                    cycle_id=exam.cycle_id,
+                    examination_id=exam.id,
+                    examination_session_id=sess.id,
+                    new_value={
+                        "status": sess.status,
+                        "allocated_capacity": sess.allocated_capacity,
+                    },
+                )
                 await db.flush()
             except DBAPIError as exc:
                 raise_exam_conflict(exc, fallback_detail="Could not update examination session.")
@@ -2205,7 +2422,11 @@ class ExaminationManagementService:
         ).one()
         seat_row = (
             await db.execute(
-                select(ExaminationSeating.seat_code, AcademicRoom.room_code)
+                select(
+                    ExaminationSeating.seat_code,
+                    AcademicRoom.room_code,
+                    ExaminationSeating.examination_session_id,
+                )
                 .join(
                     AcademicRoom,
                     and_(
@@ -2249,7 +2470,7 @@ class ExaminationManagementService:
             student_full_name=stu_row[1],
             course_registration_id=cand.course_registration_id,
             registration_status=stu_row[2],
-            examination_session_id=cand.examination_session_id,
+            examination_session_id=seat_row[2] if seat_row else None,
             seat_code=seat_row[0] if seat_row else None,
             room_code=seat_row[1] if seat_row else None,
             hall_ticket_number=cand.hall_ticket_number,
@@ -2866,6 +3087,13 @@ class ExaminationManagementService:
                 )
 
             cand_ids = [a.candidate_id for a in payload.assignments]
+            if len(set(cand_ids)) != len(cand_ids):
+                raise CampusOSError(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    code="EXAM_DUPLICATE_CANDIDATE_IN_REQUEST",
+                    title="Duplicate Candidate in Request",
+                    detail="Each candidate may only be assigned once per seating request.",
+                )
             cands = (
                 await db.execute(
                     select(ExaminationCandidate)
@@ -2874,6 +3102,7 @@ class ExaminationManagementService:
                         ExaminationCandidate.examination_id == exam.id,
                         ExaminationCandidate.id.in_(cand_ids),
                     )
+                    .order_by(ExaminationCandidate.id.asc())
                     .with_for_update()
                 )
             ).scalars().all()
@@ -2906,6 +3135,7 @@ class ExaminationManagementService:
                     await db.execute(
                         select(ExaminationSeating.id).where(
                             ExaminationSeating.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationSeating.examination_id == exam.id,
                             ExaminationSeating.candidate_id == cand.id,
                             ExaminationSeating.status == "assigned",
                         )
@@ -2916,10 +3146,12 @@ class ExaminationManagementService:
                         status_code=status.HTTP_409_CONFLICT,
                         code="EXAM_CANDIDATE_ALREADY_SEATED",
                         title="Candidate Already Seated",
-                        detail="Candidate already has an active seat assignment; cancel it first.",
+                        detail=(
+                            "Candidate already has an active seat assignment in this examination; "
+                            "cancel it before reassigning."
+                        ),
                     )
 
-                cand.examination_session_id = sess.id
                 cand.updated_by_user_id = identity.user_id
 
             try:
@@ -2959,7 +3191,7 @@ class ExaminationManagementService:
                 raise_exam_conflict(exc, fallback_detail="Could not assign examination seating.")
 
         items, _ = await self.list_session_seating(
-            identity=identity, tenant_ctx=tenant_ctx, session_id=session_id
+            identity=identity, tenant_ctx=tenant_ctx, session_id=session_id, limit=5000
         )
         return items
 
@@ -3078,7 +3310,6 @@ class ExaminationManagementService:
                 seat_code = f"{payload.seat_prefix}{seq:03d}"
                 occupied_seats.add(seat_code)
                 seq += 1
-                cand.examination_session_id = sess.id
                 cand.updated_by_user_id = identity.user_id
                 pairs.append((cand, seat_code))
                 generated_codes.append(seat_code)
@@ -3118,7 +3349,7 @@ class ExaminationManagementService:
                 )
 
         items, _ = await self.list_session_seating(
-            identity=identity, tenant_ctx=tenant_ctx, session_id=session_id
+            identity=identity, tenant_ctx=tenant_ctx, session_id=session_id, limit=5000
         )
         return items
 
@@ -3186,13 +3417,10 @@ class ExaminationManagementService:
             seat.status = "cancelled"
             seat.notes = payload.reason
             seat.updated_by_user_id = identity.user_id
-            # Clear candidate's session pointer only after flushing seat cancellation or
-            # leave examination_session_id when no longer seated cleanly? Wait: FK
-            # fk_exam_seat_tenant_cand_sess checks (tenant_id, examination_id,
-            # examination_session_id, candidate_id) ON examination_seating! So candidate's
-            # examination_session_id must remain equal to seat.examination_session_id
-            # (or only be updated BEFORE seat FK wouldn't break—FK must stay satisfied!).
-            _ = cand
+            # Historical cancelled seating row stays preserved in `examination_seating`;
+            # active candidate uniqueness is enforced via `uq_exam_seating_active_exam_cand`
+            # (`status = 'assigned'`), freeing the candidate for reassignment to any session
+            # within the same examination.
 
             add_exam_audit_event(
                 db,
@@ -3216,16 +3444,17 @@ class ExaminationManagementService:
             identity=identity,
             tenant_ctx=tenant_ctx,
             session_id=seat_session_id,
+            limit=5000,
         )
         for item in items:
             if item.id == seat_row_id:
                 return item
-            raise CampusOSError(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                code="SEAT_HYDRATION_FAILED",
-                title="Internal Error",
-                detail="Updated seating row could not be hydrated.",
-            )
+        raise CampusOSError(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            code="SEAT_HYDRATION_FAILED",
+            title="Internal Error",
+            detail="Updated seating row could not be hydrated.",
+        )
 
 
 def tt_rows_iterable(rows):

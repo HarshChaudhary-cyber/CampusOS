@@ -970,6 +970,118 @@ async def test_examinations_rls_constraints_and_lifecycle() -> None:
                 "result_corrected_post_publication",
             } <= actions
 
+            # 12b. Fix D: DB-enforced audit pairing for published-result corrections (campusos_app)
+            # (i) Metadata-only SQL update WITHOUT audit event -> rejected on commit
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="exam-alpha", source="test")
+                ) as s_no_aud:
+                    await s_no_aud.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = 55, "
+                            "last_corrected_at = now(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = 'Silent metadata spoof attempt' "
+                            "WHERE id = :rid"
+                        ),
+                        {"actor": exam_ctrl_id, "rid": res2["id"]},
+                    )
+
+            # (ii) Audit event pointing to a DIFFERENT result_id -> rejected
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="exam-alpha", source="test")
+                ) as s_wrong_res:
+                    await s_wrong_res.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = 55, "
+                            "last_corrected_at = now(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = 'Mismatched result audit test' "
+                            "WHERE id = :rid"
+                        ),
+                        {"actor": exam_ctrl_id, "rid": res2["id"]},
+                    )
+                    await s_wrong_res.execute(
+                        text(
+                            "INSERT INTO examination_audit_events "
+                            "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:evid, :ta, :eid, :other_rid, :actor, "
+                            "'result_corrected_post_publication', "
+                            "'{\"total_marks_obtained\": \"42.00\"}'::jsonb, "
+                            "'{\"total_marks_obtained\": \"55.00\"}'::jsonb, "
+                            "'Mismatched result audit test')"
+                        ),
+                        {
+                            "evid": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": exam_id,
+                            "other_rid": res1["id"],
+                            "actor": exam_ctrl_id,
+                        },
+                    )
+
+            # (iii) Audit event with mismatched actor or reason -> rejected
+            with pytest.raises(DBAPIError, match="EXAM_RESULT_AUDIT_REQUIRED"):
+                async with app_db.tenant_session(
+                    TenantContext(tenant_id=tenant_a, tenant_slug="exam-alpha", source="test")
+                ) as s_wrong_actor:
+                    await s_wrong_actor.execute(
+                        text(
+                            "UPDATE examination_results SET "
+                            "total_marks_obtained = 55, "
+                            "last_corrected_at = now(), "
+                            "last_corrected_by_user_id = :actor, "
+                            "last_correction_reason = 'Mismatched actor audit test' "
+                            "WHERE id = :rid"
+                        ),
+                        {"actor": exam_ctrl_id, "rid": res2["id"]},
+                    )
+                    await s_wrong_actor.execute(
+                        text(
+                            "INSERT INTO examination_audit_events "
+                            "(id, tenant_id, examination_id, result_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:evid, :ta, :eid, :rid, :other_actor, "
+                            "'result_corrected_post_publication', "
+                            "'{\"total_marks_obtained\": \"42.00\"}'::jsonb, "
+                            "'{\"total_marks_obtained\": \"55.00\"}'::jsonb, "
+                            "'Different reason string')"
+                        ),
+                        {
+                            "evid": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": exam_id,
+                            "rid": res2["id"],
+                            "other_actor": hod_cs_id,
+                        },
+                    )
+
+            # (iv) Verify audit events remain immutable (UPDATE rejected) & res2 unchanged at 42.00
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-alpha", source="test")
+            ) as s_chk:
+                res2_tot = (
+                    await s_chk.execute(
+                        text(
+                            "SELECT total_marks_obtained FROM examination_results WHERE id = :rid"
+                        ),
+                        {"rid": res2["id"]},
+                    )
+                ).scalar_one()
+                assert Decimal(str(res2_tot)) == Decimal("42.00")
+                with pytest.raises(DBAPIError):
+                    await s_chk.execute(
+                        text(
+                            "UPDATE examination_audit_events SET reason = 'tampered' "
+                            "WHERE examination_id = :eid"
+                        ),
+                        {"eid": exam_id},
+                    )
+
             # 13. Maker-checker violation & DST boundary conflict in a supplementary cycle
             sup_course_id = uuid.uuid4()
             sup_off_id = uuid.uuid4()
@@ -1106,8 +1218,835 @@ async def test_examinations_rls_constraints_and_lifecycle() -> None:
             assert self_app_fail.json()["code"] == "MAKER_CHECKER_VIOLATION"
             _ = reg_sec_b_id
 
-        # 14. Verify Alembic downgrade 20261226_0015 -> 20261226_0014 -> head roundtrip
+        # 14. Verify Alembic downgrade 20261226_0016 -> 20261226_0015 -> 20261226_0014 -> head
+        _run_alembic(migration_url, "downgrade", "20261226_0015")
         _run_alembic(migration_url, "downgrade", "20261226_0014")
+        _run_alembic(migration_url, "upgrade", "head")
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()
+
+
+async def test_examinations_seating_timezone_and_scheduling_concurrency() -> None:
+    """
+    CAMPUSOS-015R live PostgreSQL hardening regression tests:
+    - Fix A1/A2/A3: Seating cancellation (3 seats, cancel middle), cross-session reassignment,
+      preserved cancellation history, exam-scoped active seat uniqueness (direct SQL & race).
+    - Fix B1/B2/B3: UTC timezone interval comparisons across date rollovers, rooms,
+      invigilators, students, published timetables, half-open boundaries, and DST hazards.
+    - Fix C: Multi-connection shared-resource advisory lock serialization across exams sharing
+      rooms, invigilators, or students, plus non-overlapping concurrency and migration guard.
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=12,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=12,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app.state.db_manager = app_db
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "TRUNCATE TABLE examination_audit_events, examination_results, "
+                    "examination_marks, examination_seating, examination_candidates, "
+                    "examination_sessions, examination_assessment_components, examinations, "
+                    "examination_cycles, attendance_audit_events, attendance_records, "
+                    "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
+                    "course_registrations, course_sections, course_offerings, "
+                    "student_academic_associations, students, student_number_counters, "
+                    "application_status_history, applications, applicants, "
+                    "admission_cycle_programs, admission_cycles, program_curricula, courses, "
+                    "programs, academic_terms, academic_years, authz_audit_events, "
+                    "membership_role_assignments, membership_invitations, "
+                    "institutional_memberships, departments, platform_role_assignments, "
+                    "auth_audit_events, user_sessions, user_credentials, users, "
+                    "tenant_settings, tenant_profiles, tenants CASCADE;"
+                )
+            )
+            role_rows = (await s.execute(text("SELECT key, id FROM roles"))).all()
+            roles = {str(k): v for k, v in role_rows}
+
+            tenant_a = uuid.uuid4()
+            dept_cs = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Exam Harden Univ', 'exam-harden', 'IN', 'active')"
+                ),
+                {"ta": tenant_a},
+            )
+            ctrl_id = uuid.uuid4()
+            invig1_id = uuid.uuid4()
+            invig2_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO users (id, email, full_name, status, email_verified) VALUES "
+                    "(:ctrl, 'ctrl@harden.edu', 'Controller', 'active', true), "
+                    "(:i1, 'invig1@harden.edu', 'Invigilator 1', 'active', true), "
+                    "(:i2, 'invig2@harden.edu', 'Invigilator 2', 'active', true)"
+                ),
+                {"ctrl": ctrl_id, "i1": invig1_id, "i2": invig2_id},
+            )
+
+        now = datetime.now(UTC)
+        ctrl_mem = uuid.uuid4()
+        year_a = uuid.uuid4()
+        term_a = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        c1_id = uuid.uuid4()
+        c2_id = uuid.uuid4()
+        off1_id = uuid.uuid4()
+        off2_id = uuid.uuid4()
+        sec1_id = uuid.uuid4()
+        sec2_id = uuid.uuid4()
+        room1_id = uuid.uuid4()
+        room2_id = uuid.uuid4()
+        room3_id = uuid.uuid4()
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-harden", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active')"
+                ),
+                {"dcs": dept_cs, "ta": tenant_a},
+            )
+            for mid, uid, rk, stype, scid in (
+                (ctrl_mem, ctrl_id, "exam_controller", "INSTITUTION", None),
+                (uuid.uuid4(), invig1_id, "faculty", "DEPARTMENT", dept_cs),
+                (uuid.uuid4(), invig2_id, "faculty", "DEPARTMENT", dept_cs),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": tenant_a, "uid": uid, "now": now},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:rid, :ta, :mid, :role_id, :stype, :scid)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "mid": mid,
+                        "role_id": roles[rk],
+                        "stype": stype,
+                        "scid": scid,
+                    },
+                )
+
+            await s.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:yid, :ta, 'AY 2026', 'AY26', '2026-01-01', '2026-12-31', 'active')"
+                ),
+                {"yid": year_a, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "status) VALUES "
+                    "(:tid, :ta, :yid, 'Fall 2026', 'F26', '2026-08-01', '2026-12-31', 'active')"
+                ),
+                {"tid": term_a, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) VALUES "
+                    "(:pid, :ta, :dcs, 'B.Tech CS', 'BTCS', 'undergraduate', 8, 'active')"
+                ),
+                {"pid": prog_cs, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO courses "
+                    "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                    "VALUES "
+                    "(:c1, :ta, :dcs, 'CS301', 'Algorithms', 4.0, 'core', 'active'), "
+                    "(:c2, :ta, :dcs, 'CS302', 'Compilers', 4.0, 'core', 'active')"
+                ),
+                {"c1": c1_id, "c2": c2_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_offerings "
+                    "(id, tenant_id, course_id, department_id, academic_year_id, academic_term_id, "
+                    "program_id, status) VALUES "
+                    "(:o1, :ta, :c1, :dcs, :yid, :tid, :pid, 'open'), "
+                    "(:o2, :ta, :c2, :dcs, :yid, :tid, :pid, 'open')"
+                ),
+                {
+                    "o1": off1_id,
+                    "o2": off2_id,
+                    "ta": tenant_a,
+                    "c1": c1_id,
+                    "c2": c2_id,
+                    "dcs": dept_cs,
+                    "yid": year_a,
+                    "tid": term_a,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_sections "
+                    "(id, tenant_id, offering_id, section_code, section_name, max_capacity, "
+                    "current_enrollment, status) VALUES "
+                    "(:s1, :ta, :o1, 'A', 'CS301-A', 30, 3, 'open'), "
+                    "(:s2, :ta, :o2, 'A', 'CS302-A', 30, 1, 'open')"
+                ),
+                {"s1": sec1_id, "s2": sec2_id, "ta": tenant_a, "o1": off1_id, "o2": off2_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_rooms "
+                    "(id, tenant_id, department_id, room_code, room_name, capacity, "
+                    "room_type, status) VALUES "
+                    "(:r1, :ta, :dcs, 'H1', 'Hall 1', 10, 'lecture_hall', 'active'), "
+                    "(:r2, :ta, :dcs, 'H2', 'Hall 2', 10, 'lecture_hall', 'active'), "
+                    "(:r3, :ta, :dcs, 'H3', 'Hall 3', 10, 'lecture_hall', 'active')"
+                ),
+                {"r1": room1_id, "r2": room2_id, "r3": room3_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+
+            # 3 students in sec1; Student 1 also in sec2 (shared-student exam clash test)
+            adm_cyc_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, form_schema, "
+                    "application_seq) "
+                    "VALUES (:cy, :ta, :yid, 'Adm 26', 'ADM26', '2026-01-01', '2026-07-31', "
+                    "'2026-01-01', '2026-07-31', 'closed', '{\"fields\": []}'::jsonb, 3)"
+                ),
+                {"cy": adm_cyc_id, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) "
+                    "VALUES (:id, :ta, :cy, :pid, 100)"
+                ),
+                {"id": uuid.uuid4(), "ta": tenant_a, "cy": adm_cyc_id, "pid": prog_cs},
+            )
+            stu_ids = [uuid.uuid4(), uuid.uuid4(), uuid.uuid4()]
+            for idx, st_id in enumerate(stu_ids, start=1):
+                ap_id = uuid.uuid4()
+                app_id = uuid.uuid4()
+                await s.execute(
+                    text(
+                        "INSERT INTO applicants "
+                        "(id, tenant_id, full_name, normalized_email, status) "
+                        "VALUES (:ap, :ta, :nm, :em, 'active')"
+                    ),
+                    {
+                        "ap": ap_id,
+                        "ta": tenant_a,
+                        "nm": f"Student {idx}",
+                        "em": f"s{idx}@harden.edu",
+                    },
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO applications "
+                        "(id, tenant_id, cycle_id, applicant_id, program_id, application_number, "
+                        "status, submitted_data) VALUES "
+                        "(:aid, :ta, :cy, :ap, :pid, :num, 'approved', '{}'::jsonb)"
+                    ),
+                    {
+                        "aid": app_id,
+                        "ta": tenant_a,
+                        "cy": adm_cyc_id,
+                        "ap": ap_id,
+                        "pid": prog_cs,
+                        "num": f"ADM-{idx}",
+                    },
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO students "
+                        "(id, tenant_id, student_number, admission_application_id, applicant_id, "
+                        "status, enrolled_at) VALUES "
+                        "(:sid, :ta, :sno, :aid, :ap, 'enrolled', :now)"
+                    ),
+                    {
+                        "sid": st_id,
+                        "ta": tenant_a,
+                        "sno": f"STU-2026-0000{idx}",
+                        "aid": app_id,
+                        "ap": ap_id,
+                        "now": now,
+                    },
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO course_registrations "
+                        "(id, tenant_id, student_id, offering_id, section_id, "
+                        "status, registered_at) "
+                        "VALUES (:rid, :ta, :sid, :oid, :sec, 'registered', :now)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "sid": st_id,
+                        "oid": off1_id,
+                        "sec": sec1_id,
+                        "now": now,
+                    },
+                )
+            # Register Student 1 in sec2 as well
+            await s.execute(
+                text(
+                    "INSERT INTO course_registrations "
+                    "(id, tenant_id, student_id, offering_id, section_id, status, registered_at) "
+                    "VALUES (:rid, :ta, :sid, :oid, :sec, 'registered', :now)"
+                ),
+                {
+                    "rid": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "sid": stu_ids[0],
+                    "oid": off2_id,
+                    "sec": sec2_id,
+                    "now": now,
+                },
+            )
+
+            # Published timetable in UTC on Thursday 2026-12-10 19:00-21:00 UTC
+            # (= Friday 2026-12-11 00:30-02:30 Asia/Kolkata -> UTC date rollover check!)
+            tt_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO timetables "
+                    "(id, tenant_id, academic_year_id, academic_term_id, department_id, name, "
+                    "version_number, status, timezone, effective_start_date, effective_end_date) "
+                    "VALUES (:tt, :ta, :yid, :tid, :dcs, 'UTC Timetable', 1, 'draft', 'UTC', "
+                    "'2026-12-01', '2026-12-20')"
+                ),
+                {"tt": tt_id, "ta": tenant_a, "yid": year_a, "tid": term_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO timetable_sessions "
+                    "(id, tenant_id, timetable_id, course_offering_id, course_section_id, "
+                    "room_id, faculty_user_id, day_of_week, start_time, end_time, session_type, "
+                    "effective_start_date, effective_end_date) VALUES "
+                    "(:ts, :ta, :tt, :off, :sec, :r3, :i2, 'thursday', '19:00', '21:00', "
+                    "'lecture', '2026-12-01', '2026-12-20')"
+                ),
+                {
+                    "ts": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "tt": tt_id,
+                    "off": off2_id,
+                    "sec": sec2_id,
+                    "r3": room3_id,
+                    "i2": invig2_id,
+                },
+            )
+            await s.execute(
+                text("UPDATE timetables SET status = 'published' WHERE id = :tt"),
+                {"tt": tt_id},
+            )
+
+        tok_ctrl, csrf_ctrl = "tok-harden-ctrl", "csrf-harden-ctrl"
+        await _bootstrap_session(
+            mig_db,
+            user_id=ctrl_id,
+            tenant_id=tenant_a,
+            membership_id=ctrl_mem,
+            session_token=tok_ctrl,
+            csrf_token=csrf_ctrl,
+        )
+
+        async with (
+            _auth_client(app, session_token=tok_ctrl, csrf_token=csrf_ctrl) as c1,
+            _auth_client(app, session_token=tok_ctrl, csrf_token=csrf_ctrl) as c2,
+        ):
+            cyc = (
+                await c1.post(
+                    "/api/v1/examinations/cycles",
+                    json={
+                        "academic_year_id": str(year_a),
+                        "academic_term_id": str(term_a),
+                        "name": "Harden Cycle",
+                        "code": "HRD-26",
+                        "exam_type": "end_term",
+                        "start_date": "2026-12-01",
+                        "end_date": "2026-12-20",
+                    },
+                )
+            ).json()
+            await c1.post(
+                f"/api/v1/examinations/cycles/{cyc['id']}/transition",
+                json={"target_status": "open"},
+            )
+
+            ex1 = (
+                await c1.post(
+                    "/api/v1/examinations",
+                    json={
+                        "cycle_id": cyc["id"],
+                        "course_section_id": str(sec1_id),
+                        "code": "CS301-EX",
+                        "title": "Algorithms Exam",
+                        "max_marks": 100,
+                        "passing_marks": 40,
+                    },
+                )
+            ).json()
+            ex2 = (
+                await c1.post(
+                    "/api/v1/examinations",
+                    json={
+                        "cycle_id": cyc["id"],
+                        "course_section_id": str(sec2_id),
+                        "code": "CS302-EX",
+                        "title": "Compilers Exam",
+                        "max_marks": 100,
+                        "passing_marks": 40,
+                    },
+                )
+            ).json()
+            ex1_id, ex2_id = ex1["id"], ex2["id"]
+
+            cands_ex1 = (
+                await c1.post(
+                    f"/api/v1/examinations/{ex1_id}/candidates/evaluate",
+                    json={"default_eligible_if_registered": True},
+                )
+            ).json()["items"]
+            assert len(cands_ex1) == 3
+
+            # --- FIX A1/A2/A3: 3 seats, cancel middle, reassign to Session B ---
+            sess_a = (
+                await c1.post(
+                    f"/api/v1/examinations/{ex1_id}/sessions",
+                    json={
+                        "room_id": str(room1_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-10",
+                        "start_time": "09:30",
+                        "end_time": "11:30",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 3,
+                    },
+                )
+            ).json()
+            sess_b = (
+                await c1.post(
+                    f"/api/v1/examinations/{ex1_id}/sessions",
+                    json={
+                        "room_id": str(room2_id),
+                        "invigilator_user_id": str(invig2_id),
+                        "session_date": "2026-12-12",
+                        "start_time": "09:30",
+                        "end_time": "11:30",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 2,
+                    },
+                )
+            ).json()
+            sa_id, sb_id = sess_a["id"], sess_b["id"]
+
+            seats_a = (
+                await c1.post(
+                    f"/api/v1/examinations/sessions/{sa_id}/seating",
+                    json={
+                        "assignments": [
+                            {"candidate_id": cands_ex1[0]["id"], "seat_code": "A-01"},
+                            {"candidate_id": cands_ex1[1]["id"], "seat_code": "A-02"},
+                            {"candidate_id": cands_ex1[2]["id"], "seat_code": "A-03"},
+                        ]
+                    },
+                )
+            ).json()["items"]
+            assert len(seats_a) == 3
+            mid_seat = next(x for x in seats_a if x["seat_code"] == "A-02")
+            first_seat = next(x for x in seats_a if x["seat_code"] == "A-01")
+
+            # A1 regression: cancelling middle seat must return 200 (not SEAT_HYDRATION_FAILED)
+            cancel_mid = await c1.post(
+                f"/api/v1/examinations/seating/{mid_seat['id']}/cancel",
+                json={"reason": "Moved to overflow room B"},
+            )
+            assert cancel_mid.status_code == 200, cancel_mid.text
+            assert cancel_mid.json()["id"] == mid_seat["id"]
+            assert cancel_mid.json()["status"] == "cancelled"
+
+            # Reassign cancelled middle candidate to Session B -> succeeds & preserves Session A row
+            reassign_b = await c1.post(
+                f"/api/v1/examinations/sessions/{sb_id}/seating",
+                json={
+                    "assignments": [
+                        {"candidate_id": mid_seat["candidate_id"], "seat_code": "B-01"}
+                    ]
+                },
+            )
+            assert reassign_b.status_code == 200, reassign_b.text
+            assert len(reassign_b.json()["items"]) == 1
+
+            sess_a_after = (
+                await c1.get(f"/api/v1/examinations/sessions/{sa_id}/seating")
+            ).json()["items"]
+            assert any(
+                x["id"] == mid_seat["id"] and x["status"] == "cancelled" for x in sess_a_after
+            )
+            cands_after = (
+                await c1.get(f"/api/v1/examinations/{ex1_id}/candidates")
+            ).json()["items"]
+            moved_cand = next(x for x in cands_after if x["id"] == mid_seat["candidate_id"])
+            assert moved_cand["examination_session_id"] == sb_id
+            assert moved_cand["seat_code"] == "B-01"
+
+            # Candidate already seated in Session A cannot be seated in Session B (API + direct SQL)
+            dup_cross = await c1.post(
+                f"/api/v1/examinations/sessions/{sb_id}/seating",
+                json={
+                    "assignments": [
+                        {"candidate_id": first_seat["candidate_id"], "seat_code": "B-02"}
+                    ]
+                },
+            )
+            assert dup_cross.status_code == 409
+            assert dup_cross.json()["code"] == "EXAM_CANDIDATE_ALREADY_SEATED"
+
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-harden", source="test")
+            ) as s_dup:
+                with pytest.raises(DBAPIError):
+                    await s_dup.execute(
+                        text(
+                            "INSERT INTO examination_seating "
+                            "(id, tenant_id, examination_id, examination_session_id, candidate_id, "
+                            "room_id, seat_code, status, assigned_at) VALUES "
+                            "(:id, :ta, :eid, :sb, :cid, :r2, 'B-02', 'assigned', now())"
+                        ),
+                        {
+                            "id": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": ex1_id,
+                            "sb": sb_id,
+                            "cid": first_seat["candidate_id"],
+                            "r2": room2_id,
+                        },
+                    )
+
+            # Concurrent attempt to seat 3rd candidate into Session A vs Session B simultaneously
+            third_seat = next(x for x in seats_a if x["seat_code"] == "A-03")
+            await c1.post(
+                f"/api/v1/examinations/seating/{third_seat['id']}/cancel",
+                json={"reason": "Reset for concurrent cross-session test"},
+            )
+            cross_race = await asyncio.gather(
+                c1.post(
+                    f"/api/v1/examinations/sessions/{sa_id}/seating",
+                    json={
+                        "assignments": [
+                            {"candidate_id": third_seat["candidate_id"], "seat_code": "A-04"}
+                        ]
+                    },
+                ),
+                c2.post(
+                    f"/api/v1/examinations/sessions/{sb_id}/seating",
+                    json={
+                        "assignments": [
+                            {"candidate_id": third_seat["candidate_id"], "seat_code": "B-02"}
+                        ]
+                    },
+                ),
+            )
+            assert sorted(r.status_code for r in cross_race) == [200, 409]
+
+            # --- FIX B: Cross-timezone UTC instant comparisons (including UTC date rollover) ---
+            # ex1 Session A is 2026-12-10 09:30-11:30 IST == 04:00-06:00 UTC (room1/invig1/stu1).
+            # Same UTC instant in UTC timezone -> MUST conflict on room/invig/student!
+            tz_room_conf = await c1.post(
+                f"/api/v1/examinations/{ex2_id}/sessions",
+                json={
+                    "room_id": str(room1_id),
+                    "invigilator_user_id": str(invig2_id),
+                    "session_date": "2026-12-10",
+                    "start_time": "04:30",
+                    "end_time": "06:30",
+                    "timezone": "UTC",
+                    "allocated_capacity": 5,
+                },
+            )
+            assert tz_room_conf.status_code == 409
+            assert tz_room_conf.json()["code"] == "EXAM_SCHEDULING_CONFLICT"
+
+            # Published UTC timetable on Thursday 2026-12-10 19:00-21:00 UTC (room3, invig2)
+            # conflicts with Friday 2026-12-11 00:30-02:30 Asia/Kolkata across local date boundary!
+            rollover_tt_conf = await c1.post(
+                f"/api/v1/examinations/{ex2_id}/sessions",
+                json={
+                    "room_id": str(room3_id),
+                    "invigilator_user_id": str(invig1_id),
+                    "session_date": "2026-12-11",
+                    "start_time": "00:30",
+                    "end_time": "02:30",
+                    "timezone": "Asia/Kolkata",
+                    "allocated_capacity": 5,
+                },
+            )
+            assert rollover_tt_conf.status_code == 409
+            assert "UTC Timetable" in rollover_tt_conf.text
+
+            # Half-open exact boundary: 2026-12-10 06:00-08:00 UTC starts when Session A ends
+            boundary_ok = await c1.post(
+                f"/api/v1/examinations/{ex2_id}/sessions",
+                json={
+                    "room_id": str(room1_id),
+                    "invigilator_user_id": str(invig1_id),
+                    "session_date": "2026-12-10",
+                    "start_time": "06:00",
+                    "end_time": "08:00",
+                    "timezone": "UTC",
+                    "allocated_capacity": 5,
+                },
+            )
+            assert boundary_ok.status_code == 201, boundary_ok.text
+
+            # --- FIX C: Real concurrent scheduling across two different exams ---
+            # Create ex3 on a disjoint section/course for isolated room and invigilator races.
+            c3_id = uuid.uuid4()
+            off3_id = uuid.uuid4()
+            sec3_id = uuid.uuid4()
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tenant_a, tenant_slug="exam-harden", source="test")
+            ) as s3:
+                await s3.execute(
+                    text(
+                        "INSERT INTO courses "
+                        "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                        "VALUES (:c3, :ta, :dcs, 'CS303', 'Networks', 4.0, 'core', 'active')"
+                    ),
+                    {"c3": c3_id, "ta": tenant_a, "dcs": dept_cs},
+                )
+                await s3.execute(
+                    text(
+                        "INSERT INTO course_offerings "
+                        "(id, tenant_id, course_id, department_id, academic_year_id, "
+                        "academic_term_id, program_id, status) "
+                        "VALUES (:o3, :ta, :c3, :dcs, :yid, :tid, :pid, 'open')"
+                    ),
+                    {
+                        "o3": off3_id,
+                        "ta": tenant_a,
+                        "c3": c3_id,
+                        "dcs": dept_cs,
+                        "yid": year_a,
+                        "tid": term_a,
+                        "pid": prog_cs,
+                    },
+                )
+                await s3.execute(
+                    text(
+                        "INSERT INTO course_sections "
+                        "(id, tenant_id, offering_id, section_code, section_name, max_capacity, "
+                        "current_enrollment, status) "
+                        "VALUES (:s3, :ta, :o3, 'A', 'CS303-A', 30, 0, 'open')"
+                    ),
+                    {"s3": sec3_id, "ta": tenant_a, "o3": off3_id},
+                )
+            ex3 = (
+                await c1.post(
+                    "/api/v1/examinations",
+                    json={
+                        "cycle_id": cyc["id"],
+                        "course_section_id": str(sec3_id),
+                        "code": "CS303-EX",
+                        "title": "Networks Exam",
+                        "max_marks": 100,
+                        "passing_marks": 40,
+                    },
+                )
+            ).json()
+            ex3_id = ex3["id"]
+
+            # Race 1: Concurrent SAME ROOM on two different exams (disjoint invigilators & students)
+            room_race = await asyncio.gather(
+                c1.post(
+                    f"/api/v1/examinations/{ex2_id}/sessions",
+                    json={
+                        "room_id": str(room1_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-15",
+                        "start_time": "09:00",
+                        "end_time": "11:00",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 5,
+                    },
+                ),
+                c2.post(
+                    f"/api/v1/examinations/{ex3_id}/sessions",
+                    json={
+                        "room_id": str(room1_id),
+                        "invigilator_user_id": str(invig2_id),
+                        "session_date": "2026-12-15",
+                        "start_time": "04:00",
+                        "end_time": "06:00",
+                        "timezone": "UTC",
+                        "allocated_capacity": 5,
+                    },
+                ),
+            )
+            assert sorted(r.status_code for r in room_race) == [201, 409]
+
+            # Race 2: Concurrent SAME INVIGILATOR across DIFFERENT rooms & exams
+            invig_race = await asyncio.gather(
+                c1.post(
+                    f"/api/v1/examinations/{ex2_id}/sessions",
+                    json={
+                        "room_id": str(room2_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-16",
+                        "start_time": "10:00",
+                        "end_time": "12:00",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 5,
+                    },
+                ),
+                c2.post(
+                    f"/api/v1/examinations/{ex3_id}/sessions",
+                    json={
+                        "room_id": str(room3_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-16",
+                        "start_time": "05:00",
+                        "end_time": "07:00",
+                        "timezone": "UTC",
+                        "allocated_capacity": 5,
+                    },
+                ),
+            )
+            assert sorted(r.status_code for r in invig_race) == [201, 409]
+
+            # Race 3: Concurrent SAME STUDENT (Student 1 in ex1 & ex2), different rooms/invigilators
+            # Ensure ex2 has candidates evaluated so ex1/ex2 student clash triggers symmetrically
+            await c1.post(
+                f"/api/v1/examinations/{ex2_id}/candidates/evaluate",
+                json={"default_eligible_if_registered": True},
+            )
+            stu_race = await asyncio.gather(
+                c1.post(
+                    f"/api/v1/examinations/{ex1_id}/sessions",
+                    json={
+                        "room_id": str(room2_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-17",
+                        "start_time": "09:00",
+                        "end_time": "11:00",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 5,
+                    },
+                ),
+                c2.post(
+                    f"/api/v1/examinations/{ex2_id}/sessions",
+                    json={
+                        "room_id": str(room3_id),
+                        "invigilator_user_id": str(invig2_id),
+                        "session_date": "2026-12-17",
+                        "start_time": "04:00",
+                        "end_time": "06:00",
+                        "timezone": "UTC",
+                        "allocated_capacity": 5,
+                    },
+                ),
+            )
+            assert sorted(r.status_code for r in stu_race) == [201, 409]
+
+            # Race 4: Concurrent NON-OVERLAPPING sessions sharing room/invigilator -> both ok!
+            non_ov_race = await asyncio.gather(
+                c1.post(
+                    f"/api/v1/examinations/{ex1_id}/sessions",
+                    json={
+                        "room_id": str(room1_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-18",
+                        "start_time": "09:00",
+                        "end_time": "11:00",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 5,
+                    },
+                ),
+                c2.post(
+                    f"/api/v1/examinations/{ex2_id}/sessions",
+                    json={
+                        "room_id": str(room1_id),
+                        "invigilator_user_id": str(invig1_id),
+                        "session_date": "2026-12-18",
+                        "start_time": "11:00",
+                        "end_time": "13:00",
+                        "timezone": "Asia/Kolkata",
+                        "allocated_capacity": 5,
+                    },
+                ),
+            )
+            assert [r.status_code for r in non_ov_race] == [201, 201]
+
+        # Downgrade 0016 -> 0015 MUST fail closed while multi-session seating history exists
+        with pytest.raises(subprocess.CalledProcessError):
+            _run_alembic(migration_url, "downgrade", "20261226_0015")
+
+        # Clean disposable schema & verify 0016 -> 0015 -> 0016 upgrade/downgrade/upgrade succeeds
+        async with mig_db.unscoped_session() as s_clean:
+            await s_clean.execute(
+                text(
+                    "TRUNCATE TABLE examination_audit_events, examination_results, "
+                    "examination_marks, examination_seating, examination_candidates, "
+                    "examination_sessions, examination_assessment_components, examinations, "
+                    "examination_cycles, timetable_sessions, timetables, academic_rooms, "
+                    "course_registrations, course_sections, course_offerings, "
+                    "students, applications, applicants, admission_cycles, courses, "
+                    "programs, academic_terms, academic_years, institutional_memberships, "
+                    "departments, user_sessions, users, tenants CASCADE;"
+                )
+            )
+        _run_alembic(migration_url, "downgrade", "20261226_0015")
         _run_alembic(migration_url, "upgrade", "head")
     finally:
         await app_db.dispose()

@@ -1,5 +1,5 @@
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -18,6 +18,11 @@ from app.modules.examinations.schemas import (
     GradingBandInput,
     GradingScaleConfig,
     MarkEntryInput,
+)
+from app.modules.examinations.service import (
+    _advisory_lock_key,
+    resolve_session_utc_interval,
+    utc_intervals_overlap,
 )
 
 
@@ -280,3 +285,60 @@ def test_result_computation_explicit_grading_and_component_pass_rules() -> None:
         "A",
         "pass",
     )
+
+
+def test_resolve_session_utc_interval_and_cross_timezone_overlaps() -> None:
+    # 1. Same instant expressed in UTC (04:00-07:00) and Asia/Kolkata (09:30-12:30)
+    ist_s, ist_e = resolve_session_utc_interval(
+        date(2026, 12, 10), time(9, 30), time(12, 30), "Asia/Kolkata"
+    )
+    utc_s, utc_e = resolve_session_utc_interval(
+        date(2026, 12, 10), time(4, 0), time(7, 0), "UTC"
+    )
+    assert ist_s == datetime(2026, 12, 10, 4, 0, tzinfo=UTC)
+    assert ist_e == datetime(2026, 12, 10, 7, 0, tzinfo=UTC)
+    assert (ist_s, ist_e) == (utc_s, utc_e)
+    assert utc_intervals_overlap(ist_s, ist_e, utc_s, utc_e) is True
+
+    # 2. Same local clock strings (09:30-11:30) in IST vs UTC are non-overlapping in UTC
+    utc_later_s, utc_later_e = resolve_session_utc_interval(
+        date(2026, 12, 10), time(9, 30), time(11, 30), "UTC"
+    )
+    assert utc_intervals_overlap(ist_s, ist_e, utc_later_s, utc_later_e) is False
+
+    # 3. Half-open boundary: [04:00Z, 07:00Z) vs [07:00Z, 09:00Z) do NOT overlap
+    ist_next_s, ist_next_e = resolve_session_utc_interval(
+        date(2026, 12, 10), time(12, 30), time(14, 30), "Asia/Kolkata"
+    )
+    assert ist_next_s == utc_e
+    assert utc_intervals_overlap(utc_s, utc_e, ist_next_s, ist_next_e) is False
+
+    # 4. UTC date-boundary rollover: 2026-12-11 00:30-02:30 IST == 2026-12-10 19:00-21:00 UTC
+    ist_night_s, ist_night_e = resolve_session_utc_interval(
+        date(2026, 12, 11), time(0, 30), time(2, 30), "Asia/Kolkata"
+    )
+    utc_eve_s, utc_eve_e = resolve_session_utc_interval(
+        date(2026, 12, 10), time(20, 0), time(22, 0), "UTC"
+    )
+    assert ist_night_s == datetime(2026, 12, 10, 19, 0, tzinfo=UTC)
+    assert utc_intervals_overlap(ist_night_s, ist_night_e, utc_eve_s, utc_eve_e) is True
+
+    # 5. DST nonexistent & ambiguous intervals fail closed without silent fold fallback
+    with pytest.raises(ValueError, match="spring-forward"):
+        resolve_session_utc_interval(
+            date(2026, 3, 29), time(0, 30), time(2, 30), "Europe/London"
+        )
+    with pytest.raises(ValueError, match="ambiguous"):
+        resolve_session_utc_interval(
+            date(2026, 10, 25), time(0, 30), time(2, 30), "Europe/London"
+        )
+
+    # 6. Unknown timezone fails closed
+    with pytest.raises(ValueError, match="Invalid IANA timezone"):
+        resolve_session_utc_interval(date(2026, 12, 10), time(9, 0), time(11, 0), "Mars/Olympus")
+
+    # 7. Deterministic advisory lock key across calls and resource kinds
+    tid = uuid.UUID("11111111-1111-1111-1111-111111111111")
+    rid = uuid.UUID("22222222-2222-2222-2222-222222222222")
+    assert _advisory_lock_key("room", tid, rid) == _advisory_lock_key("room", tid, rid)
+    assert _advisory_lock_key("room", tid, rid) != _advisory_lock_key("invig", tid, rid)

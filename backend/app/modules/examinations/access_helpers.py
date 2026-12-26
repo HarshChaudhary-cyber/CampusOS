@@ -84,12 +84,15 @@ def raise_exam_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             title="Seat Already Occupied",
             detail="This seat code is already assigned in this examination session.",
         ) from exc
-    if "uq_exam_seating_active_cand" in constraint:
+    if (
+        "uq_exam_seating_active_cand" in constraint
+        or "uq_exam_seating_active_exam_cand" in constraint
+    ):
         raise CampusOSError(
             status_code=status.HTTP_409_CONFLICT,
             code="EXAM_CANDIDATE_ALREADY_SEATED",
             title="Candidate Already Seated",
-            detail="This candidate already has an active seat assignment in this session.",
+            detail="This candidate already has an active seat assignment in this examination.",
         ) from exc
     if "EXAM_SESSION_CAPACITY_EXCEEDED" in msg:
         raise CampusOSError(
@@ -122,6 +125,16 @@ def raise_exam_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             detail=(
                 "Component marks are immutable after result publication. "
                 "Use an authorized post-publication result correction workflow."
+            ),
+        ) from exc
+    if "EXAM_RESULT_AUDIT_REQUIRED" in msg:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="EXAM_RESULT_AUDIT_REQUIRED",
+            title="Published Result Audit Required",
+            detail=(
+                "Published result corrections require a matching audit event recorded "
+                "in the same transaction."
             ),
         ) from exc
     if "EXAM_RESULT_PUBLISHED_IMMUTABLE" in msg:

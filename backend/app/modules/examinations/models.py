@@ -388,13 +388,15 @@ class ExaminationSession(Base, TimestampMixin):
 
 class ExaminationCandidate(Base, TimestampMixin):
     """
-    Canonical examination candidate linked to Student, CourseRegistration, Examination,
-    and optional ExaminationSession (`examination_candidates` table).
+    Canonical examination candidate linked to Student, CourseRegistration, and Examination
+    (`examination_candidates` table).
 
     Composite FKs guarantee:
     1) `course_section_id` matches the parent `Examination`.
     2) `course_registration_id` belongs to BOTH `student_id` AND `course_section_id`.
-    3) Any non-null `examination_session_id` belongs to the same `examination_id`.
+    3) Active seating is tracked in `examination_seating` under examination-scoped partial
+       unique index `uq_exam_seating_active_exam_cand`, permitting cancellation and
+       reassignment across sessions within the same examination while retaining history.
     """
 
     __tablename__ = "examination_candidates"
@@ -418,13 +420,6 @@ class ExaminationCandidate(Base, TimestampMixin):
             "student_id",
             "id",
             name="uq_exam_cand_tenant_exam_stu_id",
-        ),
-        UniqueConstraint(
-            "tenant_id",
-            "examination_id",
-            "examination_session_id",
-            "id",
-            name="uq_exam_cand_tenant_exam_sess_id",
         ),
         ForeignKeyConstraint(
             ["tenant_id", "course_section_id", "examination_id"],
@@ -451,16 +446,6 @@ class ExaminationCandidate(Base, TimestampMixin):
                 "course_registrations.id",
             ],
             name="fk_exam_cand_tenant_reg_sec_student",
-            ondelete="RESTRICT",
-        ),
-        ForeignKeyConstraint(
-            ["tenant_id", "examination_id", "examination_session_id"],
-            [
-                "examination_sessions.tenant_id",
-                "examination_sessions.examination_id",
-                "examination_sessions.id",
-            ],
-            name="fk_exam_cand_tenant_exam_session",
             ondelete="RESTRICT",
         ),
         CheckConstraint(
@@ -493,9 +478,6 @@ class ExaminationCandidate(Base, TimestampMixin):
     course_section_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     student_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     course_registration_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    examination_session_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), nullable=True
-    )
     hall_ticket_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
     eligibility_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     eligibility_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -530,8 +512,9 @@ class ExaminationSeating(Base, TimestampMixin):
     Examination seating assignment linking Candidate, ExaminationSession, and Room
     (`examination_seating` table).
 
-    Partial unique indexes guarantee one active `'assigned'` seat per candidate and
-    no duplicate `'assigned'` `seat_code` within an ExaminationSession.
+    Partial unique indexes guarantee one active `'assigned'` seat per candidate across the
+    entire examination (`uq_exam_seating_active_exam_cand`) and no duplicate `'assigned'`
+    `seat_code` within an ExaminationSession.
     """
 
     __tablename__ = "examination_seating"
@@ -558,14 +541,13 @@ class ExaminationSeating(Base, TimestampMixin):
             ondelete="RESTRICT",
         ),
         ForeignKeyConstraint(
-            ["tenant_id", "examination_id", "examination_session_id", "candidate_id"],
+            ["tenant_id", "examination_id", "candidate_id"],
             [
                 "examination_candidates.tenant_id",
                 "examination_candidates.examination_id",
-                "examination_candidates.examination_session_id",
                 "examination_candidates.id",
             ],
-            name="fk_exam_seat_tenant_cand_sess",
+            name="fk_exam_seat_tenant_exam_cand",
             ondelete="RESTRICT",
         ),
         CheckConstraint("char_length(btrim(seat_code)) >= 1", name="ck_exam_seat_code_nonempty"),
@@ -579,9 +561,9 @@ class ExaminationSeating(Base, TimestampMixin):
             postgresql_where=text("status = 'assigned'"),
         ),
         Index(
-            "uq_exam_seating_active_cand",
+            "uq_exam_seating_active_exam_cand",
             "tenant_id",
-            "examination_session_id",
+            "examination_id",
             "candidate_id",
             unique=True,
             postgresql_where=text("status = 'assigned'"),

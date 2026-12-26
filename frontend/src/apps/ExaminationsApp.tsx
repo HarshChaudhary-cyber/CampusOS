@@ -1838,6 +1838,7 @@ export function ExaminationsApp() {
                       {eligibleCandidates.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.student_number} — {c.student_full_name}
+                          {c.seat_code ? ` (${c.seat_code})` : " (Unseated)"}
                         </option>
                       ))}
                     </select>
@@ -1889,6 +1890,11 @@ export function ExaminationsApp() {
                           <td className="px-3 py-2">{seat.room_code}</td>
                           <td className="px-3 py-2">
                             <StatusBadge label={seat.status} tone={statusTone(seat.status)} />
+                            {seat.notes && (
+                              <div className="text-[11px] text-[var(--campus-muted)] mt-0.5">
+                                {seat.notes}
+                              </div>
+                            )}
                           </td>
                           {canManageSeating && (
                             <td className="px-3 py-2">
@@ -1909,7 +1915,12 @@ export function ExaminationsApp() {
                                           await cancelSeatingAssignment(seat.id, cancelSeatReason);
                                           setCancelSeatId(null);
                                           setCancelSeatReason("");
-                                          const res = await fetchSessionSeating(selectedSession.id);
+                                          const [res] = await Promise.all([
+                                            fetchSessionSeating(selectedSession.id),
+                                            selectedExam
+                                              ? loadExamDetails(selectedExam.id)
+                                              : Promise.resolve(),
+                                          ]);
                                           setSeatingList(res.items);
                                           setFeedbackMsg(`Cancelled seat ${seat.seat_code}.`);
                                         })
