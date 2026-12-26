@@ -829,3 +829,245 @@ export interface TimetableDetailItem extends TimetableItem {
   sessions: TimetableSessionItem[];
   validation: TimetableValidationResponse;
 }
+
+export type AttendanceSessionStatus = "open" | "submitted" | "locked";
+export type AttendanceMarkStatus = "present" | "absent" | "late" | "excused";
+export type AttendanceAuditAction =
+  | "session_opened"
+  | "records_marked"
+  | "session_submitted"
+  | "session_locked"
+  | "session_reopened"
+  | "record_corrected";
+
+export interface AttendanceSummaryCounts {
+  eligible_count: number;
+  marked_count: number;
+  unmarked_count: number;
+  present_count: number;
+  absent_count: number;
+  late_count: number;
+  excused_count: number;
+}
+
+export interface ScheduledOccurrenceItem {
+  timetable_id: string;
+  timetable_name: string;
+  timetable_timezone: string;
+  timetable_session_id: string;
+  academic_year_id: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  course_offering_id: string;
+  course_code: string;
+  course_title: string;
+  course_section_id: string;
+  section_code: string;
+  section_name: string;
+  room_id: string;
+  room_code: string;
+  room_name: string;
+  faculty_user_id: string | null;
+  faculty_name: string | null;
+  session_type: string;
+  day_of_week: string;
+  occurrence_date: string;
+  scheduled_start_time: string;
+  scheduled_end_time: string;
+  eligible_student_count: number;
+  attendance_session_id: string | null;
+  attendance_status: AttendanceSessionStatus | null;
+  summary: AttendanceSummaryCounts | null;
+  can_open: boolean;
+  can_mark: boolean;
+}
+
+export interface AttendanceRosterEntry {
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  institutional_email: string | null;
+  student_status: string;
+  course_registration_id: string;
+  registration_status: string;
+  registration_active: boolean;
+  attendance_record_id: string | null;
+  attendance_status: AttendanceMarkStatus | null;
+  remark: string | null;
+  marked_at: string | null;
+  marked_by_user_id: string | null;
+  marked_by_name: string | null;
+  last_corrected_at: string | null;
+  last_corrected_by_user_id: string | null;
+  last_corrected_by_name: string | null;
+  last_correction_reason: string | null;
+}
+
+export interface AttendanceAuditEventItem {
+  id: string;
+  tenant_id: string;
+  attendance_session_id: string;
+  attendance_record_id: string | null;
+  student_id: string | null;
+  student_number: string | null;
+  student_name: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: AttendanceAuditAction;
+  previous_status: string | null;
+  new_status: string | null;
+  reason: string | null;
+  metadata_json: Record<string, unknown> | null;
+  correlation_id: string | null;
+  created_at: string;
+}
+
+export interface AttendanceSessionItem {
+  id: string;
+  tenant_id: string;
+  academic_year_id: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  timetable_id: string;
+  timetable_name: string;
+  timetable_session_id: string;
+  course_offering_id: string;
+  course_code: string;
+  course_title: string;
+  course_section_id: string;
+  section_code: string;
+  section_name: string;
+  faculty_user_id: string | null;
+  faculty_name: string | null;
+  occurrence_date: string;
+  scheduled_start_time: string;
+  scheduled_end_time: string;
+  timezone: string;
+  status: AttendanceSessionStatus;
+  notes: string | null;
+  opened_at: string;
+  opened_by_user_id: string | null;
+  submitted_at: string | null;
+  submitted_by_user_id: string | null;
+  locked_at: string | null;
+  locked_by_user_id: string | null;
+  last_reopened_at: string | null;
+  last_reopened_by_user_id: string | null;
+  last_reopen_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  summary: AttendanceSummaryCounts;
+}
+
+export interface AttendanceSessionDetailItem extends AttendanceSessionItem {
+  roster: AttendanceRosterEntry[];
+  audit_events: AttendanceAuditEventItem[];
+  can_mark: boolean;
+  can_submit: boolean;
+  can_lock: boolean;
+  can_correct: boolean;
+}
+
+export interface AttendanceSessionCreateRequest {
+  timetable_session_id: string;
+  occurrence_date: string;
+  notes?: string | null;
+}
+
+export interface AttendanceRecordMarkInput {
+  student_id: string;
+  status: AttendanceMarkStatus;
+  remark?: string | null;
+}
+
+export interface AttendanceRecordsUpsertRequest {
+  records: AttendanceRecordMarkInput[];
+}
+
+export interface AttendanceReopenRequest {
+  reason: string;
+}
+
+export interface AttendanceCorrectionRequest {
+  reason: string;
+  corrections: AttendanceRecordMarkInput[];
+}
+
+export interface SectionAttendanceSummaryItem {
+  course_offering_id: string;
+  course_code: string;
+  course_title: string;
+  course_section_id: string;
+  section_code: string;
+  section_name: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  academic_term_id: string;
+  academic_term_code: string;
+  academic_term_name: string;
+  total_sessions: number;
+  open_sessions: number;
+  submitted_sessions: number;
+  locked_sessions: number;
+  total_marked_records: number;
+  present_count: number;
+  late_count: number;
+  excused_count: number;
+  absent_count: number;
+  attendance_rate_percent: number | null;
+}
+
+export interface StudentAttendanceSummaryItem {
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  course_offering_id: string;
+  course_code: string;
+  course_title: string;
+  course_section_id: string;
+  section_code: string;
+  total_marked_sessions: number;
+  present_count: number;
+  late_count: number;
+  excused_count: number;
+  absent_count: number;
+  attended_count: number;
+  attendance_rate_percent: number | null;
+}
+
+export interface AttendanceCourseSummariesResponse {
+  sections: SectionAttendanceSummaryItem[];
+  students: StudentAttendanceSummaryItem[];
+}
+
+export interface StudentSelfRecordItem {
+  attendance_record_id: string;
+  attendance_session_id: string;
+  occurrence_date: string;
+  scheduled_start_time: string;
+  scheduled_end_time: string;
+  session_status: AttendanceSessionStatus;
+  course_code: string;
+  course_title: string;
+  section_code: string;
+  status: AttendanceMarkStatus;
+  remark: string | null;
+  marked_at: string;
+}
+
+export interface StudentSelfAttendanceResponse {
+  student_id: string | null;
+  student_number: string | null;
+  student_name: string | null;
+  course_summaries: StudentAttendanceSummaryItem[];
+  recent_records: StudentSelfRecordItem[];
+}

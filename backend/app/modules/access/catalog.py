@@ -382,6 +382,59 @@ ACADEMIC_TIMETABLE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+ATTENDANCE_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.session.view"),
+        code="attendance.session.view",
+        scope_category="institutional",
+        description="View scheduled class occurrences, attendance sessions, and eligible rosters.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.session.create"),
+        code="attendance.session.create",
+        scope_category="institutional",
+        description="Open an attendance session for an eligible published timetable occurrence.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.record.mark"),
+        code="attendance.record.mark",
+        scope_category="institutional",
+        description="Mark or update student attendance records inside an open attendance session.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.session.submit"),
+        code="attendance.session.submit",
+        scope_category="institutional",
+        description="Submit a completed open attendance session for academic record.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.session.lock"),
+        code="attendance.session.lock",
+        scope_category="institutional",
+        description="Lock a submitted attendance session against further ordinary edits.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.record.correct"),
+        code="attendance.record.correct",
+        scope_category="institutional",
+        description=(
+            "Reopen or perform audited corrections on submitted or locked attendance sessions."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.report.view"),
+        code="attendance.report.view",
+        scope_category="institutional",
+        description="View attendance history, course summaries, and session audit logs.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "attendance.self.view"),
+        code="attendance.self.view",
+        scope_category="institutional",
+        description="View own student attendance records and session summaries.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -389,6 +442,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *SIS_PERMISSION_CATALOG,
     *ACADEMIC_REGISTRATION_PERMISSION_CATALOG,
     *ACADEMIC_TIMETABLE_PERMISSION_CATALOG,
+    *ATTENDANCE_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -776,6 +830,44 @@ ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+ATTENDANCE_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "attendance.session.view",
+        "attendance.session.create",
+        "attendance.record.mark",
+        "attendance.session.submit",
+        "attendance.session.lock",
+        "attendance.record.correct",
+        "attendance.report.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "attendance.session.view",
+        "attendance.session.create",
+        "attendance.record.mark",
+        "attendance.session.submit",
+        "attendance.session.lock",
+        "attendance.record.correct",
+        "attendance.report.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "attendance.session.view",
+        "attendance.session.create",
+        "attendance.record.mark",
+        "attendance.session.submit",
+        "attendance.session.lock",
+        "attendance.record.correct",
+        "attendance.report.view",
+    ),
+    RoleKey.FACULTY: (
+        "attendance.session.view",
+        "attendance.session.create",
+        "attendance.record.mark",
+        "attendance.session.submit",
+        "attendance.report.view",
+    ),
+    RoleKey.STUDENT: ("attendance.self.view",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -784,6 +876,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *SIS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ACADEMIC_REGISTRATION_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *ACADEMIC_TIMETABLE_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *ATTENDANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

@@ -70,7 +70,7 @@ async function mockAuthAndAccessBackend(page: Page) {
               "academic.curriculum.view",
               "academic.curriculum.manage",
             ]
-          : ["institution.view", "student.self.view"]
+          : ["institution.view", "student.self.view", "attendance.self.view"]
         : [],
       platform_roles: [],
       platform_permissions: [],
@@ -192,6 +192,20 @@ async function mockAuthAndAccessBackend(page: Page) {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({ tenant_id: currentUserPayload().tenant_id, items: [] }),
+      });
+    }
+
+    if (url.endsWith("/attendance/self/summary")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          student_id: null,
+          student_number: null,
+          student_name: null,
+          course_summaries: [],
+          recent_records: [],
+        }),
       });
     }
 

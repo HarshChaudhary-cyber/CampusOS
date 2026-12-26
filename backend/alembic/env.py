@@ -39,6 +39,11 @@ from app.modules.admissions.models import (  # noqa: F401 — register admission
     Application,
     ApplicationStatusHistory,
 )
+from app.modules.attendance.models import (  # noqa: F401 — register attendance metadata
+    AttendanceAuditEvent,
+    AttendanceRecord,
+    AttendanceSession,
+)
 from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     AuthAuditEvent,
     User,

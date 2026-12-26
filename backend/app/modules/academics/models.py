@@ -509,6 +509,7 @@ class CourseRegistration(Base, TimestampMixin):
 
     __tablename__ = "course_registrations"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_course_reg_tenant_id_id"),
         ForeignKeyConstraint(
             ["tenant_id", "student_id"],
             ["students.tenant_id", "students.id"],
@@ -781,6 +782,7 @@ class TimetableSession(Base, TimestampMixin):
 
     __tablename__ = "timetable_sessions"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_tt_sessions_tenant_id_id"),
         ForeignKeyConstraint(
             ["tenant_id", "timetable_id"],
             ["timetables.tenant_id", "timetables.id"],

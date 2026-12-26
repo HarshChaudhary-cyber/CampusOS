@@ -9,6 +9,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { AttendanceApp } from "@/apps/AttendanceApp";
 import { SisApp } from "@/apps/SisApp";
 
 export default async function ModuleRoutePage({
@@ -39,7 +40,7 @@ export default async function ModuleRoutePage({
 
           <div className="p-6 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-4">
             <div>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-[#8264E8]">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#6040C8] dark:text-[#A892F8]">
                 {mod.workspace} Workspace · {mod.category}
               </span>
               <h1 className="text-lg font-bold mt-1">{mod.title}</h1>
@@ -56,6 +57,8 @@ export default async function ModuleRoutePage({
               <AdmissionsApp />
             ) : mod.id === "sis" ? (
               <SisApp />
+            ) : mod.id === "attendance" ? (
+              <AttendanceApp />
             ) : (
               <EmptyState
                 title="Module Route Reserved (Foundation Milestone)"

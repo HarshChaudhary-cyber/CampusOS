@@ -80,7 +80,8 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE timetable_sessions, timetables, academic_rooms, "
+                    "TRUNCATE TABLE attendance_audit_events, attendance_records, "
+                    "attendance_sessions, timetable_sessions, timetables, academic_rooms, "
                     "course_registrations, course_sections, course_offerings, "
                     "student_academic_associations, students, student_number_counters, "
                     "application_status_history, applications, applicants, "

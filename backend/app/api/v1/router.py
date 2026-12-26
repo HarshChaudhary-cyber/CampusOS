@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.v1.academics import router as academics_router
 from app.api.v1.access import router as access_router
 from app.api.v1.admissions import router as admissions_router
+from app.api.v1.attendance import router as attendance_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.sis import router as sis_router
@@ -12,6 +13,7 @@ api_v1_router = APIRouter(prefix="/api/v1")
 api_v1_router.include_router(academics_router)
 api_v1_router.include_router(access_router)
 api_v1_router.include_router(admissions_router)
+api_v1_router.include_router(attendance_router)
 api_v1_router.include_router(auth_router)
 api_v1_router.include_router(health_router)
 api_v1_router.include_router(sis_router)

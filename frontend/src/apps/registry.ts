@@ -81,14 +81,16 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
   },
   {
     id: "attendance",
-    title: "Attendance (M4)",
+    title: "Attendance Management",
     shortTitle: "Attendance",
     routeSlug: "attendance",
     workspace: "Academics",
     category: "Academic Core",
-    description: "Planned session attendance marking, maker-checker corrections, and alerts.",
-    implementedInFoundation: false,
+    description:
+      "Scheduled class attendance sessions, roster marking, submission, locking, and audited corrections.",
+    implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: ["attendance.session.view", "attendance.report.view", "attendance.self.view"],
   },
   {
     id: "examinations",
