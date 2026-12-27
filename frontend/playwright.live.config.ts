@@ -105,5 +105,15 @@ export default defineConfig({
       testMatch: /facilities-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "placement-live-desktop",
+      testMatch: /placement-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "placement-live-mobile",
+      testMatch: /placement-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

@@ -797,6 +797,116 @@ FACILITIES_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+PLACEMENT_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.employer.view"),
+        code="placement.employer.view",
+        scope_category="institutional",
+        description="View institutional employer organizations and partnership profiles.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.employer.contact.view"),
+        code="placement.employer.contact.view",
+        scope_category="institutional",
+        description=(
+            "View confidential employer recruiter contact names, emails, and phone numbers."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.employer.manage"),
+        code="placement.employer.manage",
+        scope_category="institutional",
+        description="Create, update, and govern employer records and recruiter contacts.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.opportunity.view"),
+        code="placement.opportunity.view",
+        scope_category="institutional",
+        description="View institutional job and internship placement opportunities.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.opportunity.manage"),
+        code="placement.opportunity.manage",
+        scope_category="institutional",
+        description="Create, update, open, close, and archive placement opportunities.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.drive.view"),
+        code="placement.drive.view",
+        scope_category="institutional",
+        description="View institutional placement drives, schedules, and instructions.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.drive.manage"),
+        code="placement.drive.manage",
+        scope_category="institutional",
+        description="Create, update, and transition placement drives and linked opportunities.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.eligibility.evaluate"),
+        code="placement.eligibility.evaluate",
+        scope_category="institutional",
+        description=(
+            "Evaluate student placement eligibility explanations and verify manual review cases."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.application.view"),
+        code="placement.application.view",
+        scope_category="institutional",
+        description="View student placement applications and staff review notes within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.application.review"),
+        code="placement.application.review",
+        scope_category="institutional",
+        description="Shortlist, reject, or mark student placement applications as selected.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.interview.manage"),
+        code="placement.interview.manage",
+        scope_category="institutional",
+        description="Manage placement interview stages, schedules, outcomes, and staff notes.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.offer.manage"),
+        code="placement.offer.manage",
+        scope_category="institutional",
+        description="Record, revise, expire, or withdraw employer placement offers.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.outcome.verify"),
+        code="placement.outcome.verify",
+        scope_category="institutional",
+        description=(
+            "Verify accepted offers into final placement outcomes and record reasoned corrections."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.report.view"),
+        code="placement.report.view",
+        scope_category="institutional",
+        description="View placement summary statistics, outcomes, and audit events.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.self.view"),
+        code="placement.self.view",
+        scope_category="institutional",
+        description=(
+            "View permitted opportunities, personal eligibility explanation, own applications, "
+            "interview schedules, offers, and placement outcomes."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "placement.self.apply"),
+        code="placement.self.apply",
+        scope_category="institutional",
+        description=(
+            "Create, submit, and withdraw own placement applications and respond to own offers."
+        ),
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -810,6 +920,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *FINANCE_POLICY_PERMISSION_CATALOG,
     *HR_PERMISSION_CATALOG,
     *FACILITIES_PERMISSION_CATALOG,
+    *PLACEMENT_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1495,6 +1606,77 @@ FACILITIES_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+# Read-only cross-module views required by Placement Staff for authoritative SIS/Exam eligibility.
+PLACEMENT_STAFF_CROSS_MODULE_VIEWS: tuple[str, ...] = (
+    "academic.course.view",
+    "sis.student.view",
+    "sis.academic.view",
+    "exams.cycle.view",
+    "exams.exam.view",
+    "exams.reports.view",
+    "audit.view",
+)
+
+PLACEMENT_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "placement.employer.view",
+        "placement.employer.contact.view",
+        "placement.employer.manage",
+        "placement.opportunity.view",
+        "placement.opportunity.manage",
+        "placement.drive.view",
+        "placement.drive.manage",
+        "placement.eligibility.evaluate",
+        "placement.application.view",
+        "placement.application.review",
+        "placement.interview.manage",
+        "placement.offer.manage",
+        "placement.outcome.verify",
+        "placement.report.view",
+    ),
+    RoleKey.PLACEMENT_STAFF: (
+        *PLACEMENT_STAFF_CROSS_MODULE_VIEWS,
+        "placement.employer.view",
+        "placement.employer.contact.view",
+        "placement.employer.manage",
+        "placement.opportunity.view",
+        "placement.opportunity.manage",
+        "placement.drive.view",
+        "placement.drive.manage",
+        "placement.eligibility.evaluate",
+        "placement.application.view",
+        "placement.application.review",
+        "placement.interview.manage",
+        "placement.offer.manage",
+        "placement.outcome.verify",
+        "placement.report.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "placement.employer.view",
+        "placement.opportunity.view",
+        "placement.drive.view",
+        "placement.application.view",
+        "placement.outcome.verify",
+        "placement.report.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "placement.employer.view",
+        "placement.opportunity.view",
+        "placement.drive.view",
+        "placement.eligibility.evaluate",
+        "placement.application.view",
+        "placement.report.view",
+    ),
+    RoleKey.FACULTY: (
+        "placement.opportunity.view",
+        "placement.drive.view",
+    ),
+    RoleKey.STUDENT: (
+        "placement.self.view",
+        "placement.self.apply",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1509,6 +1691,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *FINANCE_POLICY_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *HR_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FACILITIES_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *PLACEMENT_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

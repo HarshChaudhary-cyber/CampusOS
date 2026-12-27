@@ -2256,3 +2256,399 @@ export interface FacilityAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
+// ------------------------------------------------------------------
+// CAMPUSOS-019 — Placement & Career Management Foundation
+// ------------------------------------------------------------------
+
+export type EmployerRelationshipStatus =
+  | "prospective"
+  | "active_partner"
+  | "preferred"
+  | "on_hold"
+  | "inactive";
+
+export type PlacementActiveStatus = "active" | "inactive";
+
+export type PlacementOpportunityType =
+  | "full_time"
+  | "internship"
+  | "graduate_trainee"
+  | "apprenticeship"
+  | "contract"
+  | "other";
+
+export type PlacementWorkMode = "onsite" | "hybrid" | "remote";
+export type CompensationInterval = "annual" | "monthly" | "hourly" | "total" | "unpaid";
+
+export type OpportunityStatus =
+  | "draft"
+  | "open"
+  | "closed"
+  | "filled"
+  | "cancelled"
+  | "archived";
+
+export type DriveStatus =
+  | "draft"
+  | "scheduled"
+  | "open"
+  | "in_progress"
+  | "completed"
+  | "cancelled"
+  | "archived";
+
+export type PlacementEligibilityStatus = "eligible" | "ineligible" | "requires_review";
+
+export type PlacementApplicationStatus =
+  | "draft"
+  | "submitted"
+  | "shortlisted"
+  | "rejected"
+  | "selected"
+  | "offer_issued"
+  | "offer_accepted"
+  | "offer_declined"
+  | "placed"
+  | "withdrawn";
+
+export type InterviewStageType =
+  | "screening"
+  | "aptitude_test"
+  | "technical"
+  | "hr"
+  | "case_study"
+  | "panel"
+  | "other";
+
+export type InterviewMode = "in_person" | "online_link" | "phone" | "panel_room" | "other";
+export type InterviewStatus = "scheduled" | "rescheduled" | "completed" | "cancelled" | "no_show";
+export type InterviewOutcome = "pending" | "passed" | "failed" | "on_hold";
+
+export type OfferStatus =
+  | "pending_student_response"
+  | "accepted"
+  | "declined"
+  | "withdrawn"
+  | "expired"
+  | "verified_placed";
+
+export type OutcomeVerificationStatus = "pending_verification" | "verified" | "revoked";
+
+export interface EmployerContactItem {
+  id: string;
+  tenant_id: string;
+  employer_id: string;
+  full_name: string;
+  designation: string | null;
+  email: string | null;
+  phone: string | null;
+  is_primary: boolean;
+  status: PlacementActiveStatus;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EmployerItem {
+  id: string;
+  tenant_id: string;
+  employer_code: string;
+  name: string;
+  industry: string;
+  website: string | null;
+  business_email: string | null;
+  business_phone: string | null;
+  city: string | null;
+  state_region: string | null;
+  country_code: string | null;
+  address: string | null;
+  description: string | null;
+  relationship_status: EmployerRelationshipStatus;
+  status: PlacementActiveStatus;
+  contacts: EmployerContactItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlacementOpportunityItem {
+  id: string;
+  tenant_id: string;
+  opportunity_code: string;
+  employer_id: string;
+  employer_name: string;
+  employer_industry: string;
+  academic_year_id: string | null;
+  department_id: string | null;
+  title: string;
+  description: string | null;
+  opportunity_type: PlacementOpportunityType;
+  work_mode: PlacementWorkMode;
+  location: string | null;
+  required_skills: string[];
+  eligible_department_ids: string[];
+  eligible_program_ids: string[];
+  eligible_cohorts: string[];
+  min_cgpa: string | null;
+  min_percentage_score: string | null;
+  max_active_backlogs: number | null;
+  compensation_amount: string | null;
+  compensation_currency: string | null;
+  compensation_interval: CompensationInterval;
+  vacancy_count: number | null;
+  accepted_count: number;
+  remaining_vacancies: number | null;
+  applications_open_at: string;
+  applications_close_at: string;
+  status: OpportunityStatus;
+  criteria_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DriveLinkedOpportunitySummary {
+  id: string;
+  opportunity_code: string;
+  title: string;
+  employer_name: string;
+  opportunity_type: PlacementOpportunityType;
+  status: OpportunityStatus;
+}
+
+export interface PlacementDriveItem {
+  id: string;
+  tenant_id: string;
+  drive_code: string;
+  employer_id: string | null;
+  employer_name: string | null;
+  academic_year_id: string | null;
+  name: string;
+  description: string | null;
+  application_open_at: string;
+  application_close_at: string;
+  drive_start_date: string | null;
+  drive_end_date: string | null;
+  instructions: string | null;
+  participating_department_ids: string[];
+  participating_program_ids: string[];
+  eligible_cohorts: string[];
+  min_cgpa_override: string | null;
+  min_percentage_override: string | null;
+  max_backlogs_override: number | null;
+  opportunities: DriveLinkedOpportunitySummary[];
+  status: DriveStatus;
+  criteria_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EligibilityReasonItem {
+  rule: string;
+  status: "passed" | "failed" | "unknown_requires_review";
+  message: string;
+  observed_value: string | null;
+  required_value: string | null;
+}
+
+export interface EligibilityEvaluationResponse {
+  student_id: string;
+  student_number: string;
+  opportunity_id: string;
+  drive_id: string | null;
+  eligibility_status: PlacementEligibilityStatus;
+  criteria_version: number;
+  evaluated_criteria: Record<string, unknown>;
+  reasons: EligibilityReasonItem[];
+  can_submit_application: boolean;
+}
+
+export interface PlacementApplicationItem {
+  id: string;
+  tenant_id: string;
+  application_number: string;
+  opportunity_id: string;
+  opportunity_code: string;
+  opportunity_title: string;
+  employer_id: string;
+  employer_name: string;
+  drive_id: string | null;
+  drive_code: string | null;
+  drive_name: string | null;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  department_id: string;
+  department_code: string;
+  program_id: string;
+  program_code: string;
+  eligibility_status: PlacementEligibilityStatus;
+  eligibility_reasons: EligibilityReasonItem[];
+  evaluated_criteria_version: number;
+  evaluated_criteria: Record<string, unknown>;
+  eligibility_verification_notes: string | null;
+  status: PlacementApplicationStatus;
+  student_statement: string | null;
+  staff_review_notes: string | null;
+  submitted_at: string | null;
+  shortlisted_at: string | null;
+  rejected_at: string | null;
+  selected_at: string | null;
+  withdrawn_at: string | null;
+  decision_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlacementApplicationStatusHistoryItem {
+  id: string;
+  from_status: string | null;
+  to_status: string;
+  reason: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+export interface InterviewStageItem {
+  id: string;
+  tenant_id: string;
+  opportunity_id: string;
+  drive_id: string | null;
+  stage_order: number;
+  name: string;
+  stage_type: InterviewStageType;
+  description: string | null;
+  is_mandatory: boolean;
+  status: "active" | "archived";
+  created_at: string;
+}
+
+export interface PlacementInterviewItem {
+  id: string;
+  tenant_id: string;
+  application_id: string;
+  application_number: string;
+  opportunity_id: string;
+  opportunity_title: string;
+  student_id: string;
+  student_name: string;
+  student_number: string;
+  stage_id: string;
+  stage_name: string;
+  stage_order: number;
+  interviewer_user_id: string | null;
+  interviewer_name: string | null;
+  scheduled_start_at: string;
+  scheduled_end_at: string;
+  mode: InterviewMode;
+  location_or_instructions: string | null;
+  student_instructions: string | null;
+  status: InterviewStatus;
+  outcome: InterviewOutcome;
+  staff_notes: string | null;
+  outcome_recorded_at: string | null;
+  created_at: string;
+}
+
+export interface PlacementOfferItem {
+  id: string;
+  tenant_id: string;
+  offer_number: string;
+  application_id: string;
+  application_number: string;
+  opportunity_id: string;
+  opportunity_title: string;
+  employer_id: string;
+  employer_name: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  compensation_amount: string | null;
+  compensation_currency: string | null;
+  compensation_interval: CompensationInterval;
+  offer_date: string;
+  response_deadline: string;
+  offer_terms_summary: string | null;
+  status: OfferStatus;
+  student_response_at: string | null;
+  student_response_note: string | null;
+  verified_by_user_id: string | null;
+  verified_at: string | null;
+  staff_notes: string | null;
+  created_at: string;
+}
+
+export interface PlacementOutcomeItem {
+  id: string;
+  tenant_id: string;
+  outcome_number: string;
+  offer_id: string;
+  offer_number: string;
+  application_id: string;
+  opportunity_id: string;
+  opportunity_title: string;
+  employer_id: string;
+  employer_name: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  department_id: string;
+  department_code: string;
+  program_id: string;
+  program_code: string;
+  outcome_category: PlacementOpportunityType;
+  verification_status: OutcomeVerificationStatus;
+  verified_compensation_amount: string | null;
+  verified_compensation_currency: string | null;
+  joining_date: string | null;
+  verification_notes: string | null;
+  verified_by_user_id: string | null;
+  verified_at: string | null;
+  correction_reason: string | null;
+  last_corrected_at: string | null;
+  created_at: string;
+}
+
+export interface PlacementApplicationDetailResponse {
+  application: PlacementApplicationItem;
+  history: PlacementApplicationStatusHistoryItem[];
+  interviews: PlacementInterviewItem[];
+  active_offer: PlacementOfferItem | null;
+}
+
+export interface PlacementDepartmentBreakdownItem {
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  total_applications: number;
+  shortlisted_count: number;
+  offers_accepted: number;
+  verified_placements: number;
+}
+
+export interface PlacementSummaryResponse {
+  active_employers: number;
+  open_opportunities: number;
+  active_drives: number;
+  total_applications: number;
+  shortlisted_applications: number;
+  offers_issued: number;
+  offers_accepted: number;
+  verified_placements: number;
+  verified_internships: number;
+  department_breakdown: PlacementDepartmentBreakdownItem[];
+}
+
+export interface PlacementAuditEventItem {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

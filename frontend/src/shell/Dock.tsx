@@ -14,6 +14,7 @@ import {
   Wallet,
   Briefcase,
   Building,
+  GraduationCap,
   Megaphone,
 } from "lucide-react";
 import { DemoPersonaConfig, DesktopWindow, ModuleKey } from "@/types/desktop";
@@ -49,6 +50,8 @@ export function ModuleIcon({
       return <Briefcase className={className} aria-hidden="true" />;
     case "facilities":
       return <Building className={className} aria-hidden="true" />;
+    case "placement":
+      return <GraduationCap className={className} aria-hidden="true" />;
     case "communications":
       return <Megaphone className={className} aria-hidden="true" />;
   }

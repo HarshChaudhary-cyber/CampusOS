@@ -87,6 +87,11 @@ async def seed_e2e_data(
                     "faculty_profiles, employees, hr_employee_number_counters, "
                     "finance_audit_events, fee_receipts, "
                     "fee_payment_allocations, fee_payments, fee_invoice_adjustments, "
+                    "placement_audit_events, placement_outcomes, placement_offers, "
+                    "placement_interviews, placement_interview_stages, "
+                    "placement_application_status_history, placement_applications, "
+                    "placement_drive_opportunities, placement_drives, placement_opportunities, "
+                    "placement_employer_contacts, placement_employers, placement_counters, "
                     "fee_invoice_items, fee_invoices, student_fee_assignments, "
                     "fee_structures, fee_categories, finance_counters, finance_policies, "
                     "examination_audit_events, examination_results, "
@@ -122,12 +127,14 @@ async def seed_e2e_data(
         admin_id = uuid.uuid4()
         hr_id = uuid.uuid4()
         maint_id = uuid.uuid4()
+        placement_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
         fin_officer_id = uuid.uuid4()
         fin_manager_id = uuid.uuid4()
         hod_id = uuid.uuid4()
         faculty_id = uuid.uuid4()
         student_id = uuid.uuid4()
+        student_me_id = uuid.uuid4()
 
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
@@ -143,12 +150,14 @@ async def seed_e2e_data(
                 (admin_id, "admin@alpha.edu", "University Admin Alpha"),
                 (hr_id, "hr@alpha.edu", "HR Officer Alpha"),
                 (maint_id, "maint@alpha.edu", "Maintenance Staff Alpha"),
+                (placement_id, "placement@alpha.edu", "Placement Officer Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
                 (fin_manager_id, "finance.manager@alpha.edu", "Finance Manager Alpha"),
                 (hod_id, "hod.cs@alpha.edu", "HOD Computer Science"),
                 (faculty_id, "faculty@alpha.edu", "Dr. Priya CS Faculty"),
                 (student_id, "student@alpha.edu", "Student Alpha"),
+                (student_me_id, "student.me@alpha.edu", "Mechanical Student Alpha"),
             ):
                 await mig.execute(
                     text(
@@ -205,12 +214,14 @@ async def seed_e2e_data(
                 (uuid.uuid4(), admin_id, "university_admin", "INSTITUTION", None),
                 (uuid.uuid4(), hr_id, "hr_staff", "INSTITUTION", None),
                 (uuid.uuid4(), maint_id, "maintenance_staff", "INSTITUTION", None),
+                (uuid.uuid4(), placement_id, "placement_staff", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), fin_manager_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), hod_id, "department_head", "DEPARTMENT", dept_cs),
                 (fac_mem_id, faculty_id, "faculty", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), student_id, "student", "SELF", student_id),
+                (uuid.uuid4(), student_me_id, "student", "SELF", student_me_id),
             ):
                 await s_alpha.execute(
                     text(

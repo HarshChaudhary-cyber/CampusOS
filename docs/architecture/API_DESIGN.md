@@ -178,8 +178,9 @@ Implemented in `CAMPUSOS-008` and concurrency/lifecycle-hardened in `CAMPUSOS-00
 | `GET /finance/exports/accounting` | Generate audited TallyPrime/Zoho journal export | `finance_staff` |
 
 ### 4.9 Phase 2/3 & Cross-Cutting Reservations
-- `/api/v1/hr/*` (M7: minimal `/hr/faculty-directory` read in MVP; leave/payroll later)
-- `/api/v1/facilities/*` (M8: rooms read in M3 MVP; library/hostel/transport/maintenance in Phase 2/3)
-- `/api/v1/placements/*` (M9), `/api/v1/support/*` (M10), `/api/v1/research/*` (M11)
+- `/api/v1/hr/*` (`CAMPUSOS-017` + `017R` Faculty & HR Management foundation implemented)
+- `/api/v1/facilities/*` (`CAMPUSOS-018` + `018R` Campus Facilities Management foundation implemented; library/hostel/transport in future milestones)
+- `/api/v1/placement/*` (`CAMPUSOS-019` Placement & Career Management foundation implemented; see [Placement & Career Architecture](PLACEMENT_AND_CAREER.md))
+- `/api/v1/support/*` (M10), `/api/v1/research/*` (M11)
 - `/api/v1/communications/*` (M12: `/notices`, `/notifications`, `/notifications/stream`, `/exports`)
 - `/api/v1/search` (Universal Search across permitted apps & records)

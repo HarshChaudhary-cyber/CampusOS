@@ -79,6 +79,9 @@ def resolve_institutional_scope_filter(
                 "facilities.campus.view",
                 "facilities.building.view",
                 "facilities.maintenance.create",
+                "placement.employer.view",
+                "placement.opportunity.view",
+                "placement.drive.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -86,7 +89,13 @@ def resolve_institutional_scope_filter(
             continue
 
         if binding.scope_type == PermissionScope.COURSE:
-            if permission in ("institution.view", "academic.structure.view", "exams.cycle.view"):
+            if permission in (
+                "institution.view",
+                "academic.structure.view",
+                "exams.cycle.view",
+                "placement.opportunity.view",
+                "placement.drive.view",
+            ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
                 course_ids.add(binding.scope_id)
@@ -99,6 +108,8 @@ def resolve_institutional_scope_filter(
                 "facilities.building.view",
                 "facilities.room.view",
                 "facilities.maintenance.create",
+                "placement.self.view",
+                "placement.self.apply",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             continue
@@ -173,6 +184,9 @@ def evaluate_institutional_authorization(
                 "facilities.campus.view",
                 "facilities.building.view",
                 "facilities.maintenance.create",
+                "placement.employer.view",
+                "placement.opportunity.view",
+                "placement.drive.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,
@@ -191,7 +205,13 @@ def evaluate_institutional_authorization(
             continue
 
         if binding.scope_type == PermissionScope.COURSE:
-            if permission in ("institution.view", "academic.structure.view", "exams.cycle.view"):
+            if permission in (
+                "institution.view",
+                "academic.structure.view",
+                "exams.cycle.view",
+                "placement.opportunity.view",
+                "placement.drive.view",
+            ):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (COURSE scope).",
@@ -218,6 +238,8 @@ def evaluate_institutional_authorization(
                     "facilities.building.view",
                     "facilities.room.view",
                     "facilities.maintenance.create",
+                    "placement.self.view",
+                    "placement.self.apply",
                 )
                 and resolved_target.owner_user_id is None
             ):

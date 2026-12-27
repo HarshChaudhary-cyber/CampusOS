@@ -173,6 +173,26 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     ],
   },
   {
+    id: "placement",
+    title: "Placement & Career Management",
+    shortTitle: "Placement",
+    routeSlug: "placement",
+    workspace: "General",
+    category: "Operations & Finance",
+    description:
+      "Partner employers, job and internship postings, placement drives, eligibility evaluation, interviews, offers, and verified outcomes.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "placement.employer.view",
+      "placement.opportunity.view",
+      "placement.drive.view",
+      "placement.application.view",
+      "placement.report.view",
+      "placement.self.view",
+    ],
+  },
+  {
     id: "communications",
     title: "Communications & Reports (M12)",
     shortTitle: "Comms",
