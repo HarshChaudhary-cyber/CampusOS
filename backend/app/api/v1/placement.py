@@ -175,6 +175,19 @@ async def create_employer(
     )
 
 
+@router.get("/employers/{employer_id}", response_model=EmployerItem)
+async def get_employer(
+    request: Request,
+    employer_id: UUID,
+    auth: Annotated[AuthorizedTenantContext, _DEP_EMP_VIEW],
+) -> EmployerItem:
+    return await _catalog(request).get_employer(
+        tenant_context=auth.tenant_ctx,
+        identity=auth.identity,
+        employer_id=employer_id,
+    )
+
+
 @router.patch("/employers/{employer_id}", response_model=EmployerItem)
 async def update_employer(
     request: Request,
@@ -262,6 +275,19 @@ async def create_opportunity(
         tenant_context=auth.tenant_ctx,
         identity=auth.identity,
         payload=payload,
+    )
+
+
+@router.get("/opportunities/{opportunity_id}", response_model=OpportunityItem)
+async def get_opportunity(
+    request: Request,
+    opportunity_id: UUID,
+    auth: Annotated[AuthorizedTenantContext, _DEP_OPP_VIEW],
+) -> OpportunityItem:
+    return await _catalog(request).get_opportunity(
+        tenant_context=auth.tenant_ctx,
+        identity=auth.identity,
+        opportunity_id=opportunity_id,
     )
 
 
@@ -357,6 +383,19 @@ async def create_drive(
         tenant_context=auth.tenant_ctx,
         identity=auth.identity,
         payload=payload,
+    )
+
+
+@router.get("/drives/{drive_id}", response_model=DriveItem)
+async def get_drive(
+    request: Request,
+    drive_id: UUID,
+    auth: Annotated[AuthorizedTenantContext, _DEP_DRIVE_VIEW],
+) -> DriveItem:
+    return await _catalog(request).get_drive(
+        tenant_context=auth.tenant_ctx,
+        identity=auth.identity,
+        drive_id=drive_id,
     )
 
 

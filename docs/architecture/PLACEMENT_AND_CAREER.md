@@ -1,4 +1,4 @@
-# CampusOS — Placement & Career Management Foundation (`CAMPUSOS-019`)
+# CampusOS — Placement & Career Management Foundation (`CAMPUSOS-019` + `019R`)
 
 ## 1. Domain Model & Separation of Concerns
 
@@ -20,16 +20,18 @@ Placement & Career Management models university-coordinated hiring workflows on 
 
 ---
 
-## 2. Server-Side Eligibility & Unknown-Metric Handling
+## 2. Server-Side Eligibility & Authoritative Academic Metrics (`CAMPUSOS-019R`)
 
 Eligibility evaluation executes strictly server-side (`app/modules/placement/eligibility.py` and `helpers.py`) using verified institutional records:
 
-- **Student Record Grounding**: Verified via `students` (`enrolled` or `active`) + primary `student_academic_associations` (`program_id`, `department_id`, `cohort_label`, `academic_status`) + published and approved `examination_results` (`is_published = true AND approval_status = 'approved'`).
-- **Explicit Distinction Between Ineligible and Unknown Data**:
-  - `students` and `student_academic_associations` do **not** currently store cumulative CGPA or aggregate backlog count columns.
-  - Opportunities with `min_cgpa` or `max_backlogs` evaluate unknown institutional metrics as **`requires_review`** (never fabricating CGPA values and never auto-rejecting for missing centralized metrics).
-  - Structural mismatches (inactive student status, wrong cohort, disallowed program or department) return **`ineligible`** with human-readable rule reasons (`ineligible` blocks student submission; `requires_review` permits submission and queues manual staff verification via `POST /applications/{id}/verify-eligibility` before shortlisting is permitted).
-- **Criteria Version Snapshotting**: Updating eligibility fields on `placement_opportunities` or `placement_drives` increments `criteria_version` in PostgreSQL without altering `evaluated_criteria_version` or `evaluated_criteria_json` already stored on submitted `placement_applications`.
+- **Authoritative Institutional Sources**:
+  - Student standing (`students.status == 'enrolled'`) and primary academic program/department/cohort (`student_academic_associations` with `academic_status == 'active'`) **are** authoritative and deterministically pass or reject (`ineligible`) structural eligibility checks (student status, department, program, cohort).
+  - Published and approved `examination_results` (`is_published = true AND approval_status = 'approved'`) provide read-only `published_exam_count` context only.
+- **Why Cumulative CGPA, Cumulative Percentage & Active Backlogs Require Manual Review (`requires_review`)**:
+  - **Cumulative CGPA (`min_cgpa`)**: Neither `students`, `student_academic_associations`, nor `examination_results` stores a centralized cumulative CGPA ledger. Missing CGPA evaluates to `unknown_requires_review` → overall `requires_review`.
+  - **Cumulative Percentage (`min_percentage_score`)**: `examination_results` holds per-examination outcomes across heterogeneous courses, credit weights, assessment types, and retakes—**not** a credit-weighted institutional cumulative percentage. CampusOS refuses to present an unweighted arithmetic mean of arbitrary exam rows as a cumulative percentage, so `authoritative_cumulative_percentage` remains `None` (`unknown_requires_review` → `requires_review`) unless an authoritative transcript aggregate source is provided.
+  - **Active Backlogs (`max_active_backlogs`)**: `examination_results` logs individual exam attempts rather than resolved course-level backlog status. A historical `"fail"` row followed by a passing retake, or an `"absent"` / `"incomplete"` record (e.g., excused medical deferral), must **not** be automatically treated as an unresolved active backlog. Because no authoritative active-backlog ledger exists yet, `authoritative_active_backlogs` remains `None` (`unknown_requires_review` → `requires_review`).
+- **No Auto-Rejection on Missing Metrics & Criteria Snapshots**: Unavailable metrics never cause `ineligible` rejection; instead, students with valid standing can submit (`requires_review`) while `evaluated_criteria_version`, `evaluated_criteria_json` (including `metric_sources`), and `eligibility_reasons_json` remain preserved against later criteria edits. Staff must verify via `POST /applications/{id}/verify-eligibility` before progression.
 
 ---
 
@@ -39,9 +41,9 @@ Eligibility evaluation executes strictly server-side (`app/modules/placement/eli
 | :--- | :--- | :--- |
 | **University Admin (`UNIVERSITY_ADMIN`)** | All 16 permissions (`employer`, `employer.contact.view`, `opportunity`, `drive`, `eligibility.evaluate`, `application`, `interview`, `offer`, `outcome`, `report`, excluding student self-apply overrides unless also a student) | Full institution-wide placement oversight. |
 | **Placement Staff (`PLACEMENT_STAFF`)** | Employer, Contact PII, Opportunity, Drive, Eligibility, Application, Interview, Offer, Outcome, Report permissions (plus read-only `sis.student.view`, `academics.program.view`, `academics.year.view`, `access.department.view`) | Institution-wide placement execution without edit access to SIS, Academics, HR, or Finance writes. |
-| **Registrar (`REGISTRAR`)** | `employer.view`, `opportunity.view`, `drive.view`, `eligibility.evaluate`, `application.view`, `report.view` | Institution-wide oversight; no employer PII (`employer.contact.view`) and no operational offer/interview mutations. |
-| **Department Head (`DEPARTMENT_HEAD`)** | `employer.view`, `opportunity.view`, `drive.view`, `eligibility.evaluate`, `application.view`, `application.review`, `report.view` | Strict `DEPARTMENT` scope (`department_id` matches HOD's department scope) on applications, eligibility, and reports. |
-| **Faculty (`FACULTY`)** | `opportunity.view`, `drive.view` | Read-only catalog visibility; denied student applications, offers, outcomes, and recruiter contacts (`403 FORBIDDEN`). |
+| **Registrar (`REGISTRAR`)** | `employer.view`, `opportunity.view`, `drive.view`, `application.view`, `outcome.verify`, `report.view` | Published catalog visibility (excludes `draft`, `cancelled`, `archived`); institution-wide applications & outcomes oversight; no recruiter PII (`employer.contact.view`), no staff review notes, and no operational posting edits. |
+| **Department Head (`DEPARTMENT_HEAD`)** | `employer.view`, `opportunity.view`, `drive.view`, `eligibility.evaluate`, `application.view`, `report.view` | Strict `DEPARTMENT` scope in SQL (`evaluator.py` + `helpers.py`): sees only department-targeted or explicitly `institution_wide` non-draft/non-cancelled/non-archived opportunities & drives (`scope_classification`), department-only applications/interviews/offers/outcomes, and department-filtered summary counts (excluding other-department employers/opps/drives). Denied recruiter contacts and internal staff notes. |
+| **Faculty (`FACULTY`)** | `opportunity.view`, `drive.view` | Published catalog visibility (`open \| closed \| filled` opps; `scheduled \| open \| in_progress \| completed \| closed` drives); never sees `draft`, `cancelled`, `archived`, applications, interviews, offers, outcomes, reports, or recruiter contacts (`403`/`404`). |
 | **Student (`STUDENT`)** | `placement.self.view`, `placement.self.apply` | Strict `SELF` scope: inspect open opportunities/drives, evaluate own eligibility, manage own applications/interviews (redacting `staff_notes` and `staff_review_notes`), and accept/decline own offers. Never sees recruiter contacts or other students' data (`403`). |
 | **HR Staff, Finance Staff, Maintenance Staff, Admissions Staff** | None | Denied (`403`) across all `/api/v1/placement/*` routes. |
 
@@ -53,15 +55,18 @@ Eligibility evaluation executes strictly server-side (`app/modules/placement/eli
   `pg_advisory_xact_lock(0x504C4341, hash(tenant, student, opportunity, drive)) -> placement_opportunities (FOR UPDATE) -> placement_drives -> placement_applications (FOR UPDATE) -> placement_offers (FOR UPDATE) -> placement_outcomes`
 - **Advisory Lock Serialization**: Simultaneous duplicate submissions for `(tenant_id, student_id, opportunity_id[, drive_id])` serialize on the deterministic transaction-local advisory lock alongside partial unique indexes (`uq_plc_apps_no_drive_active`, `uq_plc_apps_with_drive_active`), yielding `201 Created` for one caller and `409 PLACEMENT_DUPLICATE_APPLICATION` cleanly for the other.
 - **Offer Vacancy Guard**: `campusos_enforce_placement_offer_rules` locks the parent `placement_opportunities` row `FOR UPDATE` and counts committed `accepted` offers in real time rather than storing a mutable counter column.
-- **Database Hardening (`20261227_0025_placement_and_career`)**: All 13 `placement_*` tables have `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped by `app.current_tenant_id`; `campusos_app` has `NOBYPASSRLS`, zero `DELETE`/`TRUNCATE` grants on any placement table, and `SELECT, INSERT`-only privileges on `placement_application_status_history` and `placement_audit_events`.
+- **Catalog Visibility, Detail & Nested Builder Consistency (`service.py`, `workflow_service.py`)**: All listing endpoints, direct UUID detail endpoints (`/employers/{id}`, `/opportunities/{id}`, `/drives/{id}`, `/opportunities/{id}/stages`, `/me/eligibility`, `/eligibility/evaluate`), and nested `DriveItem.opportunities` builders reuse identical SQL predicates (`opportunity_visibility_conditions`, `drive_visibility_conditions`). Non-operational users cannot bypass visibility by requesting draft/cancelled/archived or out-of-department UUIDs directly.
+- **Database Hardening (`20261227_0025` + `20261227_0026_placement_hardening`)**:
+  - All 13 `placement_*` tables enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped by `app.current_tenant_id`; `campusos_app` has `NOBYPASSRLS`, zero `DELETE`/`TRUNCATE` grants, and `SELECT, INSERT`-only privileges on `placement_application_status_history` and `placement_audit_events`.
+  - Forward migration `20261227_0026` hardens `campusos_enforce_placement_application_rules()` and `campusos_enforce_placement_offer_rules()` and adds `DEFERRABLE INITIALLY DEFERRED` constraint trigger `trg_verify_placement_app_eligibility_audit` so PostgreSQL independently rejects: advancing `requires_review` to `shortlisted`/`selected`/`offer_*`/`placed`, advancing `ineligible` past `draft`, self-verification, changing `eligibility_status` without full verifier metadata (`user_id`, active tenant membership, timestamp, verification notes) or same-transaction `xid8`-verified `placement_audit_events` (`application_eligibility_verified`), and creating/advancing offers for non-`eligible` applications.
 
 ---
 
 ## 5. API Endpoints (`/api/v1/placement/*`)
 
-- `GET / POST / PATCH /placement/employers`, `POST /placement/employers/{employer_id}/contacts`, `PATCH /placement/employer-contacts/{contact_id}`
-- `GET / POST / PATCH /placement/opportunities`, `POST /placement/opportunities/{opportunity_id}/transition`, `GET / POST /placement/opportunities/{opportunity_id}/stages`
-- `GET / POST / PATCH /placement/drives`, `POST /placement/drives/{drive_id}/transition`
+- `GET / POST /placement/employers`, `GET / PATCH /placement/employers/{employer_id}`, `POST /placement/employers/{employer_id}/contacts`, `PATCH /placement/employer-contacts/{contact_id}`
+- `GET / POST /placement/opportunities`, `GET / PATCH /placement/opportunities/{opportunity_id}`, `POST /placement/opportunities/{opportunity_id}/transition`, `GET / POST /placement/opportunities/{opportunity_id}/stages`
+- `GET / POST /placement/drives`, `GET / PATCH /placement/drives/{drive_id}`, `POST /placement/drives/{drive_id}/transition`
 - `GET /placement/me/eligibility`, `GET /placement/eligibility/evaluate`
 - `GET / POST /placement/me/applications`, `POST /placement/me/applications/{application_id}/submit`, `POST /placement/me/applications/{application_id}/withdraw`
 - `GET /placement/applications`, `GET /placement/applications/{application_id}`, `POST /placement/applications/{application_id}/verify-eligibility`, `POST /placement/applications/{application_id}/review`
@@ -72,7 +77,8 @@ Eligibility evaluation executes strictly server-side (`app/modules/placement/eli
 
 ---
 
-## 6. Explicit Non-Claims & Scope Exclusions (`CAMPUSOS-019`)
+## 6. Explicit Non-Claims & Scope Exclusions (`CAMPUSOS-019` + `019R`)
 
-- Centralized GPA calculation, automated backlog tracking, AI resume parsing, employer self-service external login portals, bulk offer-letter PDF generation, alumni referral networks, compensation tax/payroll disbursement, and third-party job-board integrations are **not implemented** in `CAMPUSOS-019`.
+- Centralized CGPA calculation, credit-weighted cumulative percentage transcript computation, authoritative course-level active-backlog tracking, AI resume parsing, employer self-service external login portals, bulk offer-letter PDF generation, alumni referral networks, compensation tax/payroll disbursement, and third-party job-board integrations are **not implemented** in `CAMPUSOS-019` / `019R`.
+- Whenever an opportunity or drive configures `min_cgpa`, `min_percentage_score`, or `max_active_backlogs`, CampusOS evaluates those criteria conservatively as `requires_review` rather than claiming automated transcript calculation.
 - Verification metrics confirm domain invariants, RLS isolation, concurrency safety, and desktop/mobile accessibility against `campusos_test` only and must not be represented as external production or regulatory compliance certification.

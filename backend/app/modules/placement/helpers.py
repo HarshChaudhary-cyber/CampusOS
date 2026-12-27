@@ -7,7 +7,7 @@ from typing import Any, NoReturn
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -156,6 +156,12 @@ def raise_placement_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoRetu
         "PLACEMENT_INVALID_OFFER_TRANSITION",
         "PLACEMENT_OUTCOME_REQUIRES_ACCEPTED_OFFER",
         "PLACEMENT_OUTCOME_CORRECTION_REASON_REQUIRED",
+        "PLACEMENT_ELIGIBILITY_REVIEW_PENDING",
+        "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED",
+        "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE",
+        "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP",
+        "PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN",
+        "PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED",
     ):
         if marker in msg:
             detail = msg.split(f"{marker}:", 1)[-1].strip() if f"{marker}:" in msg else msg
@@ -391,27 +397,24 @@ async def build_student_academic_snapshot(
         cohort_label = assoc.cohort_label
         academic_status = assoc.academic_status
 
-    exam_rows = (
-        await db.execute(
-            select(ExaminationResult.percentage, ExaminationResult.result_status).where(
-                ExaminationResult.tenant_id == tenant_id,
-                ExaminationResult.student_id == student.id,
-                ExaminationResult.is_published.is_(True),
-                ExaminationResult.approval_status == "approved",
+    # Count only approved+published exam records as informational context.
+    # CampusOS does not yet have an authoritative credit-weighted cumulative
+    # percentage table, cumulative CGPA ledger, or course-level active backlog
+    # progression register (historical fail/absent/incomplete rows may have retakes
+    # or excused deferrals), so authoritative aggregates remain None and trigger
+    # manual verification (`requires_review`) instead of fabricating/mis-rejecting.
+    pub_count = int(
+        (
+            await db.execute(
+                select(func.count(ExaminationResult.id)).where(
+                    ExaminationResult.tenant_id == tenant_id,
+                    ExaminationResult.student_id == student.id,
+                    ExaminationResult.is_published.is_(True),
+                    ExaminationResult.approval_status == "approved",
+                )
             )
-        )
-    ).all()
-
-    pub_count = len(exam_rows)
-    avg_pct: Decimal | None = None
-    failed_cnt: int | None = None
-    if pub_count > 0:
-        avg_pct = (sum((row.percentage for row in exam_rows), Decimal("0")) / pub_count).quantize(
-            Decimal("0.01")
-        )
-        failed_cnt = sum(
-            1 for row in exam_rows if row.result_status in ("fail", "absent", "incomplete")
-        )
+        ).scalar_one()
+    )
 
     return StudentAcademicSnapshot(
         student_id=student.id,
@@ -424,9 +427,12 @@ async def build_student_academic_snapshot(
         cohort_label=cohort_label,
         academic_status=academic_status,
         published_exam_count=pub_count,
-        average_published_percentage=avg_pct,
-        failed_published_exam_count=failed_cnt,
+        authoritative_cumulative_percentage=None,
+        authoritative_percentage_source=None,
+        authoritative_active_backlogs=None,
+        authoritative_backlog_source=None,
         cumulative_cgpa=None,
+        cumulative_cgpa_source=None,
     )
 
 
@@ -482,6 +488,143 @@ async def evaluate_opportunity_eligibility_for_student(
         drive_max_backlogs=drive.max_backlogs_override if drive else None,
     )
     return evaluate_student_eligibility(student=stu_snap, criteria=criteria)
+
+
+CATALOG_VISIBLE_OPPORTUNITY_STATUSES: tuple[str, ...] = ("open", "closed", "filled")
+STUDENT_VISIBLE_OPPORTUNITY_STATUSES: tuple[str, ...] = ("open", "closed", "filled")
+CATALOG_VISIBLE_DRIVE_STATUSES: tuple[str, ...] = (
+    "scheduled",
+    "open",
+    "in_progress",
+    "completed",
+    "closed",
+)
+STUDENT_VISIBLE_DRIVE_STATUSES: tuple[str, ...] = (
+    "scheduled",
+    "open",
+    "in_progress",
+    "completed",
+)
+
+
+def is_opportunity_institution_wide(opp: PlacementOpportunity) -> bool:
+    return opp.department_id is None and len(opp.eligible_department_ids_json or []) == 0
+
+
+def is_drive_institution_wide(drv: PlacementDrive) -> bool:
+    return len(drv.participating_department_ids_json or []) == 0
+
+
+def opportunity_visibility_conditions(*, identity: UserIdentity) -> list[Any]:
+    """
+    SQL-side visibility and department-scope filter for `placement_opportunities`.
+
+    Operational staff (`placement.opportunity.manage`) see all lifecycle statuses
+    institution-wide. Catalog-only callers (`placement.opportunity.view` without manage)
+    and Students (`placement.self.view`) never see draft/cancelled/archived postings,
+    and Department Heads only see postings targeting their department(s) or explicitly
+    classified as institution-wide.
+    """
+    if has_perm(identity, "placement.opportunity.manage"):
+        return []
+
+    if has_perm(identity, "placement.opportunity.view"):
+        conds: list[Any] = [PlacementOpportunity.status.in_(CATALOG_VISIBLE_OPPORTUNITY_STATUSES)]
+        scope = resolve_institutional_scope_filter(
+            identity=identity, permission="placement.opportunity.view"
+        )
+        if not scope.has_access:
+            return [or_(False)]
+        if scope.institution_wide:
+            return conds
+        if not scope.department_ids:
+            return [or_(False)]
+        dept_list = list(scope.department_ids)
+        conds.append(
+            or_(
+                PlacementOpportunity.department_id.in_(dept_list),
+                or_(
+                    *(
+                        PlacementOpportunity.eligible_department_ids_json.contains([str(d)])
+                        for d in dept_list
+                    )
+                ),
+                and_(
+                    PlacementOpportunity.department_id.is_(None),
+                    func.jsonb_array_length(PlacementOpportunity.eligible_department_ids_json) == 0,
+                ),
+            )
+        )
+        return conds
+
+    if has_perm(identity, "placement.self.view"):
+        return [PlacementOpportunity.status.in_(STUDENT_VISIBLE_OPPORTUNITY_STATUSES)]
+
+    return [or_(False)]
+
+
+def drive_visibility_conditions(*, identity: UserIdentity) -> list[Any]:
+    """
+    SQL-side visibility and department-scope filter for `placement_drives`.
+
+    Distinguishes operational drive managers (`placement.drive.manage`), department-scoped
+    oversight (`DEPARTMENT_HEAD`), faculty/registrar catalog views, and students.
+    """
+    if has_perm(identity, "placement.drive.manage"):
+        return []
+
+    if has_perm(identity, "placement.drive.view"):
+        conds: list[Any] = [PlacementDrive.status.in_(CATALOG_VISIBLE_DRIVE_STATUSES)]
+        scope = resolve_institutional_scope_filter(
+            identity=identity, permission="placement.drive.view"
+        )
+        if not scope.has_access:
+            return [or_(False)]
+        if scope.institution_wide:
+            return conds
+        if not scope.department_ids:
+            return [or_(False)]
+        dept_list = list(scope.department_ids)
+        opp_vis = opportunity_visibility_conditions(identity=identity)
+        has_any_linked_opp = exists(
+            select(PlacementDriveOpportunity.id).where(
+                PlacementDriveOpportunity.tenant_id == PlacementDrive.tenant_id,
+                PlacementDriveOpportunity.drive_id == PlacementDrive.id,
+            )
+        )
+        has_visible_linked_opp = exists(
+            select(PlacementDriveOpportunity.id)
+            .join(
+                PlacementOpportunity,
+                and_(
+                    PlacementOpportunity.tenant_id == PlacementDriveOpportunity.tenant_id,
+                    PlacementOpportunity.id == PlacementDriveOpportunity.opportunity_id,
+                ),
+            )
+            .where(
+                PlacementDriveOpportunity.tenant_id == PlacementDrive.tenant_id,
+                PlacementDriveOpportunity.drive_id == PlacementDrive.id,
+                *opp_vis,
+            )
+        )
+        conds.append(
+            or_(
+                *(
+                    PlacementDrive.participating_department_ids_json.contains([str(d)])
+                    for d in dept_list
+                ),
+                and_(
+                    func.jsonb_array_length(PlacementDrive.participating_department_ids_json) == 0,
+                    or_(~has_any_linked_opp, has_visible_linked_opp),
+                ),
+            )
+        )
+        return conds
+
+    if has_perm(identity, "placement.self.view"):
+        return [PlacementDrive.status.in_(STUDENT_VISIBLE_DRIVE_STATUSES)]
+
+    return [or_(False)]
 
 
 def apply_application_department_scope_filter(stmt: Any, *, scope: InstitutionalScopeFilter) -> Any:

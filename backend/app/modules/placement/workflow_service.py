@@ -14,6 +14,7 @@ from app.core.tenancy import TenantContext
 from app.database.session import DatabaseManager
 from app.modules.academics.models import Program
 from app.modules.access.dependencies import record_authz_denial
+from app.modules.access.evaluator import resolve_institutional_scope_filter
 from app.modules.access.models import Department
 from app.modules.admissions.models import Applicant
 from app.modules.auth.models import User
@@ -24,9 +25,11 @@ from app.modules.placement.helpers import (
     allocate_placement_code,
     apply_application_department_scope_filter,
     build_student_academic_snapshot,
+    drive_visibility_conditions,
     evaluate_opportunity_eligibility_for_student,
     has_perm,
     money_str,
+    opportunity_visibility_conditions,
     raise_placement_conflict,
     require_placement_perm,
     resolve_placement_scope_or_403,
@@ -442,6 +445,7 @@ class PlacementWorkflowService:
                     select(PlacementOpportunity).where(
                         PlacementOpportunity.tenant_id == tenant_context.tenant_id,
                         PlacementOpportunity.id == opportunity_id,
+                        *opportunity_visibility_conditions(identity=identity),
                     )
                 )
             ).scalar_one_or_none()
@@ -459,6 +463,7 @@ class PlacementWorkflowService:
                         select(PlacementDrive).where(
                             PlacementDrive.tenant_id == tenant_context.tenant_id,
                             PlacementDrive.id == drive_id,
+                            *drive_visibility_conditions(identity=identity),
                         )
                     )
                 ).scalar_one_or_none()
@@ -530,6 +535,7 @@ class PlacementWorkflowService:
                     select(PlacementOpportunity).where(
                         PlacementOpportunity.tenant_id == tenant_context.tenant_id,
                         PlacementOpportunity.id == opportunity_id,
+                        *opportunity_visibility_conditions(identity=identity),
                     )
                 )
             ).scalar_one_or_none()
@@ -547,6 +553,7 @@ class PlacementWorkflowService:
                         select(PlacementDrive).where(
                             PlacementDrive.tenant_id == tenant_context.tenant_id,
                             PlacementDrive.id == drive_id,
+                            *drive_visibility_conditions(identity=identity),
                         )
                     )
                 ).scalar_one_or_none()
@@ -613,12 +620,36 @@ class PlacementWorkflowService:
                     resource_id=app.id,
                 )
                 prev_elig = app.eligibility_status
+                now = datetime.now(UTC)
                 app.eligibility_status = payload.eligibility_status
                 app.eligibility_verified_by_user_id = identity.user_id
-                app.eligibility_verified_at = datetime.now(UTC)
+                app.eligibility_verified_at = now
                 app.eligibility_verification_notes = payload.notes
                 app.updated_by_user_id = identity.user_id
+
+                # An application marked ineligible cannot remain in post-draft states
+                auto_rejected_from: str | None = None
+                if payload.eligibility_status == "ineligible" and app.status in (
+                    "submitted",
+                    "shortlisted",
+                    "selected",
+                ):
+                    auto_rejected_from = app.status
+                    app.status = "rejected"
+                    app.rejected_at = now
+                    app.decision_reason = payload.notes
+
                 await db.flush()
+                if auto_rejected_from is not None:
+                    await add_application_history(
+                        db,
+                        tenant_id=tenant_context.tenant_id,
+                        application_id=app.id,
+                        from_status=auto_rejected_from,
+                        to_status="rejected",
+                        reason=payload.notes,
+                        actor_user_id=identity.user_id,
+                    )
                 await add_placement_audit_event(
                     db,
                     tenant_id=tenant_context.tenant_id,
@@ -626,8 +657,11 @@ class PlacementWorkflowService:
                     entity_id=app.id,
                     actor_user_id=identity.user_id,
                     action="application_eligibility_verified",
-                    previous_value={"eligibility_status": prev_elig},
-                    new_value={"eligibility_status": app.eligibility_status},
+                    previous_value={
+                        "eligibility_status": prev_elig,
+                        "status": auto_rejected_from or app.status,
+                    },
+                    new_value={"eligibility_status": app.eligibility_status, "status": app.status},
                     reason=payload.notes,
                 )
                 await db.flush()
@@ -724,8 +758,10 @@ class PlacementWorkflowService:
                 .scalars()
                 .all()
             )
+            include_notes = has_perm(identity, "placement.application.review")
             items = [
-                await self._build_application_item(db, r, include_staff_notes=True) for r in rows
+                await self._build_application_item(db, r, include_staff_notes=include_notes)
+                for r in rows
             ]
             return ApplicationListResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -754,7 +790,9 @@ class PlacementWorkflowService:
                 )
 
             is_staff = False
-            if has_perm(identity, "placement.application.view"):
+            if resolve_institutional_scope_filter(
+                identity=identity, permission="placement.application.view"
+            ).has_access:
                 await require_placement_perm(
                     self._db_manager,
                     identity=identity,
@@ -831,9 +869,12 @@ class PlacementWorkflowService:
                 )
             ).scalar_one_or_none()
 
+            include_app_notes = is_staff and has_perm(identity, "placement.application.review")
+            include_iv_notes = is_staff and has_perm(identity, "placement.interview.manage")
+            include_offer_notes = is_staff and has_perm(identity, "placement.offer.manage")
             return ApplicationDetailResponse(
                 application=await self._build_application_item(
-                    db, app, include_staff_notes=is_staff
+                    db, app, include_staff_notes=include_app_notes
                 ),
                 history=[
                     ApplicationStatusHistoryItem(
@@ -848,11 +889,11 @@ class PlacementWorkflowService:
                     for h, uname in hist_rows
                 ],
                 interviews=[
-                    await self._build_interview_item(db, iv, include_staff_notes=is_staff)
+                    await self._build_interview_item(db, iv, include_staff_notes=include_iv_notes)
                     for iv in iv_rows
                 ],
                 active_offer=(
-                    await self._build_offer_item(db, off, include_staff_notes=is_staff)
+                    await self._build_offer_item(db, off, include_staff_notes=include_offer_notes)
                     if off is not None
                     else None
                 ),
@@ -1067,7 +1108,8 @@ class PlacementWorkflowService:
                             )
                         )
                     ).scalar_one()
-                # Re-evaluate at submission time against current authoritative criteria
+                # Re-evaluate at submission time against current authoritative criteria,
+                # never clearing requires_review/ineligible without staff verification
                 elig = await evaluate_opportunity_eligibility_for_student(
                     db,
                     tenant_id=tenant_context.tenant_id,
@@ -1075,10 +1117,6 @@ class PlacementWorkflowService:
                     opp=opp,
                     drive=drv,
                 )
-                app.eligibility_status = elig.eligibility_status
-                app.eligibility_reasons_json = [r.model_dump(mode="json") for r in elig.reasons]
-                app.evaluated_criteria_json = elig.evaluated_criteria
-                app.evaluated_criteria_version = elig.criteria_version
                 if elig.eligibility_status == "ineligible":
                     fail_msgs = [r.message for r in elig.reasons if r.status == "failed"]
                     raise CampusOSError(
@@ -1087,6 +1125,14 @@ class PlacementWorkflowService:
                         title="Student is ineligible",
                         detail=" ".join(fail_msgs) or "Student does not meet eligibility criteria.",
                     )
+                if (
+                    app.eligibility_status == "eligible"
+                    or elig.eligibility_status == "requires_review"
+                ):
+                    app.eligibility_status = elig.eligibility_status
+                app.eligibility_reasons_json = [r.model_dump(mode="json") for r in elig.reasons]
+                app.evaluated_criteria_json = elig.evaluated_criteria
+                app.evaluated_criteria_version = elig.criteria_version
 
                 prev_status = app.status
                 app.status = "submitted"
@@ -1302,9 +1348,27 @@ class PlacementWorkflowService:
         opportunity_id: UUID,
     ) -> list[InterviewStageItem]:
         async with self._db_manager.tenant_session(tenant_context) as db:
-            if not has_perm(identity, "placement.opportunity.view"):
+            if not has_perm(identity, "placement.opportunity.view") and not has_perm(
+                identity, "placement.self.view"
+            ):
                 await require_placement_perm(
-                    self._db_manager, identity=identity, permission="placement.self.view"
+                    self._db_manager, identity=identity, permission="placement.opportunity.view"
+                )
+            opp_visible = (
+                await db.execute(
+                    select(PlacementOpportunity.id).where(
+                        PlacementOpportunity.tenant_id == tenant_context.tenant_id,
+                        PlacementOpportunity.id == opportunity_id,
+                        *opportunity_visibility_conditions(identity=identity),
+                    )
+                )
+            ).scalar_one_or_none()
+            if opp_visible is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="PLACEMENT_OPPORTUNITY_NOT_FOUND",
+                    title="Opportunity not found",
+                    detail="Placement opportunity was not found.",
                 )
             rows = (
                 (
@@ -1445,8 +1509,10 @@ class PlacementWorkflowService:
                 .scalars()
                 .all()
             )
+            include_notes = has_perm(identity, "placement.interview.manage")
             items = [
-                await self._build_interview_item(db, r, include_staff_notes=True) for r in rows
+                await self._build_interview_item(db, r, include_staff_notes=include_notes)
+                for r in rows
             ]
             return InterviewListResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -1697,7 +1763,10 @@ class PlacementWorkflowService:
                 .scalars()
                 .all()
             )
-            items = [await self._build_offer_item(db, r, include_staff_notes=True) for r in rows]
+            include_notes = has_perm(identity, "placement.offer.manage")
+            items = [
+                await self._build_offer_item(db, r, include_staff_notes=include_notes) for r in rows
+            ]
             return OfferListResponse(items=items, total=total, limit=limit, offset=offset)
 
     async def list_my_offers(

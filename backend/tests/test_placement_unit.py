@@ -138,6 +138,18 @@ def test_placement_scope_and_privacy_boundaries() -> None:
     assert hod_scope.has_access and not hod_scope.institution_wide
     assert hod_scope.department_ids == frozenset({dept_cs})
 
+    hod_opp_scope = resolve_institutional_scope_filter(
+        identity=hod, permission="placement.opportunity.view"
+    )
+    assert hod_opp_scope.has_access and not hod_opp_scope.institution_wide
+    assert hod_opp_scope.department_ids == frozenset({dept_cs})
+
+    hod_drv_scope = resolve_institutional_scope_filter(
+        identity=hod, permission="placement.drive.view"
+    )
+    assert hod_drv_scope.has_access and not hod_drv_scope.institution_wide
+    assert hod_drv_scope.department_ids == frozenset({dept_cs})
+
     # Student only accesses own SELF records, never staff actions or reports
     assert evaluate_institutional_authorization(
         identity=student,
@@ -174,8 +186,8 @@ def test_eligibility_evaluation_distinguishes_eligible_ineligible_and_unknown_da
         cohort_label="2026-2030",
         academic_status="active",
         published_exam_count=2,
-        average_published_percentage=Decimal("78.50"),
-        failed_published_exam_count=0,
+        authoritative_cumulative_percentage=None,
+        authoritative_active_backlogs=None,
         cumulative_cgpa=None,
     )
 
@@ -189,15 +201,16 @@ def test_eligibility_evaluation_distinguishes_eligible_ineligible_and_unknown_da
             eligible_program_ids=(prog_cs,),
             eligible_cohorts=("2026-2030",),
             min_cgpa=None,
-            min_percentage_score=Decimal("65.00"),
-            max_active_backlogs=0,
+            min_percentage_score=None,
+            max_active_backlogs=None,
         ),
     )
     assert res_ok.eligibility_status == "eligible"
     assert res_ok.can_submit_application is True
 
-    # 2. Missing cumulative CGPA is NOT treated as eligible and NOT auto-rejected -> requires_review
-    res_unknown = evaluate_student_eligibility(
+    # 2. Missing authoritative CGPA, percentage, and backlogs -> ALL report unknown_requires_review
+    # and NEVER auto-reject a student whose structural standing matches
+    res_unknown_all = evaluate_student_eligibility(
         student=cs_student,
         criteria=OpportunityCriteriaSnapshot(
             opportunity_id=opp_id,
@@ -206,15 +219,64 @@ def test_eligibility_evaluation_distinguishes_eligible_ineligible_and_unknown_da
             eligible_program_ids=(prog_cs,),
             eligible_cohorts=(),
             min_cgpa=Decimal("7.50"),
-            min_percentage_score=None,
-            max_active_backlogs=None,
+            min_percentage_score=Decimal("70.00"),
+            max_active_backlogs=0,
         ),
     )
-    assert res_unknown.eligibility_status == "requires_review"
-    assert res_unknown.can_submit_application is True
-    assert any(
-        r.rule == "min_cgpa" and r.status == "unknown_requires_review" for r in res_unknown.reasons
+    assert res_unknown_all.eligibility_status == "requires_review"
+    assert res_unknown_all.can_submit_application is True
+    by_rule = {r.rule: r for r in res_unknown_all.reasons}
+    assert by_rule["min_cgpa"].status == "unknown_requires_review"
+    assert by_rule["min_percentage_score"].status == "unknown_requires_review"
+    assert "not averaged" in by_rule["min_percentage_score"].message
+    assert by_rule["max_active_backlogs"].status == "unknown_requires_review"
+    assert "retakes" in by_rule["max_active_backlogs"].message
+    assert res_unknown_all.evaluated_criteria["metric_sources"] == {
+        "cgpa": "unavailable_requires_review",
+        "cumulative_percentage": "unavailable_requires_review",
+        "active_backlogs": "unavailable_requires_review",
+    }
+
+    # 2b. Genuine authoritative sources ARE evaluated cleanly and name the source used
+    auth_student = StudentAcademicSnapshot(
+        student_id=uuid4(),
+        student_number="STU-2026-000010",
+        student_status="enrolled",
+        department_id=dept_cs,
+        department_code="CS",
+        program_id=prog_cs,
+        program_code="BTCSE",
+        cohort_label="2026-2030",
+        academic_status="active",
+        published_exam_count=4,
+        authoritative_cumulative_percentage=Decimal("78.50"),
+        authoritative_percentage_source="official_transcript_aggregate",
+        authoritative_active_backlogs=0,
+        authoritative_backlog_source="academic_progression_register",
+        cumulative_cgpa=Decimal("8.20"),
+        cumulative_cgpa_source="official_transcript_cgpa",
     )
+    res_auth = evaluate_student_eligibility(
+        student=auth_student,
+        criteria=OpportunityCriteriaSnapshot(
+            opportunity_id=opp_id,
+            opportunity_criteria_version=3,
+            eligible_department_ids=(dept_cs,),
+            eligible_program_ids=(prog_cs,),
+            eligible_cohorts=("2026-2030",),
+            min_cgpa=Decimal("7.50"),
+            min_percentage_score=Decimal("75.00"),
+            max_active_backlogs=0,
+        ),
+    )
+    assert res_auth.eligibility_status == "eligible"
+    auth_by_rule = {r.rule: r for r in res_auth.reasons}
+    assert auth_by_rule["min_cgpa"].status == "passed"
+    assert "official_transcript_cgpa" in auth_by_rule["min_cgpa"].message
+    assert auth_by_rule["min_percentage_score"].status == "passed"
+    assert "official_transcript_aggregate" in auth_by_rule["min_percentage_score"].message
+    assert auth_by_rule["max_active_backlogs"].status == "passed"
+    assert "academic_progression_register" in auth_by_rule["max_active_backlogs"].message
 
     # 3. Wrong department/program -> ineligible (even if CGPA also unknown!)
     me_student = StudentAcademicSnapshot(
@@ -228,8 +290,6 @@ def test_eligibility_evaluation_distinguishes_eligible_ineligible_and_unknown_da
         cohort_label="2026-2030",
         academic_status="active",
         published_exam_count=0,
-        average_published_percentage=None,
-        failed_published_exam_count=None,
     )
     res_bad = evaluate_student_eligibility(
         student=me_student,
@@ -259,8 +319,6 @@ def test_eligibility_evaluation_distinguishes_eligible_ineligible_and_unknown_da
         cohort_label="2026-2030",
         academic_status="active",
         published_exam_count=1,
-        average_published_percentage=Decimal("85.00"),
-        failed_published_exam_count=0,
     )
     res_susp = evaluate_student_eligibility(
         student=susp_student,
@@ -388,3 +446,15 @@ def test_placement_dto_validation_and_conflict_translation() -> None:
     with pytest.raises(CampusOSError) as raised_vac:
         raise_placement_conflict(vac_err, fallback_detail="fallback")
     assert raised_vac.value.code == "PLACEMENT_VACANCY_LIMIT_REACHED"
+
+    for marker in (
+        "PLACEMENT_ELIGIBILITY_REVIEW_PENDING",
+        "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED",
+        "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP",
+        "PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN",
+        "PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED",
+    ):
+        err = DBAPIError("stmt", {}, _VacOrig(f"{marker}: detail"))
+        with pytest.raises(CampusOSError) as raised_m:
+            raise_placement_conflict(err, fallback_detail="fallback")
+        assert raised_m.value.code == marker

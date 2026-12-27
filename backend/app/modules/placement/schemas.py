@@ -421,6 +421,7 @@ class OpportunityItem(BaseModel):
     applications_open_at: datetime
     applications_close_at: datetime
     status: OpportunityStatus
+    scope_classification: Literal["institution_wide", "department_scoped"] = "institution_wide"
     criteria_version: int
     created_at: datetime
     updated_at: datetime
@@ -531,6 +532,7 @@ class DriveLinkedOpportunitySummary(BaseModel):
     employer_name: str
     opportunity_type: OpportunityType
     status: OpportunityStatus
+    scope_classification: Literal["institution_wide", "department_scoped"] = "institution_wide"
 
 
 class DriveItem(BaseModel):
@@ -555,6 +557,7 @@ class DriveItem(BaseModel):
     max_backlogs_override: int | None
     opportunities: list[DriveLinkedOpportunitySummary]
     status: DriveStatus
+    scope_classification: Literal["institution_wide", "department_scoped"] = "institution_wide"
     criteria_version: int
     created_at: datetime
     updated_at: datetime

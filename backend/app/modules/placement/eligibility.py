@@ -19,10 +19,13 @@ class StudentAcademicSnapshot:
     program_code: str | None
     cohort_label: str | None
     academic_status: str | None
-    published_exam_count: int
-    average_published_percentage: Decimal | None
-    failed_published_exam_count: int | None
+    published_exam_count: int = 0
+    authoritative_cumulative_percentage: Decimal | None = None
+    authoritative_percentage_source: str | None = None
+    authoritative_active_backlogs: int | None = None
+    authoritative_backlog_source: str | None = None
     cumulative_cgpa: Decimal | None = None
+    cumulative_cgpa_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,124 +311,137 @@ def evaluate_student_eligibility(
                     rule="min_cgpa",
                     status="unknown_requires_review",
                     message=(
-                        f"Minimum CGPA ({eff_min_cgpa}) requires manual verification because an "
-                        "authoritative cumulative CGPA is not stored for this student yet."
+                        f"Minimum CGPA ({eff_min_cgpa}) requires manual verification because no "
+                        "authoritative cumulative CGPA ledger is stored for this student in "
+                        "CampusOS yet."
                     ),
                     observed_value="unavailable",
                     required_value=str(eff_min_cgpa),
                 )
             )
         elif student.cumulative_cgpa >= eff_min_cgpa:
+            src = student.cumulative_cgpa_source or "authoritative academic CGPA record"
             reasons.append(
                 EligibilityReasonItem(
                     rule="min_cgpa",
                     status="passed",
                     message=(
-                        f"Cumulative CGPA {student.cumulative_cgpa} meets minimum {eff_min_cgpa}."
-                    ),
-                    observed_value=str(student.cumulative_cgpa),
-                    required_value=str(eff_min_cgpa),
-                )
-            )
-        else:
-            has_ineligible = True
-            reasons.append(
-                EligibilityReasonItem(
-                    rule="min_cgpa",
-                    status="failed",
-                    message=(
-                        f"Cumulative CGPA {student.cumulative_cgpa} is below required "
+                        f"Cumulative CGPA {student.cumulative_cgpa} (source: {src}) meets "
                         f"minimum {eff_min_cgpa}."
                     ),
                     observed_value=str(student.cumulative_cgpa),
                     required_value=str(eff_min_cgpa),
                 )
             )
+        else:
+            src = student.cumulative_cgpa_source or "authoritative academic CGPA record"
+            has_ineligible = True
+            reasons.append(
+                EligibilityReasonItem(
+                    rule="min_cgpa",
+                    status="failed",
+                    message=(
+                        f"Cumulative CGPA {student.cumulative_cgpa} (source: {src}) is below "
+                        f"required minimum {eff_min_cgpa}."
+                    ),
+                    observed_value=str(student.cumulative_cgpa),
+                    required_value=str(eff_min_cgpa),
+                )
+            )
 
-    # 6. Published examination percentage score (authoritative Examinations module results)
+    # 6. Minimum percentage score (only evaluated against an authoritative aggregate source)
     if eff_min_pct is not None:
-        if student.published_exam_count <= 0 or student.average_published_percentage is None:
+        if student.authoritative_cumulative_percentage is None:
             has_unknown = True
             reasons.append(
                 EligibilityReasonItem(
                     rule="min_percentage_score",
                     status="unknown_requires_review",
                     message=(
-                        f"Minimum published exam score ({eff_min_pct}%) cannot be auto-verified: "
-                        "no published examination results exist yet for this student."
+                        f"Minimum cumulative percentage ({eff_min_pct}%) requires manual review: "
+                        "CampusOS does not maintain an authoritative credit-weighted cumulative "
+                        "percentage aggregate yet (individual examination rows across courses/"
+                        f"retakes are not averaged; {student.published_exam_count} published "
+                        "examination result(s) recorded)."
                     ),
                     observed_value="unavailable",
                     required_value=f"{eff_min_pct}%",
                 )
             )
-        elif student.average_published_percentage >= eff_min_pct:
+        elif student.authoritative_cumulative_percentage >= eff_min_pct:
+            src = student.authoritative_percentage_source or "authoritative transcript aggregate"
             reasons.append(
                 EligibilityReasonItem(
                     rule="min_percentage_score",
                     status="passed",
                     message=(
-                        f"Published exam average ({student.average_published_percentage:.2f}%) "
-                        f"meets minimum ({eff_min_pct}%)."
+                        f"Cumulative percentage ({student.authoritative_cumulative_percentage:.2f}%"
+                        f", source: {src}) meets minimum ({eff_min_pct}%)."
                     ),
-                    observed_value=f"{student.average_published_percentage:.2f}%",
+                    observed_value=f"{student.authoritative_cumulative_percentage:.2f}%",
                     required_value=f"{eff_min_pct}%",
                 )
             )
         else:
+            src = student.authoritative_percentage_source or "authoritative transcript aggregate"
             has_ineligible = True
             reasons.append(
                 EligibilityReasonItem(
                     rule="min_percentage_score",
                     status="failed",
                     message=(
-                        f"Published exam average ({student.average_published_percentage:.2f}%) "
-                        f"is below required minimum ({eff_min_pct}%)."
+                        f"Cumulative percentage ({student.authoritative_cumulative_percentage:.2f}%"
+                        f", source: {src}) is below required minimum ({eff_min_pct}%)."
                     ),
-                    observed_value=f"{student.average_published_percentage:.2f}%",
+                    observed_value=f"{student.authoritative_cumulative_percentage:.2f}%",
                     required_value=f"{eff_min_pct}%",
                 )
             )
 
-    # 7. Active backlogs from published examination results
+    # 7. Active backlogs (never equate raw historical non-passing exam rows with active backlogs)
     if eff_max_backlogs is not None:
-        if student.published_exam_count <= 0 or student.failed_published_exam_count is None:
+        if student.authoritative_active_backlogs is None:
             has_unknown = True
             reasons.append(
                 EligibilityReasonItem(
                     rule="max_active_backlogs",
                     status="unknown_requires_review",
                     message=(
-                        f"Backlog limit (max {eff_max_backlogs}) requires staff review: "
-                        "no published examination results are available for this student."
+                        f"Active backlog limit (max {eff_max_backlogs}) requires manual review: "
+                        "CampusOS does not maintain an authoritative course-level active-backlog "
+                        "register yet (historical failed, absent, or incomplete exam rows may be "
+                        "superseded by retakes or excused deferrals)."
                     ),
                     observed_value="unavailable",
                     required_value=str(eff_max_backlogs),
                 )
             )
-        elif student.failed_published_exam_count <= eff_max_backlogs:
+        elif student.authoritative_active_backlogs <= eff_max_backlogs:
+            src = student.authoritative_backlog_source or "authoritative progression record"
             reasons.append(
                 EligibilityReasonItem(
                     rule="max_active_backlogs",
                     status="passed",
                     message=(
-                        f"Published non-passing exam count ({student.failed_published_exam_count}) "
-                        f"is within allowed limit ({eff_max_backlogs})."
+                        f"Active backlog count ({student.authoritative_active_backlogs}, "
+                        f"source: {src}) is within allowed limit ({eff_max_backlogs})."
                     ),
-                    observed_value=str(student.failed_published_exam_count),
+                    observed_value=str(student.authoritative_active_backlogs),
                     required_value=str(eff_max_backlogs),
                 )
             )
         else:
+            src = student.authoritative_backlog_source or "authoritative progression record"
             has_ineligible = True
             reasons.append(
                 EligibilityReasonItem(
                     rule="max_active_backlogs",
                     status="failed",
                     message=(
-                        f"Published non-passing exam count ({student.failed_published_exam_count}) "
-                        f"exceeds allowed limit ({eff_max_backlogs})."
+                        f"Active backlog count ({student.authoritative_active_backlogs}, "
+                        f"source: {src}) exceeds allowed limit ({eff_max_backlogs})."
                     ),
-                    observed_value=str(student.failed_published_exam_count),
+                    observed_value=str(student.authoritative_active_backlogs),
                     required_value=str(eff_max_backlogs),
                 )
             )
@@ -446,6 +462,15 @@ def evaluate_student_eligibility(
         "min_cgpa": str(eff_min_cgpa) if eff_min_cgpa is not None else None,
         "min_percentage_score": str(eff_min_pct) if eff_min_pct is not None else None,
         "max_active_backlogs": eff_max_backlogs,
+        "metric_sources": {
+            "cgpa": student.cumulative_cgpa_source or "unavailable_requires_review",
+            "cumulative_percentage": (
+                student.authoritative_percentage_source or "unavailable_requires_review"
+            ),
+            "active_backlogs": (
+                student.authoritative_backlog_source or "unavailable_requires_review"
+            ),
+        },
     }
 
     return EligibilityResult(

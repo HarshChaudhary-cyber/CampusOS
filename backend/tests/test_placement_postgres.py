@@ -7,6 +7,7 @@ import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
@@ -94,6 +95,7 @@ async def _truncate_all(mig_db: DatabaseManager) -> None:
                 "examination_audit_events, examination_results, examination_marks, "
                 "examination_seating, examination_candidates, examination_sessions, "
                 "examination_assessment_components, examinations, examination_cycles, "
+                "course_registrations, course_sections, course_offerings, "
                 "student_academic_associations, students, student_number_counters, "
                 "application_status_history, applications, applicants, "
                 "admission_cycle_programs, admission_cycles, program_curricula, courses, "
@@ -885,7 +887,21 @@ async def test_placement_rls_grants_lifecycle_eligibility_privacy_concurrency_an
                 )
                 await sa_sql.rollback()
 
-        # 7. Alembic 20261227_0025 -> 20261227_0024 -> 20261227_0025 migration round-trip
+        # 7. Alembic 20261227_0026 -> 20261227_0025 -> 20261227_0026 AND 0024 round-trips
+        _run_alembic(migration_url, "downgrade", "20261227_0025")
+        async with mig_db.unscoped_session() as sd25:
+            cnt25 = (
+                await sd25.execute(
+                    text(
+                        "SELECT count(*) FROM information_schema.tables "
+                        "WHERE table_schema = 'public' AND table_name = ANY(:tbls)"
+                    ),
+                    {"tbls": list(PLACEMENT_TABLES)},
+                )
+            ).scalar_one()
+            assert cnt25 == len(PLACEMENT_TABLES)
+        _run_alembic(migration_url, "upgrade", "head")
+
         _run_alembic(migration_url, "downgrade", "20261227_0024")
         async with mig_db.unscoped_session() as sd:
             cnt = (
@@ -908,6 +924,1124 @@ async def test_placement_rls_grants_lifecycle_eligibility_privacy_concurrency_an
                 )
             ).scalar_one() == 1
         _run_alembic(migration_url, "upgrade", "head")
+
+        async with mig_db.unscoped_session() as sd_final:
+            rls_final = (
+                await sd_final.execute(
+                    text(
+                        "SELECT count(*) FROM pg_class "
+                        "WHERE relname = ANY(:tbls) AND relrowsecurity AND relforcerowsecurity"
+                    ),
+                    {"tbls": list(PLACEMENT_TABLES)},
+                )
+            ).scalar_one()
+            assert rls_final == len(PLACEMENT_TABLES)
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_placement_019r_eligibility_visibility_scope_and_db_verification() -> None:
+    """
+    CAMPUSOS-019R verification:
+    - Real PostgreSQL exam results (historical fail + retake pass + absent/incomplete + 0 results)
+    - Catalog visibility (draft/cancelled/archived blocked across list/detail/stages/eligibility)
+    - Strict HOD department scope on lists, details, nested drive opportunities, and summary counts
+    - Direct-SQL `campusos_app` trigger & deferred audit enforcement for manual verification
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+    _run_alembic(migration_url, "upgrade", "head")
+
+    app_settings = Settings(
+        APP_ENV="test",
+        TEST_DATABASE_URL=runtime_url,
+        TEST_MIGRATION_DATABASE_URL=migration_url,
+        SESSION_SECRET=TEST_SECRET,
+        SESSION_COOKIE_SECURE=False,
+        DB_POOL_SIZE=12,
+        DB_MAX_OVERFLOW=4,
+        DB_STATEMENT_CACHE_SIZE=0,
+    )
+    app_db = DatabaseManager(app_settings)
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+        )
+    )
+
+    try:
+        await verify_disposable_connection_pair(
+            mig_db,
+            app_db,
+            migration_label="TEST_MIGRATION_DATABASE_URL",
+            runtime_label="TEST_DATABASE_URL",
+        )
+        await _truncate_all(mig_db)
+
+        tenant_a = uuid.uuid4()
+        tenant_b = uuid.uuid4()
+        dept_cs = uuid.uuid4()
+        dept_me = uuid.uuid4()
+        dept_b = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        prog_me = uuid.uuid4()
+        year_a = uuid.uuid4()
+        term1_id = uuid.uuid4()
+        term2_id = uuid.uuid4()
+        course1_id = uuid.uuid4()
+        course2_id = uuid.uuid4()
+
+        admin_uid = uuid.uuid4()
+        plc_uid = uuid.uuid4()
+        reg_uid = uuid.uuid4()
+        hod_cs_uid = uuid.uuid4()
+        hod_me_uid = uuid.uuid4()
+        fac_uid = uuid.uuid4()
+        stu_cs1_uid = uuid.uuid4()
+        stu_cs2_uid = uuid.uuid4()
+        stu_me_uid = uuid.uuid4()
+        plc_b_uid = uuid.uuid4()
+
+        stu_cs1_id = uuid.uuid4()
+        stu_cs2_id = uuid.uuid4()
+        stu_me_id = uuid.uuid4()
+
+        now = datetime.now(UTC)
+        pw_hash = Argon2PasswordService().hash_password("CampusOSPlc2026!")
+
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Alpha Univ 19R', 'alpha-19r', 'IN', 'active'), "
+                    "(:tb, 'Beta Univ 19R', 'beta-19r', 'IN', 'active')"
+                ),
+                {"ta": tenant_a, "tb": tenant_b},
+            )
+            for uid, em, fn in (
+                (admin_uid, "admin@alpha19r.edu", "University Admin"),
+                (plc_uid, "placement@alpha19r.edu", "Placement Officer"),
+                (reg_uid, "reg@alpha19r.edu", "Registrar Alpha"),
+                (hod_cs_uid, "hod.cs@alpha19r.edu", "CS HOD Alpha"),
+                (hod_me_uid, "hod.me@alpha19r.edu", "ME HOD Alpha"),
+                (fac_uid, "faculty@alpha19r.edu", "Faculty CS"),
+                (stu_cs1_uid, "cs1@alpha19r.edu", "Aarav CS"),
+                (stu_cs2_uid, "cs2@alpha19r.edu", "Diya CS"),
+                (stu_me_uid, "me1@alpha19r.edu", "Rohan ME"),
+                (plc_b_uid, "placement@beta19r.edu", "Placement Beta"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:id, :em, :fn, 'active', true)"
+                    ),
+                    {"id": uid, "em": em, "fn": fn},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO user_credentials "
+                        "(id, user_id, provider_type, password_hash, "
+                        "password_updated_at, failed_attempts) "
+                        "VALUES (:cid, :uid, 'local_password', :ph, :now, 0)"
+                    ),
+                    {"cid": uuid.uuid4(), "uid": uid, "ph": pw_hash, "now": now},
+                )
+            roles = {
+                str(k): v for k, v in (await s.execute(text("SELECT key, id FROM roles"))).all()
+            }
+
+        ctx_a = TenantContext(tenant_id=tenant_a, tenant_slug="alpha-19r", source="test")
+        ctx_b = TenantContext(tenant_id=tenant_b, tenant_slug="beta-19r", source="test")
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active'), "
+                    "(:dme, :ta, 'ME', 'Mechanical Engineering', 'active')"
+                ),
+                {"dcs": dept_cs, "dme": dept_me, "ta": tenant_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO programs (id, tenant_id, department_id, name, code, "
+                    "degree_type, duration_semesters, status) VALUES "
+                    "(:pcs, :ta, :dcs, 'BTech CS', 'BTCSE', 'undergraduate', 8, 'active'), "
+                    "(:pme, :ta, :dme, 'BTech ME', 'BTME', 'undergraduate', 8, 'active')"
+                ),
+                {"pcs": prog_cs, "pme": prog_me, "ta": tenant_a, "dcs": dept_cs, "dme": dept_me},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO academic_years (id, tenant_id, name, code, start_date, "
+                    "end_date, status) VALUES "
+                    "(:y, :ta, 'AY 2026-27', 'AY26R', '2026-07-01', '2027-06-30', 'active')"
+                ),
+                {"y": year_a, "ta": tenant_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO academic_terms (id, tenant_id, academic_year_id, name, code, "
+                    "start_date, end_date, status) VALUES "
+                    "(:t1, :ta, :y, 'Sem 1', 'S1', '2026-07-01', '2026-12-20', 'completed'), "
+                    "(:t2, :ta, :y, 'Sem 2', 'S2', '2027-01-05', '2027-06-20', 'active')"
+                ),
+                {"t1": term1_id, "t2": term2_id, "ta": tenant_a, "y": year_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO courses (id, tenant_id, department_id, code, title, "
+                    "credits, course_type, status) VALUES "
+                    "(:c1, :ta, :dcs, 'CS101', 'Algorithms', 4.0, 'core', 'active'), "
+                    "(:c2, :ta, :dcs, 'CS102', 'Systems', 3.0, 'core', 'active')"
+                ),
+                {"c1": course1_id, "c2": course2_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+
+            for uid, rk, stype, scid in (
+                (admin_uid, "university_admin", "INSTITUTION", None),
+                (plc_uid, "placement_staff", "INSTITUTION", None),
+                (reg_uid, "registrar", "INSTITUTION", None),
+                (hod_cs_uid, "department_head", "DEPARTMENT", dept_cs),
+                (hod_me_uid, "department_head", "DEPARTMENT", dept_me),
+                (fac_uid, "faculty", "COURSE", course1_id),
+                (stu_cs1_uid, "student", "SELF", stu_cs1_uid),
+                (stu_cs2_uid, "student", "SELF", stu_cs2_uid),
+                (stu_me_uid, "student", "SELF", stu_me_uid),
+            ):
+                mid = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": tenant_a, "uid": uid, "now": now},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:aid, :ta, :mid, :rid, :st, :sid)"
+                    ),
+                    {
+                        "aid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "mid": mid,
+                        "rid": roles[rk],
+                        "st": stype,
+                        "sid": scid,
+                    },
+                )
+
+            cyc_id = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO admission_cycles (id, tenant_id, name, code, academic_year_id, "
+                    "start_date, end_date, application_open_date, application_close_date, status) "
+                    "VALUES (:cid, :ta, 'Intake 19R', 'I19R', :y, "
+                    "'2026-01-01', '2026-12-31', '2026-01-01', '2026-12-31', 'open')"
+                ),
+                {"cid": cyc_id, "ta": tenant_a, "y": year_a},
+            )
+            for pid in (prog_cs, prog_me):
+                await sa.execute(
+                    text(
+                        "INSERT INTO admission_cycle_programs "
+                        "(id, tenant_id, cycle_id, program_id) VALUES (:id, :ta, :cid, :pid)"
+                    ),
+                    {"id": uuid.uuid4(), "ta": tenant_a, "cid": cyc_id, "pid": pid},
+                )
+            for idx, (sid, uid, fname, sno, did, pid) in enumerate(
+                [
+                    (stu_cs1_id, stu_cs1_uid, "Aarav CS", "STU-2026-000101", dept_cs, prog_cs),
+                    (stu_cs2_id, stu_cs2_uid, "Diya CS", "STU-2026-000102", dept_cs, prog_cs),
+                    (stu_me_id, stu_me_uid, "Rohan ME", "STU-2026-000103", dept_me, prog_me),
+                ],
+                start=1,
+            ):
+                aplt_id = uuid.uuid4()
+                appl_id = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO applicants "
+                        "(id, tenant_id, full_name, normalized_email, status) "
+                        "VALUES (:id, :ta, :fn, :em, 'active')"
+                    ),
+                    {"id": aplt_id, "ta": tenant_a, "fn": fname, "em": f"a19r{idx}@alpha.edu"},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO applications (id, tenant_id, application_number, cycle_id, "
+                        "applicant_id, program_id, status) VALUES "
+                        "(:id, :ta, :ano, :cid, :aplt, :pid, 'approved')"
+                    ),
+                    {
+                        "id": appl_id,
+                        "ta": tenant_a,
+                        "ano": f"ADM-2026-00010{idx}",
+                        "cid": cyc_id,
+                        "aplt": aplt_id,
+                        "pid": pid,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO students (id, tenant_id, student_number, "
+                        "admission_application_id, applicant_id, user_id, preferred_name, "
+                        "status, enrolled_at) VALUES "
+                        "(:sid, :ta, :sno, :appl, :aplt, :uid, :fn, 'enrolled', :now)"
+                    ),
+                    {
+                        "sid": sid,
+                        "ta": tenant_a,
+                        "sno": sno,
+                        "appl": appl_id,
+                        "aplt": aplt_id,
+                        "uid": uid,
+                        "fn": fname,
+                        "now": now,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_academic_associations (id, tenant_id, student_id, "
+                        "department_id, program_id, academic_year_id, cohort_label, "
+                        "academic_status, is_primary, effective_from) VALUES "
+                        "(:id, :ta, :sid, :did, :pid, :y, "
+                        "'2026-2030', 'active', true, '2026-07-01')"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "sid": sid,
+                        "did": did,
+                        "pid": pid,
+                        "y": year_a,
+                    },
+                )
+
+            # Seed realistic ExaminationResult records for CS1:
+            # historical fail + passing retake + absent + incomplete across terms
+            off1_id, sec1_id, reg1_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            off2_id, sec2_id, reg2_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            for oid, tid, cid in (
+                (off1_id, term1_id, course1_id),
+                (off2_id, term2_id, course2_id),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO course_offerings (id, tenant_id, department_id, course_id, "
+                        "academic_year_id, academic_term_id, program_id, status) "
+                        "VALUES (:oid, :ta, :dcs, :cid, :y, :t, :pcs, 'open')"
+                    ),
+                    {
+                        "oid": oid,
+                        "ta": tenant_a,
+                        "dcs": dept_cs,
+                        "cid": cid,
+                        "y": year_a,
+                        "t": tid,
+                        "pcs": prog_cs,
+                    },
+                )
+            for sid_row, oid, scode, rid in (
+                (sec1_id, off1_id, "SEC1", reg1_id),
+                (sec2_id, off2_id, "SEC2", reg2_id),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO course_sections (id, tenant_id, offering_id, "
+                        "section_code, section_name, max_capacity, current_enrollment, status) "
+                        "VALUES (:sid, :ta, :oid, :sc, :sc, 60, 1, 'open')"
+                    ),
+                    {"sid": sid_row, "ta": tenant_a, "oid": oid, "sc": scode},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO course_registrations (id, tenant_id, student_id, "
+                        "offering_id, section_id, status, registered_at) VALUES "
+                        "(:rid, :ta, :stu, :oid, :sid, 'registered', :now)"
+                    ),
+                    {
+                        "rid": rid,
+                        "ta": tenant_a,
+                        "stu": stu_cs1_id,
+                        "oid": oid,
+                        "sid": sid_row,
+                        "now": now,
+                    },
+                )
+
+            ex_cyc_1_id = uuid.uuid4()
+            ex_cyc_2_id = uuid.uuid4()
+            for xcid, tid, code, name in (
+                (ex_cyc_1_id, term1_id, "EX19R1", "Exams 19R Term 1"),
+                (ex_cyc_2_id, term2_id, "EX19R2", "Exams 19R Term 2"),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO examination_cycles (id, tenant_id, academic_year_id, "
+                        "academic_term_id, name, code, exam_type, start_date, end_date, status) "
+                        "VALUES (:cid, :ta, :y, :tid, :nm, :cd, 'end_term', "
+                        "'2026-07-10', '2027-06-15', 'results_published')"
+                    ),
+                    {"cid": xcid, "ta": tenant_a, "y": year_a, "tid": tid, "nm": name, "cd": code},
+                )
+            exam_specs = [
+                (
+                    "EX-FAIL",
+                    ex_cyc_1_id,
+                    term1_id,
+                    course1_id,
+                    off1_id,
+                    sec1_id,
+                    reg1_id,
+                    Decimal("32.00"),
+                    "fail",
+                ),
+                (
+                    "EX-RETAKE-PASS",
+                    ex_cyc_1_id,
+                    term1_id,
+                    course1_id,
+                    off1_id,
+                    sec1_id,
+                    reg1_id,
+                    Decimal("82.00"),
+                    "pass",
+                ),
+                (
+                    "EX-ABSENT",
+                    ex_cyc_2_id,
+                    term2_id,
+                    course2_id,
+                    off2_id,
+                    sec2_id,
+                    reg2_id,
+                    Decimal("0.00"),
+                    "absent",
+                ),
+                (
+                    "EX-INCOMPLETE",
+                    ex_cyc_2_id,
+                    term2_id,
+                    course2_id,
+                    off2_id,
+                    sec2_id,
+                    reg2_id,
+                    Decimal("0.00"),
+                    "incomplete",
+                ),
+            ]
+            for ecode, xcid, tid, cid, oid, secid, rid, pct, rstat in exam_specs:
+                eid, cand_id = uuid.uuid4(), uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO examinations (id, tenant_id, cycle_id, academic_term_id, "
+                        "department_id, course_id, course_offering_id, course_section_id, "
+                        "code, title, category, max_marks, passing_marks, duration_minutes, "
+                        "status) VALUES "
+                        "(:eid, :ta, :xc, :tid, :dcs, :cid, :oid, :sec, :ec, :ec, 'written', "
+                        "100.00, 40.00, 180, 'published')"
+                    ),
+                    {
+                        "eid": eid,
+                        "ta": tenant_a,
+                        "xc": xcid,
+                        "tid": tid,
+                        "dcs": dept_cs,
+                        "cid": cid,
+                        "oid": oid,
+                        "sec": secid,
+                        "ec": ecode,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO examination_candidates (id, tenant_id, examination_id, "
+                        "course_section_id, student_id, course_registration_id, "
+                        "eligibility_status, enrollment_status) VALUES "
+                        "(:cid, :ta, :eid, :sec, :stu, :reg, 'eligible', 'enrolled')"
+                    ),
+                    {
+                        "cid": cand_id,
+                        "ta": tenant_a,
+                        "eid": eid,
+                        "sec": secid,
+                        "stu": stu_cs1_id,
+                        "reg": rid,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO examination_results (id, tenant_id, examination_id, "
+                        "candidate_id, student_id, total_marks_obtained, max_marks, percentage, "
+                        "grade, result_status, approval_status, calculated_at, approved_at, "
+                        "is_published, published_at) VALUES "
+                        "(:id, :ta, :eid, :cand, :stu, :pct, 100.00, :pct, "
+                        "'B', :rstat, 'approved', :now, :now, true, :now)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "eid": eid,
+                        "cand": cand_id,
+                        "stu": stu_cs1_id,
+                        "pct": pct,
+                        "rstat": rstat,
+                        "now": now,
+                    },
+                )
+
+        async with app_db.tenant_session(ctx_b) as sb:
+            await sb.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:db, :tb, 'GEN', 'General', 'active')"
+                ),
+                {"db": dept_b, "tb": tenant_b},
+            )
+            mid_b = uuid.uuid4()
+            await sb.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:mid, :tb, :uid, 'active', :now, :now)"
+                ),
+                {"mid": mid_b, "tb": tenant_b, "uid": plc_b_uid, "now": now},
+            )
+            await sb.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                    "VALUES (:aid, :tb, :mid, :rid, 'INSTITUTION', NULL)"
+                ),
+                {
+                    "aid": uuid.uuid4(),
+                    "tb": tenant_b,
+                    "mid": mid_b,
+                    "rid": roles["placement_staff"],
+                },
+            )
+
+        app = create_app(app_settings)
+        app.state.db_manager = app_db
+
+        async with (
+            _login(
+                app, email="admin@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as admin_c,
+            _login(
+                app, email="placement@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as plc_c,
+            _login(
+                app, email="reg@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as reg_c,
+            _login(
+                app, email="hod.cs@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as hod_cs_c,
+            _login(
+                app, email="hod.me@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as hod_me_c,
+            _login(
+                app, email="faculty@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as fac_c,
+            _login(
+                app, email="cs1@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as cs1_c,
+            _login(
+                app, email="cs2@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as cs2_c,
+            _login(
+                app, email="me1@alpha19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_a
+            ) as me1_c,
+            _login(
+                app, email="placement@beta19r.edu", password="CampusOSPlc2026!", tenant_id=tenant_b
+            ) as beta_c,
+        ):
+            open_at = (now - timedelta(hours=2)).isoformat()
+            close_at = (now + timedelta(days=7)).isoformat()
+
+            emp_cs = (
+                await plc_c.post(
+                    "/api/v1/placement/employers",
+                    json={
+                        "name": "Alpha Tech Systems",
+                        "industry": "Software",
+                        "business_email": "recruit@alphatech.example",
+                    },
+                )
+            ).json()
+            emp_me = (
+                await plc_c.post(
+                    "/api/v1/placement/employers",
+                    json={"name": "Mecha Robotics", "industry": "Robotics"},
+                )
+            ).json()
+
+            # CS open opp requiring cumulative %, max_backlogs=0, min_cgpa=8.0
+            opp_cs = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "department_id": str(dept_cs),
+                        "eligible_department_ids": [str(dept_cs)],
+                        "title": "CS Quantitative Role",
+                        "opportunity_type": "full_time",
+                        "min_cgpa": "8.0",
+                        "min_percentage_score": "70.00",
+                        "max_active_backlogs": 0,
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/opportunities/{opp_cs['id']}/transition",
+                json={"target_status": "open"},
+            )
+            stage_cs = (
+                await plc_c.post(
+                    "/api/v1/placement/interview-stages",
+                    json={
+                        "opportunity_id": opp_cs["id"],
+                        "stage_order": 1,
+                        "name": "CS Algo Round",
+                        "stage_type": "technical",
+                    },
+                )
+            ).json()
+            assert stage_cs["name"] == "CS Algo Round"
+
+            # Institution-wide open opp
+            opp_inst = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "title": "Graduate Analyst All Depts",
+                        "opportunity_type": "full_time",
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            assert opp_inst["scope_classification"] == "institution_wide"
+            await plc_c.post(
+                f"/api/v1/placement/opportunities/{opp_inst['id']}/transition",
+                json={"target_status": "open"},
+            )
+
+            # ME-only open opp + draft, cancelled, and archived opps
+            opp_me = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_me["id"],
+                        "department_id": str(dept_me),
+                        "eligible_department_ids": [str(dept_me)],
+                        "title": "ME Robotics Engineer",
+                        "opportunity_type": "full_time",
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/opportunities/{opp_me['id']}/transition",
+                json={"target_status": "open"},
+            )
+            await plc_c.post(
+                "/api/v1/placement/interview-stages",
+                json={
+                    "opportunity_id": opp_me["id"],
+                    "stage_order": 1,
+                    "name": "ME CAD Round",
+                    "stage_type": "technical",
+                },
+            )
+
+            opp_draft = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "title": "Confidential Draft Role",
+                        "opportunity_type": "full_time",
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                "/api/v1/placement/interview-stages",
+                json={
+                    "opportunity_id": opp_draft["id"],
+                    "stage_order": 1,
+                    "name": "Draft Secret Round",
+                    "stage_type": "hr",
+                },
+            )
+
+            opp_cancelled = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "title": "Cancelled Role",
+                        "opportunity_type": "full_time",
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/opportunities/{opp_cancelled['id']}/transition",
+                json={"target_status": "cancelled"},
+            )
+
+            opp_archived = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "title": "Archived Role",
+                        "opportunity_type": "full_time",
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/opportunities/{opp_archived['id']}/transition",
+                json={"target_status": "archived"},
+            )
+
+            # Drives: open mix (with draft stripped), drafts/cancelled/archived, and ME-only drive
+            drv_mix = (
+                await plc_c.post(
+                    "/api/v1/placement/drives",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "name": "Mixed CS + Draft Drive",
+                        "application_open_at": open_at,
+                        "application_close_at": close_at,
+                        "opportunity_ids": [opp_cs["id"], opp_draft["id"], opp_inst["id"]],
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/drives/{drv_mix['id']}/transition",
+                json={"target_status": "open"},
+            )
+            drv_draft = (
+                await plc_c.post(
+                    "/api/v1/placement/drives",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "name": "Secret Draft Drive",
+                        "application_open_at": open_at,
+                        "application_close_at": close_at,
+                    },
+                )
+            ).json()
+            drv_cancelled = (
+                await plc_c.post(
+                    "/api/v1/placement/drives",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "name": "Cancelled Drive",
+                        "application_open_at": open_at,
+                        "application_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/drives/{drv_cancelled['id']}/transition",
+                json={"target_status": "cancelled"},
+            )
+            drv_archived = (
+                await plc_c.post(
+                    "/api/v1/placement/drives",
+                    json={
+                        "employer_id": emp_cs["id"],
+                        "name": "Archived Drive",
+                        "application_open_at": open_at,
+                        "application_close_at": close_at,
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/drives/{drv_archived['id']}/transition",
+                json={"target_status": "archived"},
+            )
+            drv_me_untagged = (
+                await plc_c.post(
+                    "/api/v1/placement/drives",
+                    json={
+                        "employer_id": emp_me["id"],
+                        "name": "Robotics Untagged Drive",
+                        "application_open_at": open_at,
+                        "application_close_at": close_at,
+                        "opportunity_ids": [opp_me["id"]],
+                    },
+                )
+            ).json()
+            await plc_c.post(
+                f"/api/v1/placement/drives/{drv_me_untagged['id']}/transition",
+                json={"target_status": "open"},
+            )
+
+            # A. Academic eligibility checks against real PostgreSQL exam rows:
+            # neither CS1 (fail+retake+absent+incomplete) nor CS2 (no results) is auto-rejected
+            for sc in (cs1_c, cs2_c):
+                r_el = await sc.get(
+                    f"/api/v1/placement/me/eligibility?opportunity_id={opp_cs['id']}"
+                )
+                assert r_el.status_code == 200
+                body = r_el.json()
+                assert body["eligibility_status"] == "requires_review"
+                assert body["can_submit_application"] is True
+                rules = {r["rule"]: r for r in body["reasons"]}
+                assert rules["min_cgpa"]["status"] == "unknown_requires_review"
+                assert rules["min_percentage_score"]["status"] == "unknown_requires_review"
+                assert rules["max_active_backlogs"]["status"] == "unknown_requires_review"
+                assert body["evaluated_criteria"]["metric_sources"] == {
+                    "cgpa": "unavailable_requires_review",
+                    "cumulative_percentage": "unavailable_requires_review",
+                    "active_backlogs": "unavailable_requires_review",
+                }
+
+            # CS1 & CS2 submit requires_review applications cleanly; snapshot preserves criteria v1
+            app_cs1 = (
+                await cs1_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_cs["id"], "submit_immediately": True},
+                )
+            ).json()
+            app_cs2 = (
+                await cs2_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_cs["id"], "submit_immediately": True},
+                )
+            ).json()
+            # ME saves draft for opp_cs (ineligible because wrong dept) and submits app to opp_me
+            r_me_blk = await me1_c.post(
+                "/api/v1/placement/me/applications",
+                json={"opportunity_id": opp_cs["id"], "submit_immediately": True},
+            )
+            assert r_me_blk.status_code == 409
+            me_draft_inelig = (
+                await me1_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_cs["id"], "submit_immediately": False},
+                )
+            ).json()
+            assert me_draft_inelig["eligibility_status"] == "ineligible"
+            assert me_draft_inelig["status"] == "draft"
+            app_me = (
+                await me1_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_me["id"], "submit_immediately": True},
+                )
+            ).json()
+
+            # Policy bump after submission does NOT rewrite historical application snapshot
+            await plc_c.patch(
+                f"/api/v1/placement/opportunities/{opp_cs['id']}",
+                json={"min_percentage_score": "85.00"},
+            )
+            snap_chk = (await plc_c.get(f"/api/v1/placement/applications/{app_cs1['id']}")).json()[
+                "application"
+            ]
+            assert snap_chk["evaluated_criteria_version"] == 1
+            assert snap_chk["evaluated_criteria"]["min_percentage_score"] == "70.00"
+
+            # B. Catalog visibility & department scope across all roles
+            assert len((await admin_c.get("/api/v1/placement/opportunities")).json()["items"]) == 6
+            assert len((await plc_c.get("/api/v1/placement/opportunities")).json()["items"]) == 6
+            assert len((await admin_c.get("/api/v1/placement/drives")).json()["items"]) == 5
+
+            # Registrar sees published catalog only, NO employer contacts
+            reg_opps = (await reg_c.get("/api/v1/placement/opportunities")).json()["items"]
+            assert {o["status"] for o in reg_opps} <= {"open", "closed", "filled"}
+            assert len(reg_opps) == 3
+            assert (
+                await reg_c.get(f"/api/v1/placement/opportunities/{opp_draft['id']}")
+            ).status_code == 404
+            assert (await reg_c.get(f"/api/v1/placement/employers/{emp_cs['id']}")).json()[
+                "contacts"
+            ] == []
+
+            # CS HOD sees only CS-scoped + explicitly institution_wide open opps
+            hod_cs_opps = (await hod_cs_c.get("/api/v1/placement/opportunities")).json()["items"]
+            hod_cs_opp_ids = {o["id"] for o in hod_cs_opps}
+            assert hod_cs_opp_ids == {opp_cs["id"], opp_inst["id"]}
+            inst_dto = next(o for o in hod_cs_opps if o["id"] == opp_inst["id"])
+            assert inst_dto["scope_classification"] == "institution_wide"
+            assert (
+                next(o for o in hod_cs_opps if o["id"] == opp_cs["id"])["scope_classification"]
+                == "department_scoped"
+            )
+            for hidden_id in (
+                opp_me["id"],
+                opp_draft["id"],
+                opp_cancelled["id"],
+                opp_archived["id"],
+            ):
+                assert (
+                    await hod_cs_c.get(f"/api/v1/placement/opportunities/{hidden_id}")
+                ).status_code == 404
+                assert (
+                    await hod_cs_c.get(f"/api/v1/placement/opportunities/{hidden_id}/stages")
+                ).status_code == 404
+
+            # CS HOD drive view strips draft opps and hides ME untagged drive
+            hod_cs_drvs = (await hod_cs_c.get("/api/v1/placement/drives")).json()["items"]
+            assert [d["id"] for d in hod_cs_drvs] == [drv_mix["id"]]
+            assert {o["id"] for o in hod_cs_drvs[0]["opportunities"]} == {
+                opp_cs["id"],
+                opp_inst["id"],
+            }
+            for hidden_drv in (
+                drv_draft["id"],
+                drv_cancelled["id"],
+                drv_archived["id"],
+                drv_me_untagged["id"],
+            ):
+                assert (
+                    await hod_cs_c.get(f"/api/v1/placement/drives/{hidden_drv}")
+                ).status_code == 404
+
+            # CS HOD cannot view ME application detail, ME eligibility, or ME counts in summary
+            assert (
+                await hod_cs_c.get(f"/api/v1/placement/applications/{app_me['id']}")
+            ).status_code == 403
+            assert (
+                await hod_cs_c.get(
+                    f"/api/v1/placement/eligibility/evaluate?student_id={stu_me_id}&opportunity_id={opp_inst['id']}"
+                )
+            ).status_code == 403
+            assert (
+                await hod_cs_c.get(
+                    f"/api/v1/placement/eligibility/evaluate?student_id={stu_cs1_id}&opportunity_id={opp_me['id']}"
+                )
+            ).status_code == 404
+
+            hod_cs_sum = (await hod_cs_c.get("/api/v1/placement/reports/summary")).json()
+            assert hod_cs_sum["active_employers"] == 1  # Excludes emp_me!
+            assert (
+                hod_cs_sum["open_opportunities"] == 2
+            )  # Excludes opp_me, draft, cancelled, archived!
+            assert hod_cs_sum["active_drives"] == 1  # Excludes drv_me_untagged & drafts!
+            assert (
+                hod_cs_sum["total_applications"] == 2
+            )  # CS apps only (app_cs1, app_cs2, not ME apps)!
+
+            # ME HOD summary includes only ME data
+            hod_me_sum = (await hod_me_c.get("/api/v1/placement/reports/summary")).json()
+            assert hod_me_sum["total_applications"] == 2  # app_me + me_draft_inelig
+            assert hod_me_sum["open_opportunities"] == 2  # opp_me + opp_inst
+
+            # Faculty: published catalog only; blocked from internal operational & private views
+            fac_opps = (await fac_c.get("/api/v1/placement/opportunities")).json()["items"]
+            assert {o["id"] for o in fac_opps} == {opp_cs["id"], opp_inst["id"], opp_me["id"]}
+            assert (
+                await fac_c.get(f"/api/v1/placement/opportunities/{opp_draft['id']}")
+            ).status_code == 404
+            assert (
+                await fac_c.get(f"/api/v1/placement/drives/{drv_draft['id']}")
+            ).status_code == 404
+            for url in (
+                "/api/v1/placement/employers",
+                "/api/v1/placement/applications",
+                "/api/v1/placement/interviews",
+                "/api/v1/placement/offers",
+                "/api/v1/placement/outcomes",
+                "/api/v1/placement/reports/summary",
+                "/api/v1/placement/audit-events",
+            ):
+                assert (await fac_c.get(url)).status_code == 403
+
+            # Student cannot view draft/cancelled/archived opps/drives/stages/eligibility by UUID
+            for hidden_id in (opp_draft["id"], opp_cancelled["id"], opp_archived["id"]):
+                assert (
+                    await cs1_c.get(f"/api/v1/placement/opportunities/{hidden_id}")
+                ).status_code == 404
+                assert (
+                    await cs1_c.get(f"/api/v1/placement/opportunities/{hidden_id}/stages")
+                ).status_code == 404
+                assert (
+                    await cs1_c.get(f"/api/v1/placement/me/eligibility?opportunity_id={hidden_id}")
+                ).status_code == 404
+            assert (
+                await cs1_c.get(f"/api/v1/placement/drives/{drv_draft['id']}")
+            ).status_code == 404
+            # Cross-tenant remains 0/404
+            assert (
+                await beta_c.get(f"/api/v1/placement/opportunities/{opp_cs['id']}")
+            ).status_code == 404
+            assert (
+                await beta_c.get(f"/api/v1/placement/drives/{drv_mix['id']}")
+            ).status_code == 404
+
+            # C. Direct-SQL campusos_app Manual Verification Enforcement Tests (9 cases)
+            async def _expect_app_sql_fail(
+                sql_stmt: str, params: dict[str, object], marker: str
+            ) -> None:
+                async with app_db.tenant_session(ctx_a) as sa_sql:
+                    with pytest.raises(DBAPIError) as exc_info:
+                        await sa_sql.execute(text(sql_stmt), params)
+                        await sa_sql.commit()
+                    assert marker in _extract_pg_err(exc_info.value)[2], (
+                        f"Expected {marker}, got {_extract_pg_err(exc_info.value)}"
+                    )
+                    await sa_sql.rollback()
+
+            # 1) Shortlist requires_review without verification -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET status = 'shortlisted' WHERE id = :id",
+                {"id": app_cs1["id"]},
+                "PLACEMENT_ELIGIBILITY_REVIEW_PENDING",
+            )
+            # 2) Select requires_review without verification -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET status = 'selected' WHERE id = :id",
+                {"id": app_cs1["id"]},
+                "PLACEMENT_ELIGIBILITY_REVIEW_PENDING",
+            )
+            # 3) Advance ineligible draft past draft -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET status = 'submitted' WHERE id = :id",
+                {"id": me_draft_inelig["id"]},
+                "PLACEMENT_STUDENT_INELIGIBLE",
+            )
+            # 4) Change eligibility to eligible without verifier metadata -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET eligibility_status = 'eligible' WHERE id = :id",
+                {"id": app_cs1["id"]},
+                "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED",
+            )
+            # 5a) Forge incomplete metadata (missing verification notes) -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET eligibility_status = 'eligible', "
+                "eligibility_verified_by_user_id = :u, eligibility_verified_at = now(), "
+                "eligibility_verification_notes = 'x' WHERE id = :id",
+                {"id": app_cs1["id"], "u": plc_uid},
+                "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED",
+            )
+            # 5b) Forge cross-tenant / non-member verifier UUID -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET eligibility_status = 'eligible', "
+                "eligibility_verified_by_user_id = :u, eligibility_verified_at = now(), "
+                "eligibility_verification_notes = 'Forged verifier' WHERE id = :id",
+                {"id": app_cs1["id"], "u": plc_b_uid},
+                "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP",
+            )
+            # 5c) Forge student self-verification -> reject
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET eligibility_status = 'eligible', "
+                "eligibility_verified_by_user_id = :u, eligibility_verified_at = now(), "
+                "eligibility_verification_notes = 'Self verify' WHERE id = :id",
+                {"id": app_cs1["id"], "u": stu_cs1_uid},
+                "PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN",
+            )
+            # 5d) Valid staff metadata WITHOUT audit event -> rejected on COMMIT
+            await _expect_app_sql_fail(
+                "UPDATE placement_applications SET eligibility_status = 'eligible', "
+                "eligibility_verified_by_user_id = :u, eligibility_verified_at = now(), "
+                "eligibility_verification_notes = 'Direct SQL no audit' WHERE id = :id",
+                {"id": app_cs1["id"], "u": plc_uid},
+                "PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED",
+            )
+            async with app_db.tenant_session(ctx_a) as sa_chk:
+                row_after_rb = (
+                    await sa_chk.execute(
+                        text(
+                            "SELECT eligibility_status, eligibility_verified_by_user_id "
+                            "FROM placement_applications WHERE id = :id"
+                        ),
+                        {"id": app_cs1["id"]},
+                    )
+                ).one()
+                assert row_after_rb == ("requires_review", None)
+
+            # 6) Legitimate API verification -> shortlist -> select passes with full audit + history
+            v_ok = await plc_c.post(
+                f"/api/v1/placement/applications/{app_cs1['id']}/verify-eligibility",
+                json={"eligibility_status": "eligible", "notes": "Official transcript checked."},
+            )
+            assert v_ok.status_code == 200
+            assert v_ok.json()["eligibility_status"] == "eligible"
+
+            s_ok = await plc_c.post(
+                f"/api/v1/placement/applications/{app_cs1['id']}/review",
+                json={
+                    "target_status": "shortlisted",
+                    "reason": "Verified shortlist",
+                    "staff_review_notes": "PRIVATE_REVIEW_MEMO",
+                },
+            )
+            assert s_ok.status_code == 200
+            # HOD cannot see PRIVATE_REVIEW_MEMO!
+            hod_detail = (
+                await hod_cs_c.get(f"/api/v1/placement/applications/{app_cs1['id']}")
+            ).json()
+            assert hod_detail["application"]["staff_review_notes"] is None
+            assert hod_detail["application"]["eligibility_verification_notes"] is None
+
+            sel_ok = await plc_c.post(
+                f"/api/v1/placement/applications/{app_cs1['id']}/review",
+                json={"target_status": "selected", "reason": "Final selection"},
+            )
+            assert sel_ok.status_code == 200
+
+            # 7) Legitimate API ineligible decision on CS2 auto-rejects active submitted app cleanly
+            v_rej = await plc_c.post(
+                f"/api/v1/placement/applications/{app_cs2['id']}/verify-eligibility",
+                json={"eligibility_status": "ineligible", "notes": "Transcript failed cutoff."},
+            )
+            assert v_rej.status_code == 200
+            assert v_rej.json()["eligibility_status"] == "ineligible"
+            assert v_rej.json()["status"] == "rejected"
+
+            # Verify consistent history + audit events for app_cs1 and app_cs2
+            async with app_db.tenant_session(ctx_a) as sa_hist:
+                cs1_hist = [
+                    r[0]
+                    for r in (
+                        await sa_hist.execute(
+                            text(
+                                "SELECT to_status FROM placement_application_status_history "
+                                "WHERE application_id = :id ORDER BY created_at ASC"
+                            ),
+                            {"id": app_cs1["id"]},
+                        )
+                    ).all()
+                ]
+                assert cs1_hist == ["submitted", "shortlisted", "selected"]
+                cs1_aud = [
+                    r[0]
+                    for r in (
+                        await sa_hist.execute(
+                            text(
+                                "SELECT action FROM placement_audit_events "
+                                "WHERE entity_type = 'application' AND entity_id = :id "
+                                "ORDER BY created_at ASC"
+                            ),
+                            {"id": app_cs1["id"]},
+                        )
+                    ).all()
+                ]
+                assert "application_eligibility_verified" in cs1_aud
+                assert "application_selected" in cs1_aud
     finally:
         await app_db.dispose()
         await mig_db.dispose()

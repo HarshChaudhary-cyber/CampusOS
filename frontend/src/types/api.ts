@@ -2401,6 +2401,7 @@ export interface PlacementOpportunityItem {
   applications_open_at: string;
   applications_close_at: string;
   status: OpportunityStatus;
+  scope_classification?: "institution_wide" | "department_scoped";
   criteria_version: number;
   created_at: string;
   updated_at: string;
@@ -2413,6 +2414,7 @@ export interface DriveLinkedOpportunitySummary {
   employer_name: string;
   opportunity_type: PlacementOpportunityType;
   status: OpportunityStatus;
+  scope_classification?: "institution_wide" | "department_scoped";
 }
 
 export interface PlacementDriveItem {
@@ -2437,6 +2439,7 @@ export interface PlacementDriveItem {
   max_backlogs_override: number | null;
   opportunities: DriveLinkedOpportunitySummary[];
   status: DriveStatus;
+  scope_classification?: "institution_wide" | "department_scoped";
   criteria_version: number;
   created_at: string;
   updated_at: string;

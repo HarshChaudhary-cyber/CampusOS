@@ -80,8 +80,6 @@ def resolve_institutional_scope_filter(
                 "facilities.building.view",
                 "facilities.maintenance.create",
                 "placement.employer.view",
-                "placement.opportunity.view",
-                "placement.drive.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -185,12 +183,22 @@ def evaluate_institutional_authorization(
                 "facilities.building.view",
                 "facilities.maintenance.create",
                 "placement.employer.view",
-                "placement.opportunity.view",
-                "placement.drive.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (DEPARTMENT scope).",
+                    matched_binding=binding,
+                )
+            if (
+                permission in ("placement.opportunity.view", "placement.drive.view")
+                and resolved_target.department_id is None
+            ):
+                return AuthorizationDecision(
+                    allowed=True,
+                    reason=(
+                        f"Authorized scoped placement catalog view via {binding.role} "
+                        "(DEPARTMENT scope)."
+                    ),
                     matched_binding=binding,
                 )
             if binding.scope_id is not None and (

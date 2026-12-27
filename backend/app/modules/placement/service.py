@@ -3,7 +3,7 @@
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,8 +17,12 @@ from app.modules.auth.models import User
 from app.modules.placement.helpers import (
     add_placement_audit_event,
     allocate_placement_code,
+    drive_visibility_conditions,
     has_perm,
+    is_drive_institution_wide,
+    is_opportunity_institution_wide,
     money_str,
+    opportunity_visibility_conditions,
     raise_placement_conflict,
     require_placement_perm,
     resolve_placement_scope_or_403,
@@ -269,12 +273,17 @@ class PlacementCatalogService:
             applications_open_at=opp.applications_open_at,
             applications_close_at=opp.applications_close_at,
             status=opp.status,  # type: ignore[arg-type]
+            scope_classification=(
+                "institution_wide" if is_opportunity_institution_wide(opp) else "department_scoped"
+            ),
             criteria_version=opp.criteria_version,
             created_at=opp.created_at,
             updated_at=opp.updated_at,
         )
 
-    async def _build_drive_item(self, db: AsyncSession, drv: PlacementDrive) -> DriveItem:
+    async def _build_drive_item(
+        self, db: AsyncSession, drv: PlacementDrive, *, identity: UserIdentity
+    ) -> DriveItem:
         emp_name: str | None = None
         if drv.employer_id is not None:
             emp_name = (
@@ -286,6 +295,7 @@ class PlacementCatalogService:
                 )
             ).scalar_one_or_none()
 
+        opp_vis = opportunity_visibility_conditions(identity=identity)
         opp_rows = (
             await db.execute(
                 select(PlacementOpportunity, PlacementEmployer.name)
@@ -306,6 +316,7 @@ class PlacementCatalogService:
                 .where(
                     PlacementDriveOpportunity.tenant_id == drv.tenant_id,
                     PlacementDriveOpportunity.drive_id == drv.id,
+                    *opp_vis,
                 )
                 .order_by(PlacementOpportunity.created_at.asc())
             )
@@ -349,10 +360,18 @@ class PlacementCatalogService:
                     employer_name=ename,
                     opportunity_type=o.opportunity_type,  # type: ignore[arg-type]
                     status=o.status,  # type: ignore[arg-type]
+                    scope_classification=(
+                        "institution_wide"
+                        if is_opportunity_institution_wide(o)
+                        else "department_scoped"
+                    ),
                 )
                 for o, ename in opp_rows
             ],
             status=drv.status,  # type: ignore[arg-type]
+            scope_classification=(
+                "institution_wide" if is_drive_institution_wide(drv) else "department_scoped"
+            ),
             criteria_version=drv.criteria_version,
             created_at=drv.created_at,
             updated_at=drv.updated_at,
@@ -377,8 +396,11 @@ class PlacementCatalogService:
                 self._db_manager, identity=identity, permission="placement.employer.view"
             )
             include_contacts = has_perm(identity, "placement.employer.contact.view")
+            can_manage = has_perm(identity, "placement.employer.manage")
 
             conds = [PlacementEmployer.tenant_id == tenant_context.tenant_id]
+            if not can_manage:
+                conds.append(PlacementEmployer.status == "active")
             if status_filter:
                 conds.append(PlacementEmployer.status == status_filter)
             if q and q.strip():
@@ -414,6 +436,39 @@ class PlacementCatalogService:
                 for r in rows
             ]
             return EmployerListResponse(items=items, total=total, limit=limit, offset=offset)
+
+    async def get_employer(
+        self,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        employer_id: UUID,
+    ) -> EmployerItem:
+        async with self._db_manager.tenant_session(tenant_context) as db:
+            await require_placement_perm(
+                self._db_manager,
+                identity=identity,
+                permission="placement.employer.view",
+                resource_type="placement_employer",
+                resource_id=employer_id,
+            )
+            include_contacts = has_perm(identity, "placement.employer.contact.view")
+            can_manage = has_perm(identity, "placement.employer.manage")
+            conds = [
+                PlacementEmployer.tenant_id == tenant_context.tenant_id,
+                PlacementEmployer.id == employer_id,
+            ]
+            if not can_manage:
+                conds.append(PlacementEmployer.status == "active")
+            emp = (await db.execute(select(PlacementEmployer).where(*conds))).scalar_one_or_none()
+            if emp is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="PLACEMENT_EMPLOYER_NOT_FOUND",
+                    title="Employer not found",
+                    detail="Placement employer was not found.",
+                )
+            return await self._build_employer_item(db, emp, include_contacts=include_contacts)
 
     async def create_employer(
         self,
@@ -688,17 +743,17 @@ class PlacementCatalogService:
         offset: int = 0,
     ) -> OpportunityListResponse:
         async with self._db_manager.tenant_session(tenant_context) as db:
-            is_staff = has_perm(identity, "placement.opportunity.view")
-            is_student = has_perm(identity, "placement.self.view")
-            if not is_staff and not is_student:
+            if not has_perm(identity, "placement.opportunity.view") and not has_perm(
+                identity, "placement.self.view"
+            ):
                 await require_placement_perm(
                     self._db_manager, identity=identity, permission="placement.opportunity.view"
                 )
 
-            conds = [PlacementOpportunity.tenant_id == tenant_context.tenant_id]
-            if not is_staff:
-                # Students only see open/closed/filled (never draft/cancelled/archived)
-                conds.append(PlacementOpportunity.status.in_(["open", "closed", "filled"]))
+            conds = [
+                PlacementOpportunity.tenant_id == tenant_context.tenant_id,
+                *opportunity_visibility_conditions(identity=identity),
+            ]
             if status_filter:
                 conds.append(PlacementOpportunity.status == status_filter)
             if employer_id:
@@ -734,6 +789,42 @@ class PlacementCatalogService:
             )
             items = [await self._build_opportunity_item(db, r) for r in rows]
             return OpportunityListResponse(items=items, total=total, limit=limit, offset=offset)
+
+    async def get_opportunity(
+        self,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        opportunity_id: UUID,
+    ) -> OpportunityItem:
+        async with self._db_manager.tenant_session(tenant_context) as db:
+            if not has_perm(identity, "placement.opportunity.view") and not has_perm(
+                identity, "placement.self.view"
+            ):
+                await require_placement_perm(
+                    self._db_manager,
+                    identity=identity,
+                    permission="placement.opportunity.view",
+                    resource_type="placement_opportunity",
+                    resource_id=opportunity_id,
+                )
+            opp = (
+                await db.execute(
+                    select(PlacementOpportunity).where(
+                        PlacementOpportunity.tenant_id == tenant_context.tenant_id,
+                        PlacementOpportunity.id == opportunity_id,
+                        *opportunity_visibility_conditions(identity=identity),
+                    )
+                )
+            ).scalar_one_or_none()
+            if opp is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="PLACEMENT_OPPORTUNITY_NOT_FOUND",
+                    title="Opportunity not found",
+                    detail="Placement opportunity was not found.",
+                )
+            return await self._build_opportunity_item(db, opp)
 
     async def create_opportunity(
         self,
@@ -1096,18 +1187,17 @@ class PlacementCatalogService:
         offset: int = 0,
     ) -> DriveListResponse:
         async with self._db_manager.tenant_session(tenant_context) as db:
-            is_staff = has_perm(identity, "placement.drive.view")
-            is_student = has_perm(identity, "placement.self.view")
-            if not is_staff and not is_student:
+            if not has_perm(identity, "placement.drive.view") and not has_perm(
+                identity, "placement.self.view"
+            ):
                 await require_placement_perm(
                     self._db_manager, identity=identity, permission="placement.drive.view"
                 )
 
-            conds = [PlacementDrive.tenant_id == tenant_context.tenant_id]
-            if not is_staff:
-                conds.append(
-                    PlacementDrive.status.in_(["scheduled", "open", "in_progress", "completed"])
-                )
+            conds = [
+                PlacementDrive.tenant_id == tenant_context.tenant_id,
+                *drive_visibility_conditions(identity=identity),
+            ]
             if status_filter:
                 conds.append(PlacementDrive.status == status_filter)
 
@@ -1127,8 +1217,44 @@ class PlacementCatalogService:
                 .scalars()
                 .all()
             )
-            items = [await self._build_drive_item(db, r) for r in rows]
+            items = [await self._build_drive_item(db, r, identity=identity) for r in rows]
             return DriveListResponse(items=items, total=total, limit=limit, offset=offset)
+
+    async def get_drive(
+        self,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        drive_id: UUID,
+    ) -> DriveItem:
+        async with self._db_manager.tenant_session(tenant_context) as db:
+            if not has_perm(identity, "placement.drive.view") and not has_perm(
+                identity, "placement.self.view"
+            ):
+                await require_placement_perm(
+                    self._db_manager,
+                    identity=identity,
+                    permission="placement.drive.view",
+                    resource_type="placement_drive",
+                    resource_id=drive_id,
+                )
+            drv = (
+                await db.execute(
+                    select(PlacementDrive).where(
+                        PlacementDrive.tenant_id == tenant_context.tenant_id,
+                        PlacementDrive.id == drive_id,
+                        *drive_visibility_conditions(identity=identity),
+                    )
+                )
+            ).scalar_one_or_none()
+            if drv is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="PLACEMENT_DRIVE_NOT_FOUND",
+                    title="Placement drive not found",
+                    detail="Placement drive was not found.",
+                )
+            return await self._build_drive_item(db, drv, identity=identity)
 
     async def create_drive(
         self,
@@ -1221,7 +1347,7 @@ class PlacementCatalogService:
                 )
                 await db.flush()
                 await db.refresh(drv)
-                return await self._build_drive_item(db, drv)
+                return await self._build_drive_item(db, drv, identity=identity)
             except DBAPIError as exc:
                 raise_placement_conflict(exc, fallback_detail="Unable to create placement drive.")
 
@@ -1316,7 +1442,7 @@ class PlacementCatalogService:
                 drv.updated_by_user_id = identity.user_id
                 await db.flush()
                 await db.refresh(drv)
-                return await self._build_drive_item(db, drv)
+                return await self._build_drive_item(db, drv, identity=identity)
             except DBAPIError as exc:
                 raise_placement_conflict(exc, fallback_detail="Unable to update placement drive.")
 
@@ -1371,7 +1497,7 @@ class PlacementCatalogService:
                 )
                 await db.flush()
                 await db.refresh(drv)
-                return await self._build_drive_item(db, drv)
+                return await self._build_drive_item(db, drv, identity=identity)
             except DBAPIError as exc:
                 raise_placement_conflict(
                     exc, fallback_detail="Unable to transition placement drive."
@@ -1391,34 +1517,82 @@ class PlacementCatalogService:
             scope = resolve_placement_scope_or_403(identity, "placement.report.view")
 
             tid = tenant_context.tenant_id
-            active_emp = int(
-                (
-                    await db.execute(
-                        select(func.count(PlacementEmployer.id)).where(
-                            PlacementEmployer.tenant_id == tid,
-                            PlacementEmployer.status == "active",
+            opp_conds = [
+                PlacementOpportunity.tenant_id == tid,
+                PlacementOpportunity.status == "open",
+                *(
+                    opportunity_visibility_conditions(identity=identity)
+                    if not scope.institution_wide
+                    else []
+                ),
+            ]
+            drv_conds = [
+                PlacementDrive.tenant_id == tid,
+                PlacementDrive.status.in_(["scheduled", "open", "in_progress"]),
+                *(
+                    drive_visibility_conditions(identity=identity)
+                    if not scope.institution_wide
+                    else []
+                ),
+            ]
+            emp_conds = [
+                PlacementEmployer.tenant_id == tid,
+                PlacementEmployer.status == "active",
+            ]
+            if not scope.institution_wide:
+                dept_list = list(scope.department_ids)
+                if not dept_list:
+                    emp_conds.append(or_(False))
+                else:
+                    emp_conds.append(
+                        or_(
+                            exists(
+                                select(PlacementOpportunity.id).where(
+                                    PlacementOpportunity.tenant_id == tid,
+                                    PlacementOpportunity.employer_id == PlacementEmployer.id,
+                                    *opportunity_visibility_conditions(identity=identity),
+                                )
+                            ),
+                            exists(
+                                select(PlacementDrive.id).where(
+                                    PlacementDrive.tenant_id == tid,
+                                    PlacementDrive.employer_id == PlacementEmployer.id,
+                                    *drive_visibility_conditions(identity=identity),
+                                )
+                            ),
+                            exists(
+                                select(PlacementApplication.id)
+                                .join(
+                                    PlacementOpportunity,
+                                    and_(
+                                        PlacementOpportunity.tenant_id
+                                        == PlacementApplication.tenant_id,
+                                        PlacementOpportunity.id
+                                        == PlacementApplication.opportunity_id,
+                                    ),
+                                )
+                                .where(
+                                    PlacementApplication.tenant_id == tid,
+                                    PlacementOpportunity.employer_id == PlacementEmployer.id,
+                                    PlacementApplication.department_id.in_(dept_list),
+                                )
+                            ),
                         )
                     )
+
+            active_emp = int(
+                (
+                    await db.execute(select(func.count(PlacementEmployer.id)).where(*emp_conds))
                 ).scalar_one()
             )
             open_opps = int(
                 (
-                    await db.execute(
-                        select(func.count(PlacementOpportunity.id)).where(
-                            PlacementOpportunity.tenant_id == tid,
-                            PlacementOpportunity.status == "open",
-                        )
-                    )
+                    await db.execute(select(func.count(PlacementOpportunity.id)).where(*opp_conds))
                 ).scalar_one()
             )
             active_drives = int(
                 (
-                    await db.execute(
-                        select(func.count(PlacementDrive.id)).where(
-                            PlacementDrive.tenant_id == tid,
-                            PlacementDrive.status.in_(["scheduled", "open", "in_progress"]),
-                        )
-                    )
+                    await db.execute(select(func.count(PlacementDrive.id)).where(*drv_conds))
                 ).scalar_one()
             )
 
