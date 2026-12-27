@@ -6,6 +6,7 @@ from app.api.v1.admissions import router as admissions_router
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.examinations import router as examinations_router
+from app.api.v1.facilities import router as facilities_router
 from app.api.v1.finance import router as finance_router
 from app.api.v1.health import router as health_router
 from app.api.v1.hr import router as hr_router
@@ -19,6 +20,7 @@ api_v1_router.include_router(admissions_router)
 api_v1_router.include_router(attendance_router)
 api_v1_router.include_router(auth_router)
 api_v1_router.include_router(examinations_router)
+api_v1_router.include_router(facilities_router)
 api_v1_router.include_router(finance_router)
 api_v1_router.include_router(health_router)
 api_v1_router.include_router(hr_router)

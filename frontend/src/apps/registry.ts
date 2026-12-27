@@ -152,6 +152,27 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     ],
   },
   {
+    id: "facilities",
+    title: "Campus Facilities & Maintenance",
+    shortTitle: "Facilities",
+    routeSlug: "facilities",
+    workspace: "General",
+    category: "Operations & Finance",
+    description:
+      "Campuses, buildings, floors, physical rooms linked with academic scheduling, equipment assets, and maintenance work orders.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "facilities.campus.view",
+      "facilities.building.view",
+      "facilities.room.view",
+      "facilities.asset.view",
+      "facilities.maintenance.view",
+      "facilities.maintenance.create",
+      "facilities.report.view",
+    ],
+  },
+  {
     id: "communications",
     title: "Communications & Reports (M12)",
     shortTitle: "Comms",

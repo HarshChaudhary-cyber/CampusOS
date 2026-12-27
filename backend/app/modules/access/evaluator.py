@@ -76,6 +76,9 @@ def resolve_institutional_scope_filter(
                 "academic.structure.view",
                 "admissions.cycle.view",
                 "exams.cycle.view",
+                "facilities.campus.view",
+                "facilities.building.view",
+                "facilities.maintenance.create",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -87,6 +90,17 @@ def resolve_institutional_scope_filter(
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
                 course_ids.add(binding.scope_id)
+            continue
+
+        if binding.scope_type == PermissionScope.SELF:
+            if permission in (
+                "institution.view",
+                "facilities.campus.view",
+                "facilities.building.view",
+                "facilities.room.view",
+                "facilities.maintenance.create",
+            ):
+                return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             continue
 
     if not dept_ids and not course_ids:
@@ -156,6 +170,9 @@ def evaluate_institutional_authorization(
                 "academic.structure.view",
                 "admissions.cycle.view",
                 "exams.cycle.view",
+                "facilities.campus.view",
+                "facilities.building.view",
+                "facilities.maintenance.create",
             ):
                 return AuthorizationDecision(
                     allowed=True,
@@ -193,7 +210,17 @@ def evaluate_institutional_authorization(
             continue
 
         if binding.scope_type == PermissionScope.SELF:
-            if permission == "institution.view" and resolved_target.owner_user_id is None:
+            if (
+                permission
+                in (
+                    "institution.view",
+                    "facilities.campus.view",
+                    "facilities.building.view",
+                    "facilities.room.view",
+                    "facilities.maintenance.create",
+                )
+                and resolved_target.owner_user_id is None
+            ):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=f"Authorized institutional view via {binding.role} (SELF scope).",

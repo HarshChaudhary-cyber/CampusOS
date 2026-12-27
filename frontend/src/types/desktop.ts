@@ -18,6 +18,7 @@ export type ModuleKey =
   | "examinations"
   | "finance"
   | "hr"
+  | "facilities"
   | "communications";
 
 export type WindowSnap = "none" | "left" | "right" | "maximized";

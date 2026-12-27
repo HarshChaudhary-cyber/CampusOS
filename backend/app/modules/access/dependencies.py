@@ -135,6 +135,76 @@ def require_institutional_permission(
     return _dependency
 
 
+def require_any_institutional_permission(
+    *permissions: str,
+    require_csrf: bool = False,
+    allow_subscope: bool = False,
+) -> Callable[..., Coroutine[Any, Any, AuthorizedTenantContext]]:
+    """
+    FastAPI dependency enforcing session (+ optional CSRF), verified tenant context,
+    and authorization for AT LEAST ONE of `permissions`.
+    """
+    if not permissions:
+        raise ValueError("require_any_institutional_permission requires at least one permission.")
+    session_dep = require_csrf_protected_session if require_csrf else require_authenticated_session
+
+    async def _dependency(
+        request: Request,
+        auth_ctx: AuthenticatedSessionContext = Depends(session_dep),  # noqa: B008
+        x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
+    ) -> AuthorizedTenantContext:
+        db_manager = get_db_manager_required(request)
+        tenant_ctx = validate_tenant_header_against_session(
+            session_tenant_id=auth_ctx.identity.tenant_id,
+            untrusted_header_tenant_id=x_tenant_id,
+        )
+        decision = AuthorizationDecision(
+            allowed=False,
+            reason=f"Missing any of permissions: {', '.join(permissions)}.",
+        )
+        for perm in permissions:
+            if allow_subscope and perm in auth_ctx.identity.permissions:
+                decision = AuthorizationDecision(
+                    allowed=True,
+                    reason=f"Authorized entry check for sub-scope evaluation of '{perm}'.",
+                )
+                break
+            candidate = evaluate_institutional_authorization(
+                identity=auth_ctx.identity,
+                permission=perm,
+                target=ResourceTarget(tenant_id=tenant_ctx.tenant_id),
+            )
+            if candidate.allowed:
+                decision = candidate
+                break
+
+        if not decision.allowed:
+            await record_authz_denial(
+                db_manager,
+                actor_user_id=auth_ctx.identity.user_id,
+                tenant_id=tenant_ctx.tenant_id,
+                membership_id=auth_ctx.identity.membership_id,
+                action="authz.denied",
+                resource_type="permission",
+                resource_id="|".join(permissions),
+                reason=decision.reason,
+            )
+            raise CampusOSError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="AUTHORIZATION_DENIED",
+                title="Access Denied",
+                detail=decision.reason,
+            )
+        return AuthorizedTenantContext(
+            auth_ctx=auth_ctx,
+            identity=auth_ctx.identity,
+            tenant_ctx=tenant_ctx,
+            decision=decision,
+        )
+
+    return _dependency
+
+
 def require_platform_permission(
     permission: str,
     *,

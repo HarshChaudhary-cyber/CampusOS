@@ -1929,3 +1929,330 @@ export interface MyHrProfileResponse {
   employee: EmployeeDetailItem | null;
   history: EmploymentHistoryItem[];
 }
+
+export type CampusOperationalStatus = "active" | "inactive" | "maintenance" | "closed";
+export type BuildingType =
+  | "academic"
+  | "administrative"
+  | "laboratory"
+  | "library"
+  | "auditorium_complex"
+  | "sports_complex"
+  | "mixed_use"
+  | "utility"
+  | "other";
+export type FacilityRoomType =
+  | "classroom"
+  | "lecture_hall"
+  | "laboratory"
+  | "computer_lab"
+  | "seminar_room"
+  | "auditorium"
+  | "meeting_room"
+  | "library_space"
+  | "sports_facility"
+  | "office"
+  | "other";
+export type FacilityRoomStatus = "operational" | "maintenance" | "closed" | "decommissioned";
+export type AssetCategory =
+  | "av_equipment"
+  | "it_hardware"
+  | "lab_instrument"
+  | "hvac"
+  | "electrical"
+  | "furniture"
+  | "safety_equipment"
+  | "sports_gear"
+  | "other";
+export type AssetOperationalStatus = "operational" | "maintenance" | "out_of_service" | "retired";
+export type MaintenanceCategory =
+  | "electrical"
+  | "plumbing"
+  | "hvac"
+  | "civil_structural"
+  | "it_av"
+  | "lab_equipment"
+  | "cleaning_sanitation"
+  | "safety_security"
+  | "furniture"
+  | "other";
+export type MaintenancePriority = "low" | "medium" | "high" | "critical";
+export type MaintenanceStatus =
+  | "submitted"
+  | "acknowledged"
+  | "assigned"
+  | "in_progress"
+  | "resolved"
+  | "closed"
+  | "cancelled";
+export type MaintenanceHistoryEventType =
+  | "created"
+  | "acknowledged"
+  | "assigned"
+  | "started"
+  | "resolved"
+  | "reopened"
+  | "closed"
+  | "cancelled"
+  | "note_added";
+
+export interface FacilityCampusItem {
+  id: string;
+  tenant_id: string;
+  code: string;
+  name: string;
+  address: string | null;
+  city: string | null;
+  state_region: string | null;
+  country_code: string | null;
+  postal_code: string | null;
+  location_description: string | null;
+  timezone: string;
+  operational_status: CampusOperationalStatus;
+  contact_name: string | null;
+  contact_email: string | null;
+  contact_phone: string | null;
+  building_count: number;
+  room_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FacilityBuildingItem {
+  id: string;
+  tenant_id: string;
+  campus_id: string;
+  campus_code: string;
+  campus_name: string;
+  code: string;
+  name: string;
+  description: string | null;
+  total_floors: number;
+  building_type: BuildingType;
+  operational_status: CampusOperationalStatus;
+  contact_name: string | null;
+  contact_email: string | null;
+  contact_phone: string | null;
+  floor_count: number;
+  room_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FacilityFloorItem {
+  id: string;
+  tenant_id: string;
+  campus_id: string;
+  building_id: string;
+  floor_code: string;
+  display_name: string;
+  sort_order: number;
+  description: string | null;
+  operational_status: CampusOperationalStatus;
+  room_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FacilityRoomItem {
+  id: string;
+  tenant_id: string;
+  campus_id: string;
+  campus_code: string;
+  campus_name: string;
+  building_id: string;
+  building_code: string;
+  building_name: string;
+  floor_id: string;
+  floor_code: string;
+  floor_name: string;
+  department_id: string | null;
+  department_code: string | null;
+  department_name: string | null;
+  room_code: string;
+  room_name: string;
+  room_type: FacilityRoomType;
+  capacity: number;
+  operational_status: FacilityRoomStatus;
+  is_accessible: boolean;
+  accessibility_notes: string | null;
+  description: string | null;
+  notes: string | null;
+  linked_academic_room_id: string | null;
+  academic_room_status: string | null;
+  open_maintenance_count: number;
+  blocking_maintenance_count: number;
+  asset_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UnlinkedAcademicRoomItem {
+  id: string;
+  room_code: string;
+  room_name: string;
+  building: string | null;
+  room_type: string;
+  capacity: number;
+  status: string;
+  department_id: string | null;
+}
+
+export interface RoomScheduleImpactSlot {
+  schedule_kind: "timetable_session" | "examination_session";
+  schedule_id: string;
+  parent_id: string;
+  parent_status: string;
+  code_or_name: string;
+  course_code: string;
+  day_or_date: string;
+  start_time: string;
+  end_time: string;
+  timezone: string;
+}
+
+export interface MaintenanceRequestItem {
+  id: string;
+  tenant_id: string;
+  request_number: string;
+  campus_id: string;
+  campus_code: string;
+  campus_name: string;
+  building_id: string | null;
+  building_code: string | null;
+  building_name: string | null;
+  room_id: string | null;
+  room_code: string | null;
+  room_name: string | null;
+  asset_id: string | null;
+  asset_code: string | null;
+  asset_name: string | null;
+  category: MaintenanceCategory;
+  priority: MaintenancePriority;
+  title: string;
+  description: string;
+  blocks_scheduling: boolean;
+  maintenance_start_at: string | null;
+  maintenance_end_at: string | null;
+  status: MaintenanceStatus;
+  reported_by_user_id: string;
+  reported_by_name: string | null;
+  assigned_to_user_id: string | null;
+  assigned_to_name: string | null;
+  acknowledged_at: string | null;
+  assigned_at: string | null;
+  started_at: string | null;
+  resolved_at: string | null;
+  closed_at: string | null;
+  cancelled_at: string | null;
+  resolution_notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaintenanceImpactResponse {
+  facility_room_id: string;
+  linked_academic_room_id: string | null;
+  room_code: string;
+  operational_status: FacilityRoomStatus;
+  scheduling_available: boolean;
+  unavailable_reason: string | null;
+  impacted_timetable_sessions: RoomScheduleImpactSlot[];
+  impacted_examination_sessions: RoomScheduleImpactSlot[];
+  active_blocking_maintenance: MaintenanceRequestItem[];
+}
+
+export interface FacilityAssetItem {
+  id: string;
+  tenant_id: string;
+  asset_code: string;
+  campus_id: string;
+  campus_code: string;
+  campus_name: string;
+  building_id: string | null;
+  building_code: string | null;
+  building_name: string | null;
+  room_id: string | null;
+  room_code: string | null;
+  room_name: string | null;
+  name: string;
+  category: AssetCategory;
+  manufacturer: string | null;
+  model_number: string | null;
+  serial_number: string | null;
+  installation_date: string | null;
+  operational_status: AssetOperationalStatus;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MaintenanceHistoryItem {
+  id: string;
+  maintenance_request_id: string;
+  event_type: MaintenanceHistoryEventType;
+  from_status: MaintenanceStatus | null;
+  to_status: MaintenanceStatus | null;
+  assigned_to_user_id: string | null;
+  assigned_to_name: string | null;
+  reason: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+export interface MaintenanceRequestDetailItem extends MaintenanceRequestItem {
+  history: MaintenanceHistoryItem[];
+  impacted_timetable_sessions: RoomScheduleImpactSlot[];
+  impacted_examination_sessions: RoomScheduleImpactSlot[];
+}
+
+export interface MaintenanceAssigneeItem {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role_keys: string[];
+}
+
+export interface FacilitiesCampusBreakdownItem {
+  campus_id: string;
+  campus_code: string;
+  campus_name: string;
+  buildings: number;
+  rooms: number;
+  operational_rooms: number;
+  open_maintenance_requests: number;
+}
+
+export interface FacilitiesSummaryResponse {
+  total_campuses: number;
+  active_campuses: number;
+  total_buildings: number;
+  total_rooms: number;
+  operational_rooms: number;
+  maintenance_rooms: number;
+  closed_rooms: number;
+  total_room_capacity: number;
+  linked_academic_rooms: number;
+  unlinked_academic_rooms: number;
+  total_assets: number;
+  operational_assets: number;
+  open_maintenance_requests: number;
+  critical_open_requests: number;
+  campus_breakdown: FacilitiesCampusBreakdownItem[];
+}
+
+export interface FacilityAuditEventItem {
+  id: string;
+  tenant_id: string;
+  entity_type: string;
+  entity_id: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

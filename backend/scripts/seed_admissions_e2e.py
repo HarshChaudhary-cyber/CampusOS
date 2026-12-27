@@ -80,7 +80,10 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE hr_audit_events, employee_employment_history, "
+                    "TRUNCATE TABLE facility_audit_events, facility_maintenance_history, "
+                    "facility_maintenance_requests, facility_assets, facility_rooms, "
+                    "facility_floors, facility_buildings, facility_campuses, facility_counters, "
+                    "hr_audit_events, employee_employment_history, "
                     "faculty_profiles, employees, hr_employee_number_counters, "
                     "finance_audit_events, fee_receipts, "
                     "fee_payment_allocations, fee_payments, fee_invoice_adjustments, "
@@ -118,6 +121,7 @@ async def seed_e2e_data(
         reg_id = uuid.uuid4()
         admin_id = uuid.uuid4()
         hr_id = uuid.uuid4()
+        maint_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
         fin_officer_id = uuid.uuid4()
         fin_manager_id = uuid.uuid4()
@@ -138,6 +142,7 @@ async def seed_e2e_data(
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
                 (admin_id, "admin@alpha.edu", "University Admin Alpha"),
                 (hr_id, "hr@alpha.edu", "HR Officer Alpha"),
+                (maint_id, "maint@alpha.edu", "Maintenance Staff Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
                 (fin_manager_id, "finance.manager@alpha.edu", "Finance Manager Alpha"),
@@ -199,6 +204,7 @@ async def seed_e2e_data(
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
                 (uuid.uuid4(), admin_id, "university_admin", "INSTITUTION", None),
                 (uuid.uuid4(), hr_id, "hr_staff", "INSTITUTION", None),
+                (uuid.uuid4(), maint_id, "maintenance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), fin_manager_id, "finance_staff", "INSTITUTION", None),

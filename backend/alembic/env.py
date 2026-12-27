@@ -61,6 +61,17 @@ from app.modules.examinations.models import (  # noqa: F401 — register examina
     ExaminationSeating,
     ExaminationSession,
 )
+from app.modules.facilities.models import (  # noqa: F401 — register campus facilities metadata
+    FacilityAsset,
+    FacilityAuditEvent,
+    FacilityBuilding,
+    FacilityCampus,
+    FacilityCounter,
+    FacilityFloor,
+    FacilityMaintenanceHistory,
+    FacilityMaintenanceRequest,
+    FacilityRoom,
+)
 from app.modules.finance.models import (  # noqa: F401 — register finance & fees metadata
     FeeCategory,
     FeeInvoice,

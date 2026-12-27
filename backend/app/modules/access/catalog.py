@@ -718,6 +718,85 @@ HR_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+FACILITIES_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.campus.view"),
+        code="facilities.campus.view",
+        scope_category="institutional",
+        description="View campus sites and institutional physical facility metadata.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.campus.manage"),
+        code="facilities.campus.manage",
+        scope_category="institutional",
+        description="Create, update, and govern campus sites and operational statuses.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.building.view"),
+        code="facilities.building.view",
+        scope_category="institutional",
+        description="View campus buildings, floors, and operational availability.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.building.manage"),
+        code="facilities.building.manage",
+        scope_category="institutional",
+        description="Create and update campus buildings and floor inventories.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.room.view"),
+        code="facilities.room.view",
+        scope_category="institutional",
+        description="View physical facility rooms, capacities, accessibility, and availability.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.room.manage"),
+        code="facilities.room.manage",
+        scope_category="institutional",
+        description=(
+            "Create and update facility rooms, operational state, and academic room links."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.asset.view"),
+        code="facilities.asset.view",
+        scope_category="institutional",
+        description="View facility equipment and asset inventory.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.asset.manage"),
+        code="facilities.asset.manage",
+        scope_category="institutional",
+        description="Register, update, relocate, and maintain facility equipment assets.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.maintenance.view"),
+        code="facilities.maintenance.view",
+        scope_category="institutional",
+        description="View institutional facility maintenance requests and work-order history.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.maintenance.create"),
+        code="facilities.maintenance.create",
+        scope_category="institutional",
+        description="Submit maintenance requests for campus buildings, rooms, or assets.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.maintenance.manage"),
+        code="facilities.maintenance.manage",
+        scope_category="institutional",
+        description=(
+            "Acknowledge, assign, execute, resolve, reopen, close, or cancel work orders."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "facilities.report.view"),
+        code="facilities.report.view",
+        scope_category="institutional",
+        description="View facility utilization, maintenance workload, and audit summary reports.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -730,6 +809,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *FINANCE_PERMISSION_CATALOG,
     *FINANCE_POLICY_PERMISSION_CATALOG,
     *HR_PERMISSION_CATALOG,
+    *FACILITIES_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1342,6 +1422,79 @@ HR_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.FACULTY: ("hr.self.view",),
 }
 
+FACILITIES_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "facilities.campus.view",
+        "facilities.campus.manage",
+        "facilities.building.view",
+        "facilities.building.manage",
+        "facilities.room.view",
+        "facilities.room.manage",
+        "facilities.asset.view",
+        "facilities.asset.manage",
+        "facilities.maintenance.view",
+        "facilities.maintenance.create",
+        "facilities.maintenance.manage",
+        "facilities.report.view",
+    ),
+    RoleKey.LAB_MANAGER: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.room.manage",
+        "facilities.asset.view",
+        "facilities.asset.manage",
+        "facilities.maintenance.view",
+        "facilities.maintenance.create",
+        "facilities.maintenance.manage",
+        "facilities.report.view",
+    ),
+    RoleKey.MAINTENANCE_STAFF: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.asset.view",
+        "facilities.asset.manage",
+        "facilities.maintenance.view",
+        "facilities.maintenance.create",
+        "facilities.maintenance.manage",
+        "facilities.report.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.asset.view",
+        "facilities.maintenance.view",
+        "facilities.maintenance.create",
+        "facilities.report.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.report.view",
+    ),
+    RoleKey.EXAM_CONTROLLER: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.report.view",
+    ),
+    RoleKey.FACULTY: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.maintenance.create",
+    ),
+    RoleKey.STUDENT: (
+        "facilities.campus.view",
+        "facilities.building.view",
+        "facilities.room.view",
+        "facilities.maintenance.create",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1355,6 +1508,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *FINANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FINANCE_POLICY_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *HR_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *FACILITIES_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

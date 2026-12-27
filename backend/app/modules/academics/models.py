@@ -616,6 +616,19 @@ class AcademicRoom(Base, TimestampMixin):
             name="fk_academic_rooms_tenant_department",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "facility_room_id"],
+            ["facility_rooms.tenant_id", "facility_rooms.id"],
+            name="fk_academic_rooms_tenant_facility_room",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "uq_academic_rooms_tenant_facility_room",
+            "tenant_id",
+            "facility_room_id",
+            unique=True,
+            postgresql_where=text("facility_room_id IS NOT NULL"),
+        ),
         CheckConstraint("char_length(btrim(room_code)) >= 1", name="ck_academic_rooms_code"),
         CheckConstraint("capacity > 0 AND capacity <= 5000", name="ck_academic_rooms_capacity"),
         CheckConstraint(
@@ -638,6 +651,7 @@ class AcademicRoom(Base, TimestampMixin):
         nullable=False,
     )
     department_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    facility_room_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     room_code: Mapped[str] = mapped_column(String(32), nullable=False)
     room_name: Mapped[str] = mapped_column(String(160), nullable=False)
     building: Mapped[str | None] = mapped_column(String(120), nullable=True)

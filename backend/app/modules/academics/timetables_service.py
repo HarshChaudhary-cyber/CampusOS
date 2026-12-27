@@ -63,6 +63,7 @@ from app.modules.access.models import (
     Role,
 )
 from app.modules.auth.models import User
+from app.modules.facilities.availability import validate_academic_room_operational_and_lock
 from app.modules.hr.eligibility import (
     get_ineligible_faculty_user_ids,
     validate_eligible_faculty_user,
@@ -497,6 +498,32 @@ class AcademicTimetableService:
                     detail="Archived rooms cannot be modified.",
                 )
 
+            if room.facility_room_id is not None and (
+                (
+                    "department_id" in payload.model_fields_set
+                    and payload.department_id != room.department_id
+                )
+                or (
+                    payload.room_name is not None
+                    and (_clean_text(payload.room_name) or room.room_name) != room.room_name
+                )
+                or (
+                    "building" in payload.model_fields_set
+                    and _clean_text(payload.building) != room.building
+                )
+                or (payload.capacity is not None and payload.capacity != room.capacity)
+                or (payload.room_type is not None and payload.room_type != room.room_type)
+            ):
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="ACADEMIC_ROOM_MANAGED_BY_FACILITIES",
+                    title="Managed by Campus Facilities",
+                    detail=(
+                        "This academic room is linked to a canonical Campus Facilities room. "
+                        "Update its name, capacity, building, department, or type in Facilities."
+                    ),
+                )
+
             if "department_id" in payload.model_fields_set:
                 await self._authorize_target(
                     identity=identity,
@@ -591,6 +618,16 @@ class AcademicTimetableService:
             )
 
             if payload.status != room.status:
+                if room.facility_room_id is not None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="ACADEMIC_ROOM_MANAGED_BY_FACILITIES",
+                        title="Managed by Campus Facilities",
+                        detail=(
+                            "This academic room's operational status is controlled by its linked "
+                            "Campus Facilities room."
+                        ),
+                    )
                 allowed = _ALLOWED_ROOM_TRANSITIONS.get(room.status, frozenset())
                 if payload.status not in allowed:
                     raise CampusOSError(
@@ -2379,28 +2416,17 @@ class AcademicTimetableService:
                 detail="Course offering is restricted to a different program.",
             )
 
-        room = (
-            await db.execute(
-                select(AcademicRoom).where(
-                    AcademicRoom.tenant_id == tenant_id,
-                    AcademicRoom.id == room_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if room is None:
-            raise CampusOSError(
-                status_code=status.HTTP_404_NOT_FOUND,
-                code="ROOM_NOT_FOUND",
-                title="Room Not Found",
-                detail="Assigned room not found in this university.",
-            )
-        if room.status != "active":
-            raise CampusOSError(
-                status_code=status.HTTP_409_CONFLICT,
-                code="ROOM_NOT_ACTIVE",
-                title="Room Inactive",
-                detail=f"Room {room.room_code} is '{room.status}' and cannot be scheduled.",
-            )
+        room = await validate_academic_room_operational_and_lock(
+            db,
+            tenant_id=tenant_id,
+            academic_room_id=room_id,
+            start_date=eff_start,
+            end_date=eff_end,
+            tz_name=timetable.timezone,
+            start_time=start_time,
+            end_time=end_time,
+            lock_academic_exclusive=False,
+        )
         if room.department_id is not None and room.department_id != timetable.department_id:
             raise CampusOSError(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

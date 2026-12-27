@@ -77,6 +77,7 @@ from app.modules.examinations.schemas import (
     SessionSeatingAssignRequest,
     SessionSeatingAutoAssignRequest,
 )
+from app.modules.facilities.availability import validate_academic_room_operational_and_lock
 from app.modules.hr.eligibility import validate_eligible_faculty_user
 from app.modules.sis.models import Student
 
@@ -1945,33 +1946,18 @@ class ExaminationManagementService:
                         )
                     )
                 ).scalar_one()
-                room = (
-                    await db.execute(
-                        select(AcademicRoom)
-                        .where(
-                            AcademicRoom.tenant_id == tenant_ctx.tenant_id,
-                            AcademicRoom.id == payload.room_id,
-                        )
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if room is None:
-                    raise CampusOSError(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        code="ACADEMIC_ROOM_NOT_FOUND",
-                        title="Room Not Found",
-                        detail="Referenced academic room does not exist in this institution.",
-                    )
-                if room.status != "active":
-                    raise CampusOSError(
-                        status_code=status.HTTP_409_CONFLICT,
-                        code="ROOM_NOT_ACTIVE",
-                        title="Room Not Active",
-                        detail=(
-                            f"Room '{room.room_code}' is currently '{room.status}' and cannot be "
-                            "scheduled."
-                        ),
-                    )
+                room = await validate_academic_room_operational_and_lock(
+                    db,
+                    tenant_id=tenant_ctx.tenant_id,
+                    academic_room_id=payload.room_id,
+                    start_date=payload.session_date,
+                    end_date=payload.session_date,
+                    tz_name=payload.timezone,
+                    start_time=payload.start_time,
+                    end_time=payload.end_time,
+                    lock_academic_exclusive=True,
+                    not_found_code="ACADEMIC_ROOM_NOT_FOUND",
+                )
 
                 if payload.invigilator_user_id is not None:
                     await validate_eligible_faculty_user(
@@ -2168,23 +2154,37 @@ class ExaminationManagementService:
                         detail="start_time must be earlier than end_time.",
                     )
 
-                room = (
-                    await db.execute(
-                        select(AcademicRoom)
-                        .where(
-                            AcademicRoom.tenant_id == tenant_ctx.tenant_id,
-                            AcademicRoom.id == new_room_id,
+                if new_status != "cancelled":
+                    room = await validate_academic_room_operational_and_lock(
+                        db,
+                        tenant_id=tenant_ctx.tenant_id,
+                        academic_room_id=new_room_id,
+                        start_date=new_date,
+                        end_date=new_date,
+                        tz_name=new_tz,
+                        start_time=new_start,
+                        end_time=new_end,
+                        lock_academic_exclusive=True,
+                        not_found_code="ACADEMIC_ROOM_NOT_FOUND",
+                    )
+                else:
+                    room = (
+                        await db.execute(
+                            select(AcademicRoom)
+                            .where(
+                                AcademicRoom.tenant_id == tenant_ctx.tenant_id,
+                                AcademicRoom.id == new_room_id,
+                            )
+                            .with_for_update()
                         )
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if room is None:
-                    raise CampusOSError(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        code="ACADEMIC_ROOM_NOT_FOUND",
-                        title="Room Not Found",
-                        detail="Academic room does not exist.",
-                    )
+                    ).scalar_one_or_none()
+                    if room is None:
+                        raise CampusOSError(
+                            status_code=status.HTTP_404_NOT_FOUND,
+                            code="ACADEMIC_ROOM_NOT_FOUND",
+                            title="Room Not Found",
+                            detail="Academic room does not exist.",
+                        )
                 if (
                     new_status != "cancelled"
                     and new_invig is not None
