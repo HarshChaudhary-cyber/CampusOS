@@ -651,6 +651,73 @@ FINANCE_POLICY_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+HR_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.employee.view"),
+        code="hr.employee.view",
+        scope_category="institutional",
+        description="View employee directory records and non-sensitive institutional profiles.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.employee.create"),
+        code="hr.employee.create",
+        scope_category="institutional",
+        description=(
+            "Create employee records with institutional number assignment and optional link."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.employee.manage"),
+        code="hr.employee.manage",
+        scope_category="institutional",
+        description="Update institutional employee profile attributes, designation, and contacts.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.employee.status.manage"),
+        code="hr.employee.status.manage",
+        scope_category="institutional",
+        description=(
+            "Transition employment status across draft, active, on_leave, suspended, terminated."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.employee.history.view"),
+        code="hr.employee.history.view",
+        scope_category="institutional",
+        description="View append-only employment history and HR audit trail.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.faculty.view"),
+        code="hr.faculty.view",
+        scope_category="institutional",
+        description="View faculty profiles, specializations, and academic teaching eligibility.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.faculty.manage"),
+        code="hr.faculty.manage",
+        scope_category="institutional",
+        description="Create and update faculty profiles, academic rank, and faculty readiness.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.department.assignment.manage"),
+        code="hr.department.assignment.manage",
+        scope_category="institutional",
+        description="Assign or transfer employees across institutional departments and managers.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.report.view"),
+        code="hr.report.view",
+        scope_category="institutional",
+        description="View HR workforce summary reports and headcount statistics.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "hr.self.view"),
+        code="hr.self.view",
+        scope_category="institutional",
+        description="View own linked employee record, faculty profile, and employment history.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -662,6 +729,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *EXAMS_PERMISSION_CATALOG,
     *FINANCE_PERMISSION_CATALOG,
     *FINANCE_POLICY_PERMISSION_CATALOG,
+    *HR_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1240,6 +1308,40 @@ FINANCE_POLICY_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.UNIVERSITY_ADMIN: ("finance.policy.manage",),
 }
 
+HR_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "hr.employee.view",
+        "hr.employee.create",
+        "hr.employee.manage",
+        "hr.employee.status.manage",
+        "hr.employee.history.view",
+        "hr.faculty.view",
+        "hr.faculty.manage",
+        "hr.department.assignment.manage",
+        "hr.report.view",
+    ),
+    RoleKey.HR_STAFF: (
+        "hr.employee.view",
+        "hr.employee.create",
+        "hr.employee.manage",
+        "hr.employee.status.manage",
+        "hr.employee.history.view",
+        "hr.faculty.view",
+        "hr.faculty.manage",
+        "hr.department.assignment.manage",
+        "hr.report.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "hr.employee.view",
+        "hr.employee.history.view",
+        "hr.faculty.view",
+        "hr.faculty.manage",
+        "hr.report.view",
+    ),
+    RoleKey.REGISTRAR: ("hr.faculty.view",),
+    RoleKey.FACULTY: ("hr.self.view",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1252,6 +1354,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *EXAMS_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FINANCE_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FINANCE_POLICY_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *HR_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

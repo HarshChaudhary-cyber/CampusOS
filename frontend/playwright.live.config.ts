@@ -85,5 +85,15 @@ export default defineConfig({
       testMatch: /finance-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "hr-live-desktop",
+      testMatch: /hr-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "hr-live-mobile",
+      testMatch: /hr-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

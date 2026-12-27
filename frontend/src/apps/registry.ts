@@ -134,6 +134,24 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     ],
   },
   {
+    id: "hr",
+    title: "Faculty & HR Management",
+    shortTitle: "Faculty & HR",
+    routeSlug: "hr",
+    workspace: "General",
+    category: "Operations & Finance",
+    description:
+      "Institutional employee records, faculty academic profiles, department transfers, employment history, and academic eligibility.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "hr.employee.view",
+      "hr.faculty.view",
+      "hr.report.view",
+      "hr.self.view",
+    ],
+  },
+  {
     id: "communications",
     title: "Communications & Reports (M12)",
     shortTitle: "Comms",

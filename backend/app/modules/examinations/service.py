@@ -77,6 +77,7 @@ from app.modules.examinations.schemas import (
     SessionSeatingAssignRequest,
     SessionSeatingAutoAssignRequest,
 )
+from app.modules.hr.eligibility import validate_eligible_faculty_user
 from app.modules.sis.models import Student
 
 _PYTHON_WEEKDAY_TO_NAME: tuple[str, ...] = (
@@ -328,18 +329,22 @@ class ExaminationManagementService:
             ).scalar_one_or_none()
 
         comp_rows = (
-            await db.execute(
-                select(ExaminationAssessmentComponent)
-                .where(
-                    ExaminationAssessmentComponent.tenant_id == tenant_id,
-                    ExaminationAssessmentComponent.examination_id == exam.id,
-                )
-                .order_by(
-                    ExaminationAssessmentComponent.display_order.asc(),
-                    ExaminationAssessmentComponent.code.asc(),
+            (
+                await db.execute(
+                    select(ExaminationAssessmentComponent)
+                    .where(
+                        ExaminationAssessmentComponent.tenant_id == tenant_id,
+                        ExaminationAssessmentComponent.examination_id == exam.id,
+                    )
+                    .order_by(
+                        ExaminationAssessmentComponent.display_order.asc(),
+                        ExaminationAssessmentComponent.code.asc(),
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         components = [
             AssessmentComponentItem(
                 id=c.id,
@@ -467,9 +472,7 @@ class ExaminationManagementService:
         invig_name: str | None = None
         if sess.invigilator_user_id is not None:
             invig_name = (
-                await db.execute(
-                    select(User.full_name).where(User.id == sess.invigilator_user_id)
-                )
+                await db.execute(select(User.full_name).where(User.id == sess.invigilator_user_id))
             ).scalar_one_or_none()
         assigned_count = (
             await db.execute(
@@ -665,9 +668,7 @@ class ExaminationManagementService:
             )
         )
         if exclude_session_id is not None:
-            other_exam_sess_q = other_exam_sess_q.where(
-                ExaminationSession.id != exclude_session_id
-            )
+            other_exam_sess_q = other_exam_sess_q.where(ExaminationSession.id != exclude_session_id)
         for other_sess, other_exam_code in (await db.execute(other_exam_sess_q)).all():
             other_utc_s, other_utc_e = resolve_session_utc_interval(
                 other_sess.session_date,
@@ -717,9 +718,7 @@ class ExaminationManagementService:
             for occ_date in cand_dates:
                 if _PYTHON_WEEKDAY_TO_NAME[occ_date.weekday()] != tt_sess.day_of_week:
                     continue
-                if not (
-                    tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date
-                ):
+                if not (tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date):
                     continue
                 tt_utc_s, tt_utc_e = resolve_session_utc_interval(
                     occ_date, tt_sess.start_time, tt_sess.end_time, tt_tz_name
@@ -808,9 +807,7 @@ class ExaminationManagementService:
                 for occ_date in cand_dates:
                     if _PYTHON_WEEKDAY_TO_NAME[occ_date.weekday()] != tt_sess.day_of_week:
                         continue
-                    if not (
-                        tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date
-                    ):
+                    if not (tt_sess.effective_start_date <= occ_date <= tt_sess.effective_end_date):
                         continue
                     tt_utc_s, tt_utc_e = resolve_session_utc_interval(
                         occ_date, tt_sess.start_time, tt_sess.end_time, tt_tz_name
@@ -936,14 +933,18 @@ class ExaminationManagementService:
                 await db.execute(select(func.count(ExaminationCycle.id)).where(*filters))
             ).scalar_one()
             rows = (
-                await db.execute(
-                    select(ExaminationCycle)
-                    .where(*filters)
-                    .order_by(ExaminationCycle.start_date.desc(), ExaminationCycle.code.asc())
-                    .limit(limit)
-                    .offset(offset)
+                (
+                    await db.execute(
+                        select(ExaminationCycle)
+                        .where(*filters)
+                        .order_by(ExaminationCycle.start_date.desc(), ExaminationCycle.code.asc())
+                        .limit(limit)
+                        .offset(offset)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             items = [
                 await self._build_cycle_item(db, row, tenant_id=tenant_ctx.tenant_id)
                 for row in rows
@@ -1105,9 +1106,7 @@ class ExaminationManagementService:
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                         code="INVALID_ELIGIBILITY_WINDOW",
                         title="Invalid Eligibility Window",
-                        detail=(
-                            "Eligibility window requires valid dates with open <= close."
-                        ),
+                        detail=("Eligibility window requires valid dates with open <= close."),
                     )
                 cycle.eligibility_open_date = new_open
                 cycle.eligibility_close_date = new_close
@@ -1251,12 +1250,16 @@ class ExaminationManagementService:
                 await db.execute(select(func.count()).select_from(base_q.subquery()))
             ).scalar_one()
             rows = (
-                await db.execute(
-                    base_q.order_by(Examination.created_at.desc(), Examination.code.asc())
-                    .limit(limit)
-                    .offset(offset)
+                (
+                    await db.execute(
+                        base_q.order_by(Examination.created_at.desc(), Examination.code.asc())
+                        .limit(limit)
+                        .offset(offset)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             items = [
                 await self._build_examination_item(db, exam, tenant_id=tenant_ctx.tenant_id)
                 for exam in rows
@@ -1610,13 +1613,17 @@ class ExaminationManagementService:
 
             # Check existing components & marks before modifying
             existing = (
-                await db.execute(
-                    select(ExaminationAssessmentComponent).where(
-                        ExaminationAssessmentComponent.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationAssessmentComponent.examination_id == exam.id,
+                (
+                    await db.execute(
+                        select(ExaminationAssessmentComponent).where(
+                            ExaminationAssessmentComponent.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationAssessmentComponent.examination_id == exam.id,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             existing_by_code = {c.code: c for c in existing}
             incoming_codes = {c.code for c in payload.components}
 
@@ -1841,15 +1848,19 @@ class ExaminationManagementService:
                 await db.execute(select(func.count()).select_from(base_q.subquery()))
             ).scalar_one()
             rows = (
-                await db.execute(
-                    base_q.order_by(
-                        ExaminationSession.session_date.asc(),
-                        ExaminationSession.start_time.asc(),
+                (
+                    await db.execute(
+                        base_q.order_by(
+                            ExaminationSession.session_date.asc(),
+                            ExaminationSession.start_time.asc(),
+                        )
+                        .limit(limit)
+                        .offset(offset)
                     )
-                    .limit(limit)
-                    .offset(offset)
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             items = [
                 await self._build_session_item(db, sess, tenant_id=tenant_ctx.tenant_id)
                 for sess in rows
@@ -1960,6 +1971,13 @@ class ExaminationManagementService:
                             f"Room '{room.room_code}' is currently '{room.status}' and cannot be "
                             "scheduled."
                         ),
+                    )
+
+                if payload.invigilator_user_id is not None:
+                    await validate_eligible_faculty_user(
+                        db,
+                        tenant_id=tenant_ctx.tenant_id,
+                        faculty_user_id=payload.invigilator_user_id,
                     )
 
                 conflicts = await self._detect_session_conflicts(
@@ -2167,6 +2185,17 @@ class ExaminationManagementService:
                         title="Room Not Found",
                         detail="Academic room does not exist.",
                     )
+                if (
+                    new_status != "cancelled"
+                    and new_invig is not None
+                    and new_invig != sess.invigilator_user_id
+                ):
+                    await validate_eligible_faculty_user(
+                        db,
+                        tenant_id=tenant_ctx.tenant_id,
+                        faculty_user_id=new_invig,
+                    )
+
                 if new_status != "cancelled":
                     cycle = (
                         await db.execute(
@@ -2290,14 +2319,18 @@ class ExaminationManagementService:
                 )
             ).scalar_one()
             sessions = (
-                await db.execute(
-                    select(ExaminationSession).where(
-                        ExaminationSession.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationSession.examination_id == exam.id,
-                        ExaminationSession.status != "cancelled",
+                (
+                    await db.execute(
+                        select(ExaminationSession).where(
+                            ExaminationSession.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationSession.examination_id == exam.id,
+                            ExaminationSession.status != "cancelled",
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             all_conflicts: list[ExamConflictItem] = []
             for sess in sessions:
                 room = (
@@ -2379,11 +2412,7 @@ class ExaminationManagementService:
         for stu_id, marked, attended in rows:
             marked_i = int(marked)
             attended_i = int(attended)
-            rate = (
-                Decimal(str(round((attended_i / marked_i) * 100.0, 2)))
-                if marked_i > 0
-                else None
-            )
+            rate = Decimal(str(round((attended_i / marked_i) * 100.0, 2))) if marked_i > 0 else None
             result[stu_id] = (marked_i, attended_i, rate)
         return result
 
@@ -2528,10 +2557,7 @@ class ExaminationManagementService:
                     )
                 )
             ).scalar_one()
-            if (
-                cycle.eligibility_open_date is not None
-                and cycle.eligibility_close_date is not None
-            ):
+            if cycle.eligibility_open_date is not None and cycle.eligibility_close_date is not None:
                 today = datetime.now(UTC).date()
                 if not (cycle.eligibility_open_date <= today <= cycle.eligibility_close_date):
                     raise CampusOSError(
@@ -2615,9 +2641,7 @@ class ExaminationManagementService:
                         "Confirmed active course section registration and enrolled student status."
                     )
                     hall_ticket = (
-                        f"{exam.code}-{stu.student_number}"
-                        if payload.assign_hall_tickets
-                        else None
+                        f"{exam.code}-{stu.student_number}" if payload.assign_hall_tickets else None
                     )
                 else:
                     target_status = "pending"
@@ -2739,21 +2763,25 @@ class ExaminationManagementService:
                 await db.execute(select(func.count(ExaminationCandidate.id)).where(*filters))
             ).scalar_one()
             rows = (
-                await db.execute(
-                    select(ExaminationCandidate)
-                    .join(
-                        Student,
-                        and_(
-                            Student.tenant_id == ExaminationCandidate.tenant_id,
-                            Student.id == ExaminationCandidate.student_id,
-                        ),
+                (
+                    await db.execute(
+                        select(ExaminationCandidate)
+                        .join(
+                            Student,
+                            and_(
+                                Student.tenant_id == ExaminationCandidate.tenant_id,
+                                Student.id == ExaminationCandidate.student_id,
+                            ),
+                        )
+                        .where(*filters)
+                        .order_by(Student.student_number.asc())
+                        .limit(limit)
+                        .offset(offset)
                     )
-                    .where(*filters)
-                    .order_by(Student.student_number.asc())
-                    .limit(limit)
-                    .offset(offset)
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
 
             att_visible = can_view_informational_attendance(
                 identity=identity,
@@ -3095,17 +3123,21 @@ class ExaminationManagementService:
                     detail="Each candidate may only be assigned once per seating request.",
                 )
             cands = (
-                await db.execute(
-                    select(ExaminationCandidate)
-                    .where(
-                        ExaminationCandidate.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationCandidate.examination_id == exam.id,
-                        ExaminationCandidate.id.in_(cand_ids),
+                (
+                    await db.execute(
+                        select(ExaminationCandidate)
+                        .where(
+                            ExaminationCandidate.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationCandidate.examination_id == exam.id,
+                            ExaminationCandidate.id.in_(cand_ids),
+                        )
+                        .order_by(ExaminationCandidate.id.asc())
+                        .with_for_update()
                     )
-                    .order_by(ExaminationCandidate.id.asc())
-                    .with_for_update()
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             cand_by_id = {c.id: c for c in cands}
             if len(cand_by_id) != len(cand_ids):
                 raise CampusOSError(
@@ -3276,21 +3308,25 @@ class ExaminationManagementService:
                 cand_filters.append(ExaminationCandidate.id.in_(payload.candidate_ids))
 
             unseated = (
-                await db.execute(
-                    select(ExaminationCandidate)
-                    .join(
-                        Student,
-                        and_(
-                            Student.tenant_id == ExaminationCandidate.tenant_id,
-                            Student.id == ExaminationCandidate.student_id,
-                        ),
+                (
+                    await db.execute(
+                        select(ExaminationCandidate)
+                        .join(
+                            Student,
+                            and_(
+                                Student.tenant_id == ExaminationCandidate.tenant_id,
+                                Student.id == ExaminationCandidate.student_id,
+                            ),
+                        )
+                        .where(*cand_filters)
+                        .order_by(Student.student_number.asc())
+                        .limit(remaining_capacity)
+                        .with_for_update()
                     )
-                    .where(*cand_filters)
-                    .order_by(Student.student_number.asc())
-                    .limit(remaining_capacity)
-                    .with_for_update()
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
 
             if not unseated:
                 raise CampusOSError(

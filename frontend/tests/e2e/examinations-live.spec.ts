@@ -412,7 +412,7 @@ test.describe.serial("Examination Management Live E2E (FastAPI + PostgreSQL 16)"
     // Auto-Assign Seating
     await page.getByRole("button", { name: /^Seating$/i }).click();
     await page.getByRole("button", { name: /Auto-Assign Eligible Candidates/i }).click();
-    await expect(page.getByText("S-001")).toBeVisible();
+    await expect(page.getByRole("cell", { name: "S-001" })).toBeVisible();
 
     // WCAG 2.1 AA check on ExaminationsApp
     const axeCtrl = await new AxeBuilder({ page })
@@ -452,6 +452,7 @@ test.describe.serial("Examination Management Live E2E (FastAPI + PostgreSQL 16)"
     await page.getByRole("button", { name: /^Marks$/i }).click();
     await page.getByRole("button", { name: /^Verify Marks$/i }).click();
     await expect(page.getByText(/Verified marks for/i)).toBeVisible();
+    await expect(page.getByText(/Verifying marks/i)).toBeHidden();
 
     await page.getByRole("button", { name: /^Results$/i }).click();
     await page.getByRole("button", { name: /Calculate Results/i }).click();

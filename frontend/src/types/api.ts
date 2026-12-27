@@ -1765,3 +1765,167 @@ export interface FinanceAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Faculty & HR Management Foundation (CAMPUSOS-017)
+// ---------------------------------------------------------------------------
+
+export type EmployeeType = "faculty" | "administrative" | "technical" | "support" | "other";
+export type EmploymentStatus = "draft" | "active" | "on_leave" | "suspended" | "terminated";
+export type EmploymentType = "permanent" | "contract" | "visiting" | "temporary" | "other";
+export type AcademicRank =
+  | "professor"
+  | "associate_professor"
+  | "assistant_professor"
+  | "lecturer"
+  | "visiting_faculty"
+  | "emeritus"
+  | "other";
+export type FacultyStatus = "active" | "on_leave" | "inactive" | "retired";
+export type EmploymentHistoryEventType =
+  | "initial_appointment"
+  | "profile_update"
+  | "designation_change"
+  | "department_transfer"
+  | "employment_type_change"
+  | "status_change"
+  | "leave_change"
+  | "suspension"
+  | "termination"
+  | "reactivation";
+
+export interface FacultyProfileSummary {
+  id: string;
+  employee_id: string;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  academic_rank: AcademicRank;
+  highest_qualification: string | null;
+  specialization: string | null;
+  research_interests: string | null;
+  professional_bio: string | null;
+  orcid_or_scholar_id: string | null;
+  faculty_joining_date: string;
+  faculty_status: FacultyStatus;
+  is_eligible_for_teaching: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FacultyProfileItem extends FacultyProfileSummary {
+  employee_number: string;
+  full_name: string;
+  preferred_name: string | null;
+  work_email: string | null;
+  user_id: string | null;
+  employment_status: EmploymentStatus;
+  designation: string;
+}
+
+export interface EmployeeItem {
+  id: string;
+  employee_number: string;
+  user_id: string | null;
+  membership_id: string | null;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  reporting_manager_employee_id: string | null;
+  reporting_manager_name: string | null;
+  full_name: string;
+  preferred_name: string | null;
+  employee_type: EmployeeType;
+  employment_status: EmploymentStatus;
+  employment_type: EmploymentType;
+  designation: string;
+  job_title: string;
+  work_email: string | null;
+  work_phone: string | null;
+  office_location: string | null;
+  joining_date: string;
+  employment_end_date: string | null;
+  has_faculty_profile: boolean;
+  faculty_status: FacultyStatus | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EmployeeDetailItem extends EmployeeItem {
+  notes: string | null;
+  faculty_profile: FacultyProfileSummary | null;
+}
+
+export interface EmploymentHistoryItem {
+  id: string;
+  employee_id: string;
+  event_type: EmploymentHistoryEventType;
+  effective_date: string;
+  previous_values_json: Record<string, unknown> | null;
+  new_values_json: Record<string, unknown> | null;
+  reason: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+export interface EligibleFacultyHrItem {
+  employee_id: string;
+  employee_number: string;
+  user_id: string;
+  full_name: string;
+  work_email: string | null;
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  academic_rank: AcademicRank;
+  specialization: string | null;
+}
+
+export interface LinkableUserItem {
+  user_id: string;
+  membership_id: string;
+  email: string;
+  full_name: string;
+  role_keys: string[];
+  already_linked_employee_id: string | null;
+}
+
+export interface DepartmentHeadcountItem {
+  department_id: string;
+  department_code: string;
+  department_name: string;
+  total_employees: number;
+  active_employees: number;
+  active_faculty: number;
+}
+
+export interface HrReportSummaryResponse {
+  total_employees: number;
+  active_employees: number;
+  on_leave_employees: number;
+  suspended_employees: number;
+  terminated_employees: number;
+  draft_employees: number;
+  active_faculty_profiles: number;
+  unlinked_staff_count: number;
+  department_breakdown: DepartmentHeadcountItem[];
+}
+
+export interface HrAuditEventItem {
+  id: string;
+  entity_type: "employee" | "faculty_profile";
+  entity_id: string;
+  actor_user_id: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}
+
+export interface MyHrProfileResponse {
+  employee: EmployeeDetailItem | null;
+  history: EmploymentHistoryItem[];
+}

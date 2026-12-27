@@ -30,6 +30,7 @@ import { AdmissionsApp } from "@/apps/AdmissionsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
 import { FinanceApp } from "@/apps/FinanceApp";
+import { HRApp } from "@/apps/HRApp";
 import { SisApp } from "@/apps/SisApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
@@ -333,6 +334,8 @@ export function DesktopShell() {
                 <ExaminationsApp />
               ) : win.moduleId === "finance" ? (
                 <FinanceApp />
+              ) : win.moduleId === "hr" ? (
+                <HRApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

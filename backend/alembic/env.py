@@ -75,6 +75,13 @@ from app.modules.finance.models import (  # noqa: F401 — register finance & fe
     FinancePolicy,
     StudentFeeAssignment,
 )
+from app.modules.hr.models import (  # noqa: F401 — register faculty & HR metadata
+    Employee,
+    EmployeeEmploymentHistory,
+    FacultyProfile,
+    HrAuditEvent,
+    HrEmployeeNumberCounter,
+)
 from app.modules.sis.models import (  # noqa: F401 — register SIS metadata
     Student,
     StudentAcademicAssociation,

@@ -63,6 +63,10 @@ from app.modules.access.models import (
     Role,
 )
 from app.modules.auth.models import User
+from app.modules.hr.eligibility import (
+    get_ineligible_faculty_user_ids,
+    validate_eligible_faculty_user,
+)
 from app.modules.tenants.models import TenantProfile
 
 _ALLOWED_ROOM_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -772,9 +776,18 @@ class AcademicTimetableService:
                 )
             ).all()
 
+            candidate_uids = list({row[0] for row in rows})
+            ineligible_uids, eligible_hr_uids = await get_ineligible_faculty_user_ids(
+                db, tenant_id=tenant_ctx.tenant_id, user_ids=candidate_uids
+            )
+
             items: list[EligibleFacultyItem] = []
             seen: set[tuple[UUID, str, UUID | None]] = set()
             for uid, full_name, email, stype, sid in rows:
+                if uid in ineligible_uids:
+                    continue
+                if eligible_hr_uids is not None and uid not in eligible_hr_uids:
+                    continue
                 if department_id is not None and stype == "DEPARTMENT" and sid != department_id:
                     continue
                 if (
@@ -807,73 +820,13 @@ class AcademicTimetableService:
         department_id: UUID,
         course_id: UUID,
     ) -> User:
-        row = (
-            await db.execute(
-                select(User, InstitutionalMembership)
-                .join(
-                    InstitutionalMembership,
-                    InstitutionalMembership.user_id == User.id,
-                )
-                .where(
-                    InstitutionalMembership.tenant_id == tenant_id,
-                    InstitutionalMembership.user_id == faculty_user_id,
-                    InstitutionalMembership.status == "active",
-                    User.status == "active",
-                )
-            )
-        ).one_or_none()
-        if row is None:
-            raise CampusOSError(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                code="INVALID_FACULTY_MEMBERSHIP",
-                title="Invalid Faculty Assignment",
-                detail=(
-                    "Assigned faculty member must have an active user account and active "
-                    "membership in this university."
-                ),
-            )
-        user_obj, membership_obj = row
-
-        bindings = (
-            await db.execute(
-                select(MembershipRoleAssignment.scope_type, MembershipRoleAssignment.scope_id)
-                .join(Role, Role.id == MembershipRoleAssignment.role_id)
-                .where(
-                    MembershipRoleAssignment.tenant_id == tenant_id,
-                    MembershipRoleAssignment.membership_id == membership_obj.id,
-                    MembershipRoleAssignment.revoked_at.is_(None),
-                    Role.key == "faculty",
-                )
-            )
-        ).all()
-        if not bindings:
-            raise CampusOSError(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                code="USER_NOT_FACULTY_ROLE",
-                title="Faculty Role Required",
-                detail=(
-                    "Active institutional membership alone is insufficient; assigned user must "
-                    "hold an active Faculty role binding."
-                ),
-            )
-
-        scope_matched = any(
-            stype == "INSTITUTION"
-            or (stype == "DEPARTMENT" and sid == department_id)
-            or (stype == "COURSE" and sid == course_id)
-            for stype, sid in bindings
+        return await validate_eligible_faculty_user(
+            db,
+            tenant_id=tenant_id,
+            faculty_user_id=faculty_user_id,
+            department_id=department_id,
+            course_id=course_id,
         )
-        if not scope_matched:
-            raise CampusOSError(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                code="FACULTY_SCOPE_MISMATCH",
-                title="Faculty Department or Course Scope Mismatch",
-                detail=(
-                    "Assigned faculty member's scope does not authorize teaching in this "
-                    "department or course."
-                ),
-            )
-        return user_obj
 
     # -----------------------------------------------------------------------
     # Snapshot & Conflict Evaluation Helpers

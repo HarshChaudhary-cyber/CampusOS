@@ -30,7 +30,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo Student Workspace",
     subtitle: "Sample UG Engineering Layout · Not an authenticated session",
     defaultWorkspace: "General",
-    pinnedModules: ["overview", "admissions", "academics", "attendance", "examinations", "finance"],
+    pinnedModules: ["overview", "admissions", "academics", "attendance", "examinations", "finance", "hr"],
     summaryCards: [
       {
         label: "Sample Schedule",
@@ -70,7 +70,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo Faculty Workspace",
     subtitle: "Sample Teaching & Roster Layout · Not an authenticated session",
     defaultWorkspace: "Academics",
-    pinnedModules: ["overview", "academics", "attendance", "examinations", "communications"],
+    pinnedModules: ["overview", "academics", "attendance", "examinations", "hr", "communications"],
     summaryCards: [
       {
         label: "Assigned Sections (Demo)",
@@ -110,7 +110,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo University Admin Workspace",
     subtitle: "Sample Institutional Governance Layout · Not an authenticated session",
     defaultWorkspace: "Academics",
-    pinnedModules: ["overview", "admissions", "sis", "academics", "finance", "communications"],
+    pinnedModules: ["overview", "admissions", "sis", "academics", "finance", "hr", "communications"],
     summaryCards: [
       {
         label: "Tenant Boundary",

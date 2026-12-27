@@ -12,6 +12,7 @@ import {
   CheckSquare,
   Award,
   Wallet,
+  Briefcase,
   Megaphone,
 } from "lucide-react";
 import { DemoPersonaConfig, DesktopWindow, ModuleKey } from "@/types/desktop";
@@ -43,6 +44,8 @@ export function ModuleIcon({
       return <Award className={className} aria-hidden="true" />;
     case "finance":
       return <Wallet className={className} aria-hidden="true" />;
+    case "hr":
+      return <Briefcase className={className} aria-hidden="true" />;
     case "communications":
       return <Megaphone className={className} aria-hidden="true" />;
   }

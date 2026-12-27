@@ -12,6 +12,7 @@ import { AdmissionsApp } from "@/apps/AdmissionsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
 import { FinanceApp } from "@/apps/FinanceApp";
+import { HRApp } from "@/apps/HRApp";
 import { SisApp } from "@/apps/SisApp";
 
 export default async function ModuleRoutePage({
@@ -65,6 +66,8 @@ export default async function ModuleRoutePage({
               <ExaminationsApp />
             ) : mod.id === "finance" ? (
               <FinanceApp />
+            ) : mod.id === "hr" ? (
+              <HRApp />
             ) : (
               <EmptyState
                 title="Module Route Reserved (Foundation Milestone)"

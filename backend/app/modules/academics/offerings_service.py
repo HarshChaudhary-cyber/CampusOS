@@ -42,8 +42,9 @@ from app.modules.access.evaluator import (
     evaluate_institutional_authorization,
     resolve_institutional_scope_filter,
 )
-from app.modules.access.models import AuthzAuditEvent, Department, InstitutionalMembership
+from app.modules.access.models import AuthzAuditEvent, Department
 from app.modules.admissions.models import Applicant
+from app.modules.hr.eligibility import validate_eligible_faculty_user
 from app.modules.sis.models import Student, StudentAcademicAssociation
 
 _ALLOWED_OFFERING_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -197,25 +198,18 @@ class AcademicOfferingsService:
         *,
         tenant_id: UUID,
         faculty_user_id: UUID | None,
+        department_id: UUID | None = None,
+        course_id: UUID | None = None,
     ) -> None:
         if faculty_user_id is None:
             return
-        member_id = (
-            await db.execute(
-                select(InstitutionalMembership.id).where(
-                    InstitutionalMembership.tenant_id == tenant_id,
-                    InstitutionalMembership.user_id == faculty_user_id,
-                    InstitutionalMembership.status == "active",
-                )
-            )
-        ).scalar_one_or_none()
-        if member_id is None:
-            raise CampusOSError(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                code="INVALID_FACULTY_MEMBERSHIP",
-                title="Invalid Faculty Reference",
-                detail="Assigned faculty user must hold an active membership in this university.",
-            )
+        await validate_eligible_faculty_user(
+            db,
+            tenant_id=tenant_id,
+            faculty_user_id=faculty_user_id,
+            department_id=department_id,
+            course_id=course_id,
+        )
 
     async def _offering_stats_map(
         self,
@@ -996,6 +990,8 @@ class AcademicOfferingsService:
                 db,
                 tenant_id=tenant_ctx.tenant_id,
                 faculty_user_id=payload.faculty_user_id,
+                department_id=offering.department_id,
+                course_id=offering.course_id,
             )
 
             section = CourseSection(
@@ -1120,6 +1116,8 @@ class AcademicOfferingsService:
                     db,
                     tenant_id=tenant_ctx.tenant_id,
                     faculty_user_id=payload.faculty_user_id,
+                    department_id=offering.department_id,
+                    course_id=offering.course_id,
                 )
                 section.faculty_user_id = payload.faculty_user_id
 

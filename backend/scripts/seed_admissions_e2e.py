@@ -80,7 +80,9 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE finance_audit_events, fee_receipts, "
+                    "TRUNCATE TABLE hr_audit_events, employee_employment_history, "
+                    "faculty_profiles, employees, hr_employee_number_counters, "
+                    "finance_audit_events, fee_receipts, "
                     "fee_payment_allocations, fee_payments, fee_invoice_adjustments, "
                     "fee_invoice_items, fee_invoices, student_fee_assignments, "
                     "fee_structures, fee_categories, finance_counters, finance_policies, "
@@ -115,6 +117,7 @@ async def seed_e2e_data(
 
         reg_id = uuid.uuid4()
         admin_id = uuid.uuid4()
+        hr_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
         fin_officer_id = uuid.uuid4()
         fin_manager_id = uuid.uuid4()
@@ -134,6 +137,7 @@ async def seed_e2e_data(
             for uid, email, name in (
                 (reg_id, "reg@alpha.edu", "Registrar Alpha"),
                 (admin_id, "admin@alpha.edu", "University Admin Alpha"),
+                (hr_id, "hr@alpha.edu", "HR Officer Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
                 (fin_manager_id, "finance.manager@alpha.edu", "Finance Manager Alpha"),
@@ -190,14 +194,16 @@ async def seed_e2e_data(
                     "dme": dept_me,
                 },
             )
+            fac_mem_id = uuid.uuid4()
             for mid, uid, rk, stype, scid in (
                 (uuid.uuid4(), reg_id, "registrar", "INSTITUTION", None),
                 (uuid.uuid4(), admin_id, "university_admin", "INSTITUTION", None),
+                (uuid.uuid4(), hr_id, "hr_staff", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), fin_manager_id, "finance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), hod_id, "department_head", "DEPARTMENT", dept_cs),
-                (uuid.uuid4(), faculty_id, "faculty", "DEPARTMENT", dept_cs),
+                (fac_mem_id, faculty_id, "faculty", "DEPARTMENT", dept_cs),
                 (uuid.uuid4(), student_id, "student", "SELF", student_id),
             ):
                 await s_alpha.execute(
@@ -223,6 +229,74 @@ async def seed_e2e_data(
                         "sid": scid,
                     },
                 )
+
+            # Seed active HR faculty profile for Dr. Priya CS Faculty so live academic E2E
+            # suites verify RBAC + active HR faculty eligibility seamlessly.
+            fac_emp_id = uuid.uuid4()
+            await s_alpha.execute(
+                text(
+                    "INSERT INTO hr_employee_number_counters "
+                    "(id, tenant_id, period_key, last_seq) "
+                    "VALUES (:cid, :ta, '2026', 1)"
+                ),
+                {"cid": uuid.uuid4(), "ta": tenant_alpha},
+            )
+            await s_alpha.execute(
+                text(
+                    "INSERT INTO employees "
+                    "(id, tenant_id, employee_number, user_id, membership_id, department_id, "
+                    "full_name, employee_type, employment_status, employment_type, designation, "
+                    "job_title, work_email, joining_date, created_by_user_id, updated_by_user_id) "
+                    "VALUES "
+                    "(:eid, :ta, 'EMP-2026-000001', :uid, :mid, :dcs, "
+                    "'Dr. Priya CS Faculty', 'faculty', 'active', 'permanent', "
+                    "'Associate Professor', 'Associate Professor of Computer Science', "
+                    "'faculty@alpha.edu', '2026-01-15', :uid, :uid)"
+                ),
+                {
+                    "eid": fac_emp_id,
+                    "ta": tenant_alpha,
+                    "uid": faculty_id,
+                    "mid": fac_mem_id,
+                    "dcs": dept_cs,
+                },
+            )
+            await s_alpha.execute(
+                text(
+                    "INSERT INTO faculty_profiles "
+                    "(id, tenant_id, employee_id, department_id, academic_rank, "
+                    "highest_qualification, specialization, faculty_joining_date, faculty_status, "
+                    "is_eligible_for_teaching, created_by_user_id, updated_by_user_id) "
+                    "VALUES "
+                    "(:fpid, :ta, :eid, :dcs, 'associate_professor', 'Ph.D. Computer Science', "
+                    "'Distributed Systems', '2026-01-15', 'active', true, :uid, :uid)"
+                ),
+                {
+                    "fpid": uuid.uuid4(),
+                    "ta": tenant_alpha,
+                    "eid": fac_emp_id,
+                    "dcs": dept_cs,
+                    "uid": faculty_id,
+                },
+            )
+            await s_alpha.execute(
+                text(
+                    "INSERT INTO employee_employment_history "
+                    "(id, tenant_id, employee_id, event_type, effective_date, "
+                    "new_values_json, reason, actor_user_id) "
+                    "VALUES "
+                    "(:hid, :ta, :eid, 'initial_appointment', '2026-01-15', "
+                    "jsonb_build_object('employee_number', 'EMP-2026-000001', "
+                    "'employment_status', 'active'), "
+                    "'Seeded active CS faculty appointment', :uid)"
+                ),
+                {
+                    "hid": uuid.uuid4(),
+                    "ta": tenant_alpha,
+                    "eid": fac_emp_id,
+                    "uid": faculty_id,
+                },
+            )
 
         async with app_db.tenant_session(
             TenantContext(tenant_id=tenant_beta, tenant_slug="beta-live", source="e2e-seed")
