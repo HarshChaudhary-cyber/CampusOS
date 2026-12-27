@@ -63,7 +63,10 @@ from app.modules.access.models import (
     Role,
 )
 from app.modules.auth.models import User
-from app.modules.facilities.availability import validate_academic_room_operational_and_lock
+from app.modules.facilities.availability import (
+    acquire_academic_room_link_advisory_lock,
+    validate_academic_room_operational_and_lock,
+)
 from app.modules.hr.eligibility import (
     get_ineligible_faculty_user_ids,
     validate_eligible_faculty_user,
@@ -463,6 +466,9 @@ class AcademicTimetableService:
         payload: AcademicRoomUpdateRequest,
     ) -> AcademicRoomItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            await acquire_academic_room_link_advisory_lock(
+                db, academic_room_id=room_id, exclusive=False
+            )
             room = (
                 await db.execute(
                     select(AcademicRoom)
@@ -590,6 +596,9 @@ class AcademicTimetableService:
         payload: AcademicRoomStatusRequest,
     ) -> AcademicRoomItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            await acquire_academic_room_link_advisory_lock(
+                db, academic_room_id=room_id, exclusive=False
+            )
             room = (
                 await db.execute(
                     select(AcademicRoom)

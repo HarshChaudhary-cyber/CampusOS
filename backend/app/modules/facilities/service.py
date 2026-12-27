@@ -1455,7 +1455,9 @@ class FacilitiesService:
         acad_room.facility_room_id = fac_room.id
         acad_room.capacity = fac_room.capacity
         acad_room.room_name = fac_room.room_name
-        acad_room.building = bldg_name
+        acad_room.room_type = _FACILITY_ROOM_TO_ACADEMIC_TYPE.get(fac_room.room_type, "classroom")
+        acad_room.department_id = fac_room.department_id
+        acad_room.building = bldg_name[:120]
         acad_room.status = _FACILITY_TO_ACADEMIC_STATUS[fac_room.operational_status]
         acad_room.updated_by_user_id = actor_user_id
         _add_facility_audit(
@@ -1495,7 +1497,7 @@ class FacilitiesService:
             facility_room_id=fac_room.id,
             room_code=fac_room.room_code,
             room_name=fac_room.room_name,
-            building=bldg_name,
+            building=bldg_name[:120],
             capacity=fac_room.capacity,
             room_type=_FACILITY_ROOM_TO_ACADEMIC_TYPE.get(fac_room.room_type, "classroom"),
             status=_FACILITY_TO_ACADEMIC_STATUS[fac_room.operational_status],
@@ -2647,25 +2649,6 @@ class FacilitiesService:
 
             fac_room: FacilityRoom | None = None
             if payload.room_id is not None:
-                # Lock canonical room FOR SHARE if creating a blocking maintenance request
-                stmt_room = select(FacilityRoom).where(
-                    FacilityRoom.tenant_id == tenant_ctx.tenant_id,
-                    FacilityRoom.campus_id == payload.campus_id,
-                    FacilityRoom.building_id == payload.building_id,
-                    FacilityRoom.id == payload.room_id,
-                )
-                if payload.blocks_scheduling:
-                    stmt_room = stmt_room.with_for_update(read=True)
-                fac_room = (await db.execute(stmt_room)).scalar_one_or_none()
-                if fac_room is None:
-                    raise CampusOSError(
-                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                        code="FACILITIES_HIERARCHY_MISMATCH",
-                        title="Room Location Mismatch",
-                        detail=(
-                            "Referenced room does not belong to the specified building and campus."
-                        ),
-                    )
                 if payload.blocks_scheduling and "facilities.maintenance.manage" not in (
                     identity.permissions
                 ):
@@ -2676,6 +2659,27 @@ class FacilitiesService:
                         detail=(
                             "Only facilities managers or maintenance staff may mark a new "
                             "request as blocking academic scheduling immediately."
+                        ),
+                    )
+                # Exclusive lock on facility_rooms when creating a scheduling-blocking request so
+                # concurrent timetable/examination scheduling serializes cleanly in canonical order:
+                # facility_rooms (FOR UPDATE) -> facility_maintenance_requests.
+                stmt_room = select(FacilityRoom).where(
+                    FacilityRoom.tenant_id == tenant_ctx.tenant_id,
+                    FacilityRoom.campus_id == payload.campus_id,
+                    FacilityRoom.building_id == payload.building_id,
+                    FacilityRoom.id == payload.room_id,
+                )
+                if payload.blocks_scheduling:
+                    stmt_room = stmt_room.with_for_update()
+                fac_room = (await db.execute(stmt_room)).scalar_one_or_none()
+                if fac_room is None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        code="FACILITIES_HIERARCHY_MISMATCH",
+                        title="Room Location Mismatch",
+                        detail=(
+                            "Referenced room does not belong to the specified building and campus."
                         ),
                     )
 

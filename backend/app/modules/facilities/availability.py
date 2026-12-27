@@ -132,7 +132,9 @@ async def validate_academic_room_operational_and_lock(
     `facility_rooms -> academic_rooms -> facility_maintenance_requests`.
 
     Locks remain held until the calling academic/examination transaction commits, preventing
-    maintenance transitions from racing concurrently with new room assignments.
+    blocking-maintenance creation (`facility_rooms FOR UPDATE`), room status transitions
+    (`facility_rooms FOR UPDATE`), and maintenance status changes from racing concurrently
+    with new room assignments.
     """
     initial_link = (
         await db.execute(
