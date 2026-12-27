@@ -100,6 +100,19 @@ class FacultyProfileInlineInput(BaseModel):
     def clean_opt(cls, v: str | None) -> str | None:
         return _clean_optional(v)
 
+    @model_validator(mode="after")
+    def validate_eligibility_consistency(self) -> "FacultyProfileInlineInput":
+        if self.faculty_status != "active":
+            if (
+                "is_eligible_for_teaching" in self.model_fields_set
+                and self.is_eligible_for_teaching
+            ):
+                raise ValueError(
+                    "Only active faculty profiles can be marked eligible for teaching."
+                )
+            self.is_eligible_for_teaching = False
+        return self
+
 
 class EmployeeCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -177,9 +190,15 @@ class EmployeeCreateRequest(BaseModel):
         if (
             self.faculty_profile is not None
             and self.employment_status == "draft"
-            and self.faculty_profile.faculty_status == "active"
+            and (
+                self.faculty_profile.faculty_status == "active"
+                or self.faculty_profile.is_eligible_for_teaching
+            )
         ):
-            raise ValueError("Draft employees cannot initialize with an active faculty profile.")
+            raise ValueError(
+                "Draft employees cannot initialize with active or teaching-eligible "
+                "faculty profiles."
+            )
         return self
 
 
@@ -291,6 +310,19 @@ class FacultyProfileCreateRequest(BaseModel):
     def clean_opts(cls, v: str | None) -> str | None:
         return _clean_optional(v)
 
+    @model_validator(mode="after")
+    def validate_eligibility_consistency(self) -> "FacultyProfileCreateRequest":
+        if self.faculty_status != "active":
+            if (
+                "is_eligible_for_teaching" in self.model_fields_set
+                and self.is_eligible_for_teaching
+            ):
+                raise ValueError(
+                    "Only active faculty profiles can be marked eligible for teaching."
+                )
+            self.is_eligible_for_teaching = False
+        return self
+
 
 class FacultyProfileUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -316,6 +348,19 @@ class FacultyProfileUpdateRequest(BaseModel):
     @classmethod
     def clean_opts(cls, v: str | None) -> str | None:
         return _clean_optional(v)
+
+    @model_validator(mode="after")
+    def validate_eligibility_consistency(self) -> "FacultyProfileCreateRequest":
+        if self.faculty_status != "active":
+            if (
+                "is_eligible_for_teaching" in self.model_fields_set
+                and self.is_eligible_for_teaching
+            ):
+                raise ValueError(
+                    "Only active faculty profiles can be marked eligible for teaching."
+                )
+            self.is_eligible_for_teaching = False
+        return self
 
 
 # ---------------------------------------------------------------------------

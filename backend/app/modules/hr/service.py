@@ -21,6 +21,7 @@ from app.modules.access.models import (
     Role,
 )
 from app.modules.auth.models import User
+from app.modules.hr.eligibility import acquire_hr_roster_advisory_lock
 from app.modules.hr.models import (
     Employee,
     EmployeeEmploymentHistory,
@@ -108,10 +109,25 @@ def _raise_hr_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             title="Faculty Profile Already Exists",
             detail="This employee already has a faculty profile.",
         ) from exc
+    if "HR_INVALID_STATUS_TRANSITION" in msg:
+        raise CampusOSError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="HR_INVALID_STATUS_TRANSITION",
+            title="Invalid Employment Status Transition",
+            detail=fallback_detail,
+        ) from exc
     if (
         "HR_MEMBERSHIP_USER_MISMATCH" in msg
         or "HR_FACULTY_REQUIRES_FACULTY_EMPLOYEE" in msg
         or "HR_FACULTY_PARENT_NOT_ACTIVE" in msg
+        or "HR_FACULTY_TEACHING_INELIGIBLE" in msg
+        or "HR_STATUS_AUDIT_REQUIRED" in msg
+        or constraint
+        in {
+            "ck_employees_dates",
+            "ck_employees_end_date_lifecycle",
+            "ck_fac_prof_teaching_requires_active",
+        }
     ):
         raise CampusOSError(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -621,6 +637,10 @@ class HrService:
             department_id=payload.department_id,
         )
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            if payload.user_id is not None or payload.faculty_profile is not None:
+                await acquire_hr_roster_advisory_lock(
+                    db, tenant_id=tenant_ctx.tenant_id, exclusive=True
+                )
             dept = await self._validate_department(
                 db, tenant_id=tenant_ctx.tenant_id, department_id=payload.department_id
             )
@@ -1018,20 +1038,54 @@ class HrService:
 
             if fp is not None:
                 prev_fp_status = fp.faculty_status
+                prev_fp_eligible = fp.is_eligible_for_teaching
                 if target_status in ("suspended", "terminated"):
-                    fp.faculty_status = "inactive"
-                    fp.is_eligible_for_teaching = False
-                    fp.updated_by_user_id = identity.user_id
-                elif target_status == "on_leave" and fp.faculty_status == "active":
-                    fp.faculty_status = "on_leave"
-                    fp.is_eligible_for_teaching = False
-                    fp.updated_by_user_id = identity.user_id
-                elif target_status == "active" and fp.faculty_status in ("on_leave", "inactive"):
-                    fp.faculty_status = "active"
-                    fp.is_eligible_for_teaching = True
-                    fp.updated_by_user_id = identity.user_id
+                    next_fp_status = "retired" if fp.faculty_status == "retired" else "inactive"
+                    if fp.faculty_status != next_fp_status or fp.is_eligible_for_teaching:
+                        fp.faculty_status = next_fp_status
+                        fp.is_eligible_for_teaching = False
+                        fp.updated_by_user_id = identity.user_id
+                elif target_status == "on_leave":
+                    if fp.faculty_status == "active" or fp.is_eligible_for_teaching:
+                        if fp.faculty_status == "active":
+                            fp.faculty_status = "on_leave"
+                        fp.is_eligible_for_teaching = False
+                        fp.updated_by_user_id = identity.user_id
+                elif target_status == "active" and old_status in ("on_leave", "suspended"):
+                    # Only restore automatic leave/suspension sync if that sync was the latest
+                    # faculty profile change and the profile was previously active. Intentionally
+                    # inactive/retired profiles and manually disabled teaching eligibility are never
+                    # silently re-enabled.
+                    latest_ev = (
+                        await db.execute(
+                            select(HrAuditEvent)
+                            .where(
+                                HrAuditEvent.tenant_id == tenant_ctx.tenant_id,
+                                HrAuditEvent.entity_type == "faculty_profile",
+                                HrAuditEvent.entity_id == fp.id,
+                            )
+                            .order_by(HrAuditEvent.created_at.desc(), HrAuditEvent.id.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    expected_synced_state = "on_leave" if old_status == "on_leave" else "inactive"
+                    if (
+                        latest_ev is not None
+                        and latest_ev.action == "faculty_status_synced"
+                        and isinstance(latest_ev.previous_value_json, dict)
+                        and latest_ev.previous_value_json.get("faculty_status") == "active"
+                        and fp.faculty_status == expected_synced_state
+                    ):
+                        fp.faculty_status = "active"
+                        fp.is_eligible_for_teaching = bool(
+                            latest_ev.previous_value_json.get("is_eligible_for_teaching", False)
+                        )
+                        fp.updated_by_user_id = identity.user_id
 
-                if fp.faculty_status != prev_fp_status:
+                if (
+                    fp.faculty_status != prev_fp_status
+                    or fp.is_eligible_for_teaching != prev_fp_eligible
+                ):
                     _add_hr_audit(
                         db,
                         tenant_id=tenant_ctx.tenant_id,
@@ -1039,8 +1093,14 @@ class HrService:
                         entity_type="faculty_profile",
                         entity_id=fp.id,
                         action="faculty_status_synced",
-                        previous_value={"faculty_status": prev_fp_status},
-                        new_value={"faculty_status": fp.faculty_status},
+                        previous_value={
+                            "faculty_status": prev_fp_status,
+                            "is_eligible_for_teaching": prev_fp_eligible,
+                        },
+                        new_value={
+                            "faculty_status": fp.faculty_status,
+                            "is_eligible_for_teaching": fp.is_eligible_for_teaching,
+                        },
                         reason=payload.reason,
                     )
 
@@ -1100,6 +1160,8 @@ class HrService:
                 )
 
             await db.refresh(emp)
+            if fp is not None:
+                await db.refresh(fp)
             return await self._build_employee_detail(db, emp)
 
     async def transfer_department(
@@ -1221,6 +1283,8 @@ class HrService:
                 _raise_hr_conflict(exc, fallback_detail="Could not transfer department.")
 
             await db.refresh(emp)
+            if fp is not None:
+                await db.refresh(fp)
             return await self._build_employee_detail(db, emp)
 
     async def get_employee_history(
@@ -1386,6 +1450,9 @@ class HrService:
         payload: FacultyProfileCreateRequest,
     ) -> FacultyProfileItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            await acquire_hr_roster_advisory_lock(
+                db, tenant_id=tenant_ctx.tenant_id, exclusive=True
+            )
             emp = (
                 await db.execute(
                     select(Employee)
@@ -1420,18 +1487,16 @@ class HrService:
                         "A faculty profile can only be created for an employee with type 'faculty'."
                     ),
                 )
-            if payload.faculty_status == "active" and emp.employment_status in (
-                "draft",
-                "suspended",
-                "terminated",
-            ):
+            if (
+                payload.faculty_status == "active" or payload.is_eligible_for_teaching
+            ) and emp.employment_status != "active":
                 raise CampusOSError(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     code="HR_FACULTY_PARENT_NOT_ACTIVE",
                     title="Inactive Employee Status",
                     detail=(
                         f"Employee status is '{emp.employment_status}'; cannot activate faculty "
-                        "profile."
+                        "profile or teaching eligibility."
                     ),
                 )
 
@@ -1465,6 +1530,7 @@ class HrService:
                         "employee_number": emp.employee_number,
                         "academic_rank": fp.academic_rank,
                         "faculty_status": fp.faculty_status,
+                        "is_eligible_for_teaching": fp.is_eligible_for_teaching,
                     },
                 )
                 await db.flush()
@@ -1482,6 +1548,41 @@ class HrService:
         payload: FacultyProfileUpdateRequest,
     ) -> FacultyProfileItem:
         async with self._db_manager.tenant_session(tenant_ctx) as db:
+            fp_meta = (
+                await db.execute(
+                    select(FacultyProfile.employee_id, FacultyProfile.department_id).where(
+                        FacultyProfile.tenant_id == tenant_ctx.tenant_id,
+                        FacultyProfile.id == profile_id,
+                    )
+                )
+            ).one_or_none()
+            if fp_meta is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="HR_FACULTY_PROFILE_NOT_FOUND",
+                    title="Faculty Profile Not Found",
+                    detail="Faculty profile was not found in this institution.",
+                )
+            emp_id_meta, dept_id_meta = fp_meta
+            await self._require_scope(
+                identity=identity,
+                tenant_id=tenant_ctx.tenant_id,
+                permission="hr.faculty.manage",
+                department_id=dept_id_meta,
+                resource_type="faculty_profile",
+                resource_id=profile_id,
+            )
+            # Canonical lock order: employees (FOR SHARE) -> faculty_profiles (FOR UPDATE)
+            emp = (
+                await db.execute(
+                    select(Employee)
+                    .where(
+                        Employee.tenant_id == tenant_ctx.tenant_id,
+                        Employee.id == emp_id_meta,
+                    )
+                    .with_for_update(read=True)
+                )
+            ).scalar_one()
             fp = (
                 await db.execute(
                     select(FacultyProfile)
@@ -1491,46 +1592,53 @@ class HrService:
                     )
                     .with_for_update()
                 )
-            ).scalar_one_or_none()
-            if fp is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="HR_FACULTY_PROFILE_NOT_FOUND",
-                    title="Faculty Profile Not Found",
-                    detail="Faculty profile was not found in this institution.",
-                )
-            await self._require_scope(
-                identity=identity,
-                tenant_id=tenant_ctx.tenant_id,
-                permission="hr.faculty.manage",
-                department_id=fp.department_id,
-                resource_type="faculty_profile",
-                resource_id=fp.id,
-            )
-            emp = (
-                await db.execute(
-                    select(Employee).where(
-                        Employee.tenant_id == tenant_ctx.tenant_id,
-                        Employee.id == fp.employee_id,
-                    )
-                )
             ).scalar_one()
-            if payload.faculty_status == "active" and emp.employment_status in (
-                "draft",
-                "suspended",
-                "terminated",
+            if fp.department_id != dept_id_meta:
+                await self._require_scope(
+                    identity=identity,
+                    tenant_id=tenant_ctx.tenant_id,
+                    permission="hr.faculty.manage",
+                    department_id=fp.department_id,
+                    resource_type="faculty_profile",
+                    resource_id=fp.id,
+                )
+
+            fields = payload.model_fields_set
+            target_fac_status = (
+                payload.faculty_status
+                if "faculty_status" in fields and payload.faculty_status is not None
+                else fp.faculty_status
+            )
+            if (
+                "is_eligible_for_teaching" in fields
+                and payload.is_eligible_for_teaching is not None
             ):
+                target_eligible = payload.is_eligible_for_teaching
+            elif "faculty_status" in fields and target_fac_status != "active":
+                target_eligible = False
+            else:
+                target_eligible = fp.is_eligible_for_teaching
+
+            if (
+                target_fac_status == "active" or target_eligible
+            ) and emp.employment_status != "active":
                 raise CampusOSError(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     code="HR_FACULTY_PARENT_NOT_ACTIVE",
                     title="Inactive Employee Status",
                     detail=(
                         f"Employee status is '{emp.employment_status}'; cannot activate faculty "
-                        "profile."
+                        "profile or teaching eligibility."
                     ),
                 )
+            if target_eligible and target_fac_status != "active":
+                raise CampusOSError(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    code="HR_FACULTY_TEACHING_INELIGIBLE",
+                    title="Invalid Teaching Eligibility",
+                    detail="Teaching eligibility requires faculty_status to be 'active'.",
+                )
 
-            fields = payload.model_fields_set
             prev_vals: dict[str, object] = {}
             new_vals: dict[str, object] = {}
             for attr in (
@@ -1563,6 +1671,16 @@ class HrService:
                     prev_vals[attr] = old_val.isoformat() if isinstance(old_val, date) else old_val
                     new_vals[attr] = val.isoformat() if isinstance(val, date) else val
                     setattr(fp, attr, val)
+
+            if (
+                "faculty_status" in fields
+                and "is_eligible_for_teaching" not in fields
+                and fp.faculty_status != "active"
+                and fp.is_eligible_for_teaching
+            ):
+                prev_vals["is_eligible_for_teaching"] = fp.is_eligible_for_teaching
+                new_vals["is_eligible_for_teaching"] = False
+                fp.is_eligible_for_teaching = False
 
             fp.updated_by_user_id = identity.user_id
             try:

@@ -14,6 +14,7 @@ from app.modules.access.evaluator import (
 from app.modules.hr.schemas import (
     EmployeeCreateRequest,
     EmployeeStatusTransitionRequest,
+    FacultyProfileCreateRequest,
     FacultyProfileInlineInput,
 )
 
@@ -173,3 +174,14 @@ def test_hr_schema_validation_rules() -> None:
     # Status transition reason rejects blank/short values
     with pytest.raises(ValidationError):
         EmployeeStatusTransitionRequest(target_status="terminated", reason="   no  ")
+
+    # Non-active faculty profile cannot claim teaching eligibility
+    with pytest.raises(ValidationError):
+        FacultyProfileInlineInput(faculty_status="inactive", is_eligible_for_teaching=True)
+    with pytest.raises(ValidationError):
+        FacultyProfileCreateRequest(
+            employee_id=uuid4(), faculty_status="on_leave", is_eligible_for_teaching=True
+        )
+    # Inactive faculty profile without explicit flag safely defaults eligibility to False
+    inactive_inline = FacultyProfileInlineInput(faculty_status="inactive")
+    assert inactive_inline.is_eligible_for_teaching is False

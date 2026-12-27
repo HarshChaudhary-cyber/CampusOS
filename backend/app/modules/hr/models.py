@@ -98,6 +98,11 @@ class Employee(Base, TimestampMixin):
             name="ck_employees_dates",
         ),
         CheckConstraint(
+            "(employment_status = 'terminated' AND employment_end_date IS NOT NULL) "
+            "OR (employment_status <> 'terminated' AND employment_end_date IS NULL)",
+            name="ck_employees_end_date_lifecycle",
+        ),
+        CheckConstraint(
             "work_email IS NULL OR work_email = lower(btrim(work_email))",
             name="ck_employees_email_norm",
         ),
@@ -198,6 +203,10 @@ class FacultyProfile(Base, TimestampMixin):
             "faculty_status IN ('active', 'on_leave', 'inactive', 'retired')",
             name="ck_fac_prof_status",
         ),
+        CheckConstraint(
+            "NOT is_eligible_for_teaching OR faculty_status = 'active'",
+            name="ck_fac_prof_teaching_requires_active",
+        ),
         Index("ix_faculty_profiles_tenant_dept", "tenant_id", "department_id"),
         Index("ix_faculty_profiles_tenant_status", "tenant_id", "faculty_status"),
     )
@@ -262,6 +271,12 @@ class EmployeeEmploymentHistory(Base):
             "employee_id",
             "created_at",
         ),
+        Index(
+            "ix_hr_hist_tenant_emp_txid",
+            "tenant_id",
+            "employee_id",
+            "created_txid",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -280,6 +295,11 @@ class EmployeeEmploymentHistory(Base):
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    created_txid: Mapped[int | None] = mapped_column(
+        _PgXid8(),
+        nullable=True,
+        server_default=text("pg_current_xact_id()"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -300,6 +320,13 @@ class HrAuditEvent(Base):
             name="ck_hr_audit_entity_type",
         ),
         Index("ix_hr_audit_tenant_entity", "tenant_id", "entity_type", "entity_id", "created_at"),
+        Index(
+            "ix_hr_audit_tenant_entity_txid",
+            "tenant_id",
+            "entity_type",
+            "entity_id",
+            "created_txid",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

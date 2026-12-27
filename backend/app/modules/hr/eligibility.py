@@ -3,13 +3,43 @@
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import exists, select
+from sqlalchemy import exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import CampusOSError
 from app.modules.access.models import InstitutionalMembership, MembershipRoleAssignment, Role
 from app.modules.auth.models import User
 from app.modules.hr.models import Employee, FacultyProfile
+
+# Canonical advisory lock namespace for per-tenant HR roster creation vs legacy fallback
+_HR_ROSTER_LOCK_NAMESPACE = 0x4852524F  # 'HRRO' in signed int32 range
+
+
+async def acquire_hr_roster_advisory_lock(
+    db: AsyncSession,
+    *,
+    tenant_id: UUID,
+    exclusive: bool,
+) -> None:
+    """
+    Acquire a transaction-local PostgreSQL advisory lock scoped to `tenant_id`.
+
+    Lock hierarchy (strict DAG):
+      [Academic / Exam parent locks] -> pg_advisory_xact_lock[_shared](HRRO, tenant_id)
+        -> employees -> faculty_profiles
+
+    - HR onboarding (`create_employee` with user/faculty, `create_faculty_profile`) acquires the
+      EXCLUSIVE lock so the tenant's transition from legacy compatibility mode
+      (0 `faculty_profiles`) to an active HR roster serializes cleanly.
+    - Academic faculty assignment checks acquire the SHARED lock only when no `Employee` row
+      initially exists for `(tenant_id, faculty_user_id)`, then re-check `employees` and
+      `faculty_profiles` so an in-flight first HR profile/employee creation cannot be bypassed.
+    """
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await db.execute(
+        text(f"SELECT {fn}(:ns, hashtext(CAST(:tid AS text)))"),
+        {"ns": _HR_ROSTER_LOCK_NAMESPACE, "tid": str(tenant_id)},
+    )
 
 
 async def validate_eligible_faculty_user(
@@ -21,19 +51,17 @@ async def validate_eligible_faculty_user(
     course_id: UUID | None = None,
 ) -> User:
     """
-    Verify that `faculty_user_id` is genuinely authorized to act as institutional faculty:
-      1. Active `User` account + active `InstitutionalMembership` in this tenant.
-      2. Explicit unrevoked `Role.key == 'faculty'` role assignment (never treating arbitrary
-         membership such as student or registrar as faculty proof), matching department/course
-         scope when applicable.
-      3. HR integration:
+    Verify that `faculty_user_id` is genuinely authorized to act as institutional faculty
+    and hold PostgreSQL row-share (`FOR SHARE`) locks until the transaction commits:
+      1. Active `User` + active `InstitutionalMembership` (`FOR SHARE`) in this tenant.
+      2. Explicit unrevoked `Role.key == 'faculty'` assignment matching dept/course scope.
+      3. HR integration (locked `FOR SHARE` on `employees` -> `faculty_profiles`):
          - If an HR `Employee` record exists for `(tenant_id, faculty_user_id)`, it MUST be
            `employee_type = 'faculty'`, `employment_status = 'active'`, and have an active
            `FacultyProfile` (`faculty_status = 'active'` and `is_eligible_for_teaching = True`).
-         - If the tenant already maintains `faculty_profiles` in HR, users without an active HR
-           faculty record are rejected fail-closed (`HR_FACULTY_PROFILE_REQUIRED`).
-         - Tenants that have zero HR `faculty_profiles` preserve backward compatibility for
-           legacy test fixtures while still enforcing `Role.key == 'faculty'`.
+         - If `Employee` is absent initially, acquire shared tenant HR roster advisory lock and
+           re-check both `employees` (`FOR SHARE`) and `EXISTS(faculty_profiles)` so concurrent
+           creation of the tenant's first HR roster or user employee record cannot race.
     """
     row = (
         await db.execute(
@@ -48,6 +76,7 @@ async def validate_eligible_faculty_user(
                 InstitutionalMembership.status == "active",
                 User.status == "active",
             )
+            .with_for_update(read=True, of=InstitutionalMembership)
         )
     ).one_or_none()
     if row is None:
@@ -105,12 +134,28 @@ async def validate_eligible_faculty_user(
 
     emp = (
         await db.execute(
-            select(Employee).where(
+            select(Employee)
+            .where(
                 Employee.tenant_id == tenant_id,
                 Employee.user_id == faculty_user_id,
             )
+            .with_for_update(read=True)
         )
     ).scalar_one_or_none()
+    if emp is None:
+        # Serialize against concurrent first HR roster / employee creation in this tenant.
+        await acquire_hr_roster_advisory_lock(db, tenant_id=tenant_id, exclusive=False)
+        emp = (
+            await db.execute(
+                select(Employee)
+                .where(
+                    Employee.tenant_id == tenant_id,
+                    Employee.user_id == faculty_user_id,
+                )
+                .with_for_update(read=True)
+            )
+        ).scalar_one_or_none()
+
     if emp is not None:
         if emp.employee_type != "faculty":
             raise CampusOSError(
@@ -134,10 +179,12 @@ async def validate_eligible_faculty_user(
             )
         fp = (
             await db.execute(
-                select(FacultyProfile).where(
+                select(FacultyProfile)
+                .where(
                     FacultyProfile.tenant_id == tenant_id,
                     FacultyProfile.employee_id == emp.id,
                 )
+                .with_for_update(read=True)
             )
         ).scalar_one_or_none()
         if fp is None or fp.faculty_status != "active" or not fp.is_eligible_for_teaching:
