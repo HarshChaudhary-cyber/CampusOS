@@ -1027,6 +1027,8 @@ class StudentServicesService:
                         "category_code": cat.code,
                         "priority": req.priority,
                         "status": req.status,
+                        "status_reason": req.status_reason,
+                        "public_status_reason": req.public_status_reason,
                     },
                 )
                 await db.flush()
@@ -1151,6 +1153,8 @@ class StudentServicesService:
                 )
                 if req.status == "waiting_for_student":
                     prev_status = req.status
+                    prev_status_reason = req.status_reason
+                    prev_public_status_reason = req.public_status_reason
                     reply_reason = "Student provided requested follow-up response"
                     req.status = "in_progress"
                     req.status_reason = reply_reason
@@ -1174,8 +1178,18 @@ class StudentServicesService:
                         entity_id=req.id,
                         actor_user_id=identity.user_id,
                         action="request_student_replied",
-                        previous_value={"status": prev_status},
-                        new_value={"status": "in_progress"},
+                        previous_value={
+                            "status": prev_status,
+                            "priority": req.priority,
+                            "status_reason": prev_status_reason,
+                            "public_status_reason": prev_public_status_reason,
+                        },
+                        new_value={
+                            "status": "in_progress",
+                            "priority": req.priority,
+                            "status_reason": reply_reason,
+                            "public_status_reason": reply_reason,
+                        },
                         reason=reply_reason,
                     )
                 else:
@@ -1229,6 +1243,8 @@ class StudentServicesService:
                     detail=f"Requests in '{req.status}' status cannot be withdrawn.",
                 )
             prev_status = req.status
+            prev_status_reason = req.status_reason
+            prev_public_status_reason = req.public_status_reason
             reason = payload.reason or "Withdrawn by student"
             now = datetime.now(UTC)
             req.status = "withdrawn"
@@ -1255,8 +1271,18 @@ class StudentServicesService:
                     entity_id=req.id,
                     actor_user_id=identity.user_id,
                     action="request_withdrawn",
-                    previous_value={"status": prev_status},
-                    new_value={"status": "withdrawn"},
+                    previous_value={
+                        "status": prev_status,
+                        "priority": req.priority,
+                        "status_reason": prev_status_reason,
+                        "public_status_reason": prev_public_status_reason,
+                    },
+                    new_value={
+                        "status": "withdrawn",
+                        "priority": req.priority,
+                        "status_reason": reason,
+                        "public_status_reason": reason,
+                    },
                     reason=reason,
                 )
                 await db.flush()
@@ -1316,6 +1342,8 @@ class StudentServicesService:
                         f"Resolved requests can only be reopened within {_REOPEN_WINDOW_DAYS} days."
                     ),
                 )
+            prev_status_reason = req.status_reason
+            prev_public_status_reason = req.public_status_reason
             req.status = "in_progress"
             req.reopen_count += 1
             req.last_reopened_at = now
@@ -1341,8 +1369,20 @@ class StudentServicesService:
                     entity_id=req.id,
                     actor_user_id=identity.user_id,
                     action="request_reopened_by_student",
-                    previous_value={"status": "resolved", "reopen_count": req.reopen_count - 1},
-                    new_value={"status": "in_progress", "reopen_count": req.reopen_count},
+                    previous_value={
+                        "status": "resolved",
+                        "priority": req.priority,
+                        "status_reason": prev_status_reason,
+                        "public_status_reason": prev_public_status_reason,
+                        "reopen_count": req.reopen_count - 1,
+                    },
+                    new_value={
+                        "status": "in_progress",
+                        "priority": req.priority,
+                        "status_reason": payload.reason,
+                        "public_status_reason": payload.reason,
+                        "reopen_count": req.reopen_count,
+                    },
                     reason=payload.reason,
                 )
                 await db.flush()
@@ -1766,6 +1806,8 @@ class StudentServicesService:
             now = datetime.now(UTC)
             prev_status = req.status
             prev_priority = req.priority
+            prev_status_reason = req.status_reason
+            prev_public_status_reason = req.public_status_reason
             effective_staff_reason = (
                 payload.reason
                 or payload.student_visible_reason
@@ -1805,8 +1847,18 @@ class StudentServicesService:
                     entity_id=req.id,
                     actor_user_id=identity.user_id,
                     action=f"request_{payload.target_status}",
-                    previous_value={"status": prev_status, "priority": prev_priority},
-                    new_value={"status": payload.target_status, "priority": req.priority},
+                    previous_value={
+                        "status": prev_status,
+                        "priority": prev_priority,
+                        "status_reason": prev_status_reason,
+                        "public_status_reason": prev_public_status_reason,
+                    },
+                    new_value={
+                        "status": payload.target_status,
+                        "priority": req.priority,
+                        "status_reason": req.status_reason,
+                        "public_status_reason": req.public_status_reason,
+                    },
                     reason=effective_staff_reason,
                 )
                 await db.flush()
