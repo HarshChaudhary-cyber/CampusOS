@@ -214,6 +214,7 @@ export async function transitionServiceRequest(
     priority?: ServiceRequestPriority;
     resolution_summary?: string | null;
     reason?: string | null;
+    student_visible_reason?: string | null;
   }
 ): Promise<ServiceRequestItem> {
   return apiRequest<ServiceRequestItem>(`/student-services/requests/${requestId}/transition`, {

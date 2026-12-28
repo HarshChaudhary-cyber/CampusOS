@@ -507,5 +507,22 @@ describe("StudentServicesApp UI unit tests", () => {
     await waitFor(() => {
       expect(screen.getByText(/Created category Hostel Help \(HOSTEL\)/i)).toBeInTheDocument();
     });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Support Queue$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByLabelText("Student-Visible Explanation (Optional)")
+      ).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText("Student-Visible Explanation (Optional)"), {
+      target: { value: "Ready for collection at window 3." },
+    });
+    fireEvent.change(screen.getByLabelText("Transition Reason"), {
+      target: { value: "Internal staff escalation verification" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Apply Status$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/SSR-2026-000001 transitioned to triaged/i)).toBeInTheDocument();
+    });
   });
 });

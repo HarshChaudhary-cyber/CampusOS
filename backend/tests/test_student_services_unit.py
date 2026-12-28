@@ -255,6 +255,14 @@ def test_student_services_dto_validation_and_priority_caps() -> None:
     with pytest.raises(ValidationError):
         RequestTransitionRequest(target_status="submitted")  # type: ignore[arg-type]
 
+    tr = RequestTransitionRequest(
+        target_status="waiting_for_student",
+        reason="  Internal escalation check  ",
+        student_visible_reason="  Please upload latest transcript.  ",
+    )
+    assert tr.reason == "Internal escalation check"
+    assert tr.student_visible_reason == "Please upload latest transcript."
+
     summary = StudentServicesSummaryResponse(
         total_requests=0,
         submitted_count=0,
@@ -301,6 +309,13 @@ def test_staff_transition_matrix_and_conflict_translation() -> None:
         "STUDENT_SERVICE_CATEGORY_INACTIVE",
         "STUDENT_SERVICE_INVALID_TRANSITION",
         "STUDENT_SERVICE_INTERNAL_NOTE_FORBIDDEN",
+        "STUDENT_SERVICE_ACTOR_REQUIRED",
+        "STUDENT_SERVICE_ACTOR_MISMATCH",
+        "STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP",
+        "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED",
+        "STUDENT_SERVICE_INVALID_STUDENT_TRANSITION",
+        "STUDENT_SERVICE_PRIORITY_FORBIDDEN",
+        "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED",
     ):
         err = DBAPIError("UPDATE ...", {}, _FakeOrig(f"{marker}: detail"))
         with pytest.raises(CampusOSError) as m_err:

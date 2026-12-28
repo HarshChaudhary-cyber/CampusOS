@@ -174,6 +174,7 @@ class StudentServiceRequest(Base, TimestampMixin):
     withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     reopen_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_reopened_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -198,9 +199,7 @@ class StudentServiceMessage(Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint("sender_role IN ('student', 'staff', 'system')", name="ck_ssvc_msg_sender"),
-        CheckConstraint(
-            "visibility IN ('public', 'internal_note')", name="ck_ssvc_msg_visibility"
-        ),
+        CheckConstraint("visibility IN ('public', 'internal_note')", name="ck_ssvc_msg_visibility"),
         CheckConstraint(
             "NOT (sender_role = 'student' AND visibility = 'internal_note')",
             name="ck_ssvc_msg_no_student_internal",
@@ -305,6 +304,7 @@ class StudentServiceStatusHistory(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -141,6 +141,13 @@ def raise_service_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn
         "STUDENT_SERVICE_HISTORY_REQUIRED",
         "STUDENT_SERVICE_AUDIT_REQUIRED",
         "STUDENT_SERVICE_ASSIGNMENT_LOG_REQUIRED",
+        "STUDENT_SERVICE_ACTOR_REQUIRED",
+        "STUDENT_SERVICE_ACTOR_MISMATCH",
+        "STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP",
+        "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED",
+        "STUDENT_SERVICE_INVALID_STUDENT_TRANSITION",
+        "STUDENT_SERVICE_PRIORITY_FORBIDDEN",
+        "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED",
     ):
         if marker in msg:
             detail = msg.split(f"{marker}:", 1)[-1].strip() if f"{marker}:" in msg else msg
@@ -236,9 +243,7 @@ class StudentServicesService:
         if scope.institution_wide:
             return stmt
         if scope.department_ids:
-            return stmt.where(
-                StudentServiceRequest.department_id.in_(list(scope.department_ids))
-            )
+            return stmt.where(StudentServiceRequest.department_id.in_(list(scope.department_ids)))
         return stmt.where(or_(False))
 
     async def _allocate_request_number(self, db: AsyncSession, *, tenant_id: UUID) -> str:
@@ -315,6 +320,7 @@ class StudentServicesService:
         to_status: str,
         actor_user_id: UUID | None,
         reason: str | None,
+        public_reason: str | None = None,
     ) -> None:
         db.add(
             StudentServiceStatusHistory(
@@ -324,6 +330,7 @@ class StudentServicesService:
                 to_status=to_status,
                 actor_user_id=actor_user_id,
                 reason=reason,
+                public_reason=public_reason,
             )
         )
 
@@ -453,7 +460,10 @@ class StudentServicesService:
             closed_at=req.closed_at,
             withdrawn_at=req.withdrawn_at,
             cancelled_at=req.cancelled_at,
-            status_reason=req.status_reason,
+            status_reason=(
+                req.status_reason if include_staff_assignee_identity else req.public_status_reason
+            ),
+            public_status_reason=req.public_status_reason,
             reopen_count=req.reopen_count,
             last_reopened_at=req.last_reopened_at,
             can_student_reply=req.status in _ACTIVE_STATUSES,
@@ -583,7 +593,8 @@ class StudentServicesService:
                         )
                         else "Student Support Team"
                     ),
-                    reason=h.reason,
+                    reason=(h.reason if include_staff_assignee_identity else h.public_reason),
+                    public_reason=h.public_reason,
                     created_at=h.created_at,
                 )
                 for h, uname in hist_rows
@@ -644,20 +655,34 @@ class StudentServicesService:
                 await self._require_perm(
                     identity=identity, permission="student_service.category.view"
                 )
-            rows = (
-                (
-                    await db.execute(
-                        select(Department)
-                        .where(
-                            Department.tenant_id == tenant_context.tenant_id,
-                            Department.status == "active",
-                        )
-                        .order_by(Department.code.asc())
-                    )
-                )
-                .scalars()
-                .all()
+
+            inst_wide = False
+            allowed_depts: set[UUID] = set()
+            for perm in (
+                "student_service.category.manage",
+                "student_service.request.assign",
+                "student_service.request.view",
+            ):
+                sc = resolve_institutional_scope_filter(identity=identity, permission=perm)
+                if not sc.has_access:
+                    continue
+                if sc.institution_wide:
+                    inst_wide = True
+                    break
+                allowed_depts.update(sc.department_ids)
+
+            if not inst_wide and not allowed_depts:
+                # Student / Faculty catalog-only callers should not enumerate all departments.
+                return []
+
+            stmt = select(Department).where(
+                Department.tenant_id == tenant_context.tenant_id,
+                Department.status == "active",
             )
+            if not inst_wide:
+                stmt = stmt.where(Department.id.in_(list(allowed_depts)))
+
+            rows = (await db.execute(stmt.order_by(Department.code.asc()))).scalars().all()
             return [DepartmentOptionItem(id=d.id, code=d.code, name=d.name) for d in rows]
 
     async def list_categories(
@@ -670,9 +695,7 @@ class StudentServicesService:
         offset: int = 0,
     ) -> CategoryListResponse:
         async with self._db_manager.tenant_session(tenant_context) as db:
-            await self._require_perm(
-                identity=identity, permission="student_service.category.view"
-            )
+            await self._require_perm(identity=identity, permission="student_service.category.view")
             is_cat_mgr = self._has_perm(identity, "student_service.category.manage")
             scope = self._resolve_scope_or_403(identity, "student_service.category.view")
 
@@ -990,6 +1013,7 @@ class StudentServicesService:
                     to_status="submitted",
                     actor_user_id=identity.user_id,
                     reason="Submitted by student",
+                    public_reason="Submitted by student",
                 )
                 self._add_audit(
                     db,
@@ -1112,9 +1136,7 @@ class StudentServicesService:
                     status_code=status.HTTP_409_CONFLICT,
                     code="STUDENT_SERVICE_REQUEST_CLOSED",
                     title="Replies disabled",
-                    detail=(
-                        f"Follow-up messages are not allowed while request is '{req.status}'."
-                    ),
+                    detail=(f"Follow-up messages are not allowed while request is '{req.status}'."),
                 )
             try:
                 db.add(
@@ -1129,7 +1151,10 @@ class StudentServicesService:
                 )
                 if req.status == "waiting_for_student":
                     prev_status = req.status
+                    reply_reason = "Student provided requested follow-up response"
                     req.status = "in_progress"
+                    req.status_reason = reply_reason
+                    req.public_status_reason = reply_reason
                     req.updated_by_user_id = identity.user_id
                     await db.flush()
                     self._add_status_history(
@@ -1139,7 +1164,8 @@ class StudentServicesService:
                         from_status=prev_status,
                         to_status="in_progress",
                         actor_user_id=identity.user_id,
-                        reason="Student provided requested follow-up response",
+                        reason=reply_reason,
+                        public_reason=reply_reason,
                     )
                     self._add_audit(
                         db,
@@ -1150,6 +1176,7 @@ class StudentServicesService:
                         action="request_student_replied",
                         previous_value={"status": prev_status},
                         new_value={"status": "in_progress"},
+                        reason=reply_reason,
                     )
                 else:
                     self._add_audit(
@@ -1207,6 +1234,7 @@ class StudentServicesService:
             req.status = "withdrawn"
             req.withdrawn_at = now
             req.status_reason = reason
+            req.public_status_reason = reason
             req.updated_by_user_id = identity.user_id
             try:
                 await db.flush()
@@ -1218,6 +1246,7 @@ class StudentServicesService:
                     to_status="withdrawn",
                     actor_user_id=identity.user_id,
                     reason=reason,
+                    public_reason=reason,
                 )
                 self._add_audit(
                     db,
@@ -1291,6 +1320,7 @@ class StudentServicesService:
             req.reopen_count += 1
             req.last_reopened_at = now
             req.status_reason = payload.reason
+            req.public_status_reason = payload.reason
             req.updated_by_user_id = identity.user_id
             try:
                 await db.flush()
@@ -1302,6 +1332,7 @@ class StudentServicesService:
                     to_status="in_progress",
                     actor_user_id=identity.user_id,
                     reason=payload.reason,
+                    public_reason=payload.reason,
                 )
                 self._add_audit(
                     db,
@@ -1459,6 +1490,24 @@ class StudentServicesService:
             )
             scope = self._resolve_scope_or_403(identity, "student_service.request.assign")
             now = datetime.now(UTC)
+            scope_cond = (
+                and_(
+                    MembershipRoleAssignment.scope_type == PermissionScope.INSTITUTION,
+                    MembershipRoleAssignment.scope_id.is_(None),
+                )
+                if department_id is None
+                else or_(
+                    and_(
+                        MembershipRoleAssignment.scope_type == PermissionScope.INSTITUTION,
+                        MembershipRoleAssignment.scope_id.is_(None),
+                    ),
+                    and_(
+                        MembershipRoleAssignment.scope_type == PermissionScope.DEPARTMENT,
+                        MembershipRoleAssignment.scope_id == department_id,
+                    ),
+                )
+            )
+            _ = scope
             rows = (
                 await db.execute(
                     select(
@@ -1497,29 +1546,7 @@ class StudentServicesService:
                         Permission.code.in_(
                             ("student_service.request.manage", "student_service.request.respond")
                         ),
-                        or_(
-                            and_(
-                                MembershipRoleAssignment.scope_type == PermissionScope.INSTITUTION,
-                                MembershipRoleAssignment.scope_id.is_(None),
-                            ),
-                            (
-                                and_(
-                                    MembershipRoleAssignment.scope_type
-                                    == PermissionScope.DEPARTMENT,
-                                    MembershipRoleAssignment.scope_id == department_id,
-                                )
-                                if department_id is not None
-                                else and_(
-                                    MembershipRoleAssignment.scope_type
-                                    == PermissionScope.DEPARTMENT,
-                                    MembershipRoleAssignment.scope_id.in_(
-                                        list(scope.department_ids)
-                                    )
-                                    if not scope.institution_wide and scope.department_ids
-                                    else True,
-                                )
-                            ),
-                        ),
+                        scope_cond,
                     )
                     .order_by(User.full_name.asc())
                 )
@@ -1674,9 +1701,7 @@ class StudentServicesService:
                 )
                 await db.flush()
                 await db.refresh(req)
-                return await self._build_request_item(
-                    db, req, include_staff_assignee_identity=True
-                )
+                return await self._build_request_item(db, req, include_staff_assignee_identity=True)
             except DBAPIError as exc:
                 raise_service_conflict(exc, fallback_detail="Unable to assign service request.")
 
@@ -1716,8 +1741,19 @@ class StudentServicesService:
                     )
                 req.resolution_summary = res_txt.strip()
 
+            if payload.target_status == "cancelled":
+                c_reason = payload.reason or payload.student_visible_reason
+                if not c_reason or len(c_reason.strip()) < 3:
+                    raise CampusOSError(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        code="STUDENT_SERVICE_CANCELLATION_REASON_REQUIRED",
+                        title="Cancellation reason required",
+                        detail="Cancelling a request requires a reason (>= 3 chars).",
+                    )
+
             if payload.target_status == "in_progress" and req.status == "resolved":
-                if not payload.reason or len(payload.reason.strip()) < 3:
+                r_reason = payload.reason or payload.student_visible_reason
+                if not r_reason or len(r_reason.strip()) < 3:
                     raise CampusOSError(
                         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         code="STUDENT_SERVICE_REOPEN_REASON_REQUIRED",
@@ -1729,11 +1765,17 @@ class StudentServicesService:
 
             now = datetime.now(UTC)
             prev_status = req.status
+            prev_priority = req.priority
+            effective_staff_reason = (
+                payload.reason
+                or payload.student_visible_reason
+                or (payload.resolution_summary if payload.target_status == "resolved" else None)
+            )
             req.status = payload.target_status
             if payload.priority is not None:
                 req.priority = payload.priority
-            if payload.reason is not None:
-                req.status_reason = payload.reason
+            req.status_reason = effective_staff_reason
+            req.public_status_reason = payload.student_visible_reason
             if payload.target_status == "resolved":
                 req.resolved_at = now
                 req.resolved_by_user_id = identity.user_id
@@ -1753,7 +1795,8 @@ class StudentServicesService:
                     from_status=prev_status,
                     to_status=payload.target_status,
                     actor_user_id=identity.user_id,
-                    reason=payload.reason or payload.resolution_summary,
+                    reason=effective_staff_reason,
+                    public_reason=payload.student_visible_reason,
                 )
                 self._add_audit(
                     db,
@@ -1762,15 +1805,13 @@ class StudentServicesService:
                     entity_id=req.id,
                     actor_user_id=identity.user_id,
                     action=f"request_{payload.target_status}",
-                    previous_value={"status": prev_status},
+                    previous_value={"status": prev_status, "priority": prev_priority},
                     new_value={"status": payload.target_status, "priority": req.priority},
-                    reason=payload.reason or payload.resolution_summary,
+                    reason=effective_staff_reason,
                 )
                 await db.flush()
                 await db.refresh(req)
-                return await self._build_request_item(
-                    db, req, include_staff_assignee_identity=True
-                )
+                return await self._build_request_item(db, req, include_staff_assignee_identity=True)
             except DBAPIError as exc:
                 raise_service_conflict(
                     exc, fallback_detail="Unable to update student service request status."

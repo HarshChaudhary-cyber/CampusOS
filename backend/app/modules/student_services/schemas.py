@@ -234,8 +234,9 @@ class RequestTransitionRequest(BaseModel):
     priority: RequestPriority | None = None
     resolution_summary: str | None = Field(default=None, max_length=3000)
     reason: str | None = Field(default=None, max_length=1000)
+    student_visible_reason: str | None = Field(default=None, max_length=1000)
 
-    @field_validator("resolution_summary", "reason")
+    @field_validator("resolution_summary", "reason", "student_visible_reason")
     @classmethod
     def _v_txt(cls, v: str | None) -> str | None:
         return _clean_opt_text(v)
@@ -259,6 +260,7 @@ class ServiceStatusHistoryItem(BaseModel):
     actor_user_id: UUID | None
     actor_name: str | None
     reason: str | None
+    public_reason: str | None = None
     created_at: datetime
 
 
@@ -276,6 +278,7 @@ class ServiceAssignmentHistoryItem(BaseModel):
     actor_user_id: UUID | None
     actor_name: str | None
     reason: str | None
+    public_reason: str | None = None
     created_at: datetime
 
 
@@ -306,6 +309,7 @@ class ServiceRequestItem(BaseModel):
     withdrawn_at: datetime | None
     cancelled_at: datetime | None
     status_reason: str | None
+    public_status_reason: str | None = None
     reopen_count: int
     last_reopened_at: datetime | None
     can_student_reply: bool

@@ -619,7 +619,33 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
             ).scalar_one()
             assert cnt == 0
 
-        # Alembic 0029 -> 0028 -> head roundtrip
+        # Alembic 0030 -> 0029 -> 0030 hardening roundtrip
+        _run_alembic(migration_url, "downgrade", "20261228_0029")
+        async with mig_db.unscoped_session() as s:
+            col_gone = (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema='public' AND table_name='student_service_requests' "
+                        "AND column_name='public_status_reason')"
+                    )
+                )
+            ).scalar_one()
+            assert col_gone is False
+        _run_alembic(migration_url, "upgrade", "20261228_0030")
+        async with mig_db.unscoped_session() as s:
+            col_back = (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema='public' AND table_name='student_service_requests' "
+                        "AND column_name='public_status_reason')"
+                    )
+                )
+            ).scalar_one()
+            assert col_back is True
+
+        # Alembic 0030 -> 0028 -> head full module roundtrip
         _run_alembic(migration_url, "downgrade", "20261227_0028")
         async with mig_db.unscoped_session() as s:
             for tbl in SSVC_TABLES:
@@ -988,8 +1014,10 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                         text(
                             "INSERT INTO student_service_requests "
                             "(id, tenant_id, request_number, category_id, student_id, "
-                            "requester_user_id, subject, description) VALUES "
-                            "(:rid, :ta, 'SSR-SQL-1', :ic, :sid, :uid, 'Bad', 'Inactive cat')"
+                            "requester_user_id, created_by_user_id, updated_by_user_id, "
+                            "subject, description) VALUES "
+                            "(:rid, :ta, 'SSR-SQL-1', :ic, :sid, :uid, :uid, :uid, "
+                            "'Bad', 'Inactive cat')"
                         ),
                         {
                             "rid": req_bad,
@@ -1008,8 +1036,9 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                         text(
                             "INSERT INTO student_service_requests "
                             "(id, tenant_id, request_number, category_id, student_id, "
-                            "requester_user_id, assigned_to_user_id, subject, description) "
-                            "VALUES (:rid, :ta, 'SSR-SQL-2', :ac, :sid, :uid, :uid, "
+                            "requester_user_id, created_by_user_id, updated_by_user_id, "
+                            "assigned_to_user_id, subject, description) "
+                            "VALUES (:rid, :ta, 'SSR-SQL-2', :ac, :sid, :uid, :uid, :uid, :uid, "
                             "'Bad', 'Self assign')"
                         ),
                         {
@@ -1022,15 +1051,15 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                     )
             assert "STUDENT_SERVICE_INVALID_TRANSITION" in _extract_pg_err(exc2.value)[2]
 
-            # 3. Bypassing deferred history or audit triggers fails on COMMIT
-            # Test valid paired insert first
+            # 3. Valid paired insert with created_by/updated_by & strict xid8 rows
             req_id = uuid.uuid4()
             await sa.execute(
                 text(
                     "INSERT INTO student_service_requests "
                     "(id, tenant_id, request_number, category_id, student_id, "
-                    "requester_user_id, department_id, subject, description, status) VALUES "
-                    "(:rid, :ta, 'SSR-SQL-3', :ac, :sid, :uid, :dcs, "
+                    "requester_user_id, created_by_user_id, updated_by_user_id, "
+                    "department_id, subject, description, status) VALUES "
+                    "(:rid, :ta, 'SSR-SQL-3', :ac, :sid, :uid, :uid, :uid, :dcs, "
                     "'Valid SQL req', 'Testing triggers', 'submitted')"
                 ),
                 {
@@ -1045,18 +1074,30 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
             await sa.execute(
                 text(
                     "INSERT INTO student_service_status_history "
-                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id) "
-                    "VALUES (:hid, :ta, :rid, NULL, 'submitted', :uid)"
+                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                    "reason, public_reason) VALUES "
+                    "(:hid, :ta, :rid, NULL, 'submitted', :uid, "
+                    "'Submitted by student', 'Submitted by student')"
                 ),
                 {"hid": uuid.uuid4(), "ta": ta, "rid": req_id, "uid": stu_a_uid},
             )
             await sa.execute(
                 text(
                     "INSERT INTO student_service_audit_events "
-                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action) "
-                    "VALUES (:eid, :ta, 'request', :rid, :uid, 'created')"
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "new_value_json) VALUES (:eid, :ta, 'request', :rid, :uid, "
+                    "'request_submitted', CAST(:nv AS jsonb))"
                 ),
-                {"eid": uuid.uuid4(), "ta": ta, "rid": req_id, "uid": stu_a_uid},
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": ta,
+                    "rid": req_id,
+                    "uid": stu_a_uid,
+                    "nv": (
+                        '{"request_number": "SSR-SQL-3", "priority": "normal", '
+                        '"status": "submitted"}'
+                    ),
+                },
             )
 
             # 4. Student cannot post internal_note directly in SQL
@@ -1078,10 +1119,12 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                 async with sa.begin_nested():
                     await sa.execute(
                         text(
-                            "UPDATE student_service_requests SET assigned_to_user_id = :hr "
+                            "UPDATE student_service_requests "
+                            "SET assigned_to_user_id = :hr, assigned_at = now(), "
+                            "assigned_by_user_id = :sup, updated_by_user_id = :sup "
                             "WHERE id = :rid"
                         ),
-                        {"hr": hr_id, "rid": req_id},
+                        {"hr": hr_id, "sup": support_id, "rid": req_id},
                     )
             assert "STUDENT_SERVICE_ASSIGNEE_PERMISSION_DENIED" in _extract_pg_err(exc5.value)[2]
 
@@ -1091,9 +1134,11 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                     await sa.execute(
                         text(
                             "UPDATE student_service_requests "
-                            "SET department_id = :dme, assigned_to_user_id = :hod WHERE id = :rid"
+                            "SET department_id = :dme, assigned_to_user_id = :hod, "
+                            "assigned_at = now(), assigned_by_user_id = :sup, "
+                            "updated_by_user_id = :sup WHERE id = :rid"
                         ),
-                        {"dme": dept_me, "hod": hod_cs_id, "rid": req_id},
+                        {"dme": dept_me, "hod": hod_cs_id, "sup": support_id, "rid": req_id},
                     )
             assert "STUDENT_SERVICE_ASSIGNEE_PERMISSION_DENIED" in _extract_pg_err(exc6.value)[2]
 
@@ -1115,9 +1160,11 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                 async with sa.begin_nested():
                     await sa.execute(
                         text(
-                            "UPDATE student_service_requests SET status = 'closed' WHERE id = :rid"
+                            "UPDATE student_service_requests "
+                            "SET status = 'closed', updated_by_user_id = :sup, "
+                            "closed_at = now(), closed_by_user_id = :sup WHERE id = :rid"
                         ),
-                        {"rid": req_id},
+                        {"sup": support_id, "rid": req_id},
                     )
             assert "STUDENT_SERVICE_INVALID_TRANSITION" in _extract_pg_err(exc8.value)[2]
 
@@ -1130,8 +1177,10 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                     text(
                         "INSERT INTO student_service_requests "
                         "(id, tenant_id, request_number, category_id, student_id, "
-                        "requester_user_id, subject, description) VALUES "
-                        "(:rid, :tb, 'BETA-BAD', :ac, :sid, :uid, 'Cross tenant', 'Should fail FK')"
+                        "requester_user_id, created_by_user_id, updated_by_user_id, "
+                        "subject, description) VALUES "
+                        "(:rid, :tb, 'BETA-BAD', :ac, :sid, :uid, :uid, :uid, "
+                        "'Cross tenant', 'Should fail FK')"
                     ),
                     {
                         "rid": uuid.uuid4(),
@@ -1146,8 +1195,11 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
         with pytest.raises(DBAPIError) as exc_bypass:
             async with app_db.tenant_session(ctx_a) as sa:
                 await sa.execute(
-                    text("UPDATE student_service_requests SET status = 'triaged' WHERE id = :rid"),
-                    {"rid": req_id},
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET status = 'triaged', updated_by_user_id = :sup WHERE id = :rid"
+                    ),
+                    {"sup": support_id, "rid": req_id},
                 )
         assert (
             "STUDENT_SERVICE_HISTORY_REQUIRED" in _extract_pg_err(exc_bypass.value)[2]
@@ -1171,7 +1223,8 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                     await s2.execute(
                         text(
                             "UPDATE student_service_requests "
-                            "SET assigned_to_user_id = :sup, assigned_at = now() "
+                            "SET assigned_to_user_id = :sup, assigned_at = now(), "
+                            "assigned_by_user_id = :sup, updated_by_user_id = :sup "
                             "WHERE id = :rid"
                         ),
                         {"sup": support_id, "rid": req_id},
@@ -1179,19 +1232,42 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
                     await s2.execute(
                         text(
                             "INSERT INTO student_service_assignments "
-                            "(id, tenant_id, request_id, event_type, to_assignee_user_id, "
+                            "(id, tenant_id, request_id, event_type, "
+                            "from_department_id, to_department_id, "
+                            "from_assignee_user_id, to_assignee_user_id, "
                             "actor_user_id, reason) VALUES "
-                            "(:aid, :ta, :rid, 'assigned', :sup, :sup, 'Concurrent test')"
+                            "(:aid, :ta, :rid, 'assigned', :dcs, :dcs, NULL, :sup, "
+                            ":sup, 'Concurrent test')"
                         ),
-                        {"aid": uuid.uuid4(), "ta": ta, "rid": req_id, "sup": support_id},
+                        {
+                            "aid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": req_id,
+                            "dcs": dept_cs,
+                            "sup": support_id,
+                        },
                     )
                     await s2.execute(
                         text(
                             "INSERT INTO student_service_audit_events "
-                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action) "
-                            "VALUES (:eid, :ta, 'request', :rid, :sup, 'assigned')"
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:eid, :ta, 'request', :rid, :sup, 'request_assigned', "
+                            "CAST(:pv AS jsonb), CAST(:nv AS jsonb), 'Concurrent test')"
                         ),
-                        {"eid": uuid.uuid4(), "ta": ta, "rid": req_id, "sup": support_id},
+                        {
+                            "eid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": req_id,
+                            "sup": support_id,
+                            "pv": (
+                                f'{{"department_id": "{dept_cs}", "assigned_to_user_id": null}}'
+                            ),
+                            "nv": (
+                                f'{{"department_id": "{dept_cs}", '
+                                f'"assigned_to_user_id": "{support_id}"}}'
+                            ),
+                        },
                     )
                 return "assigned"
             except DBAPIError as err:
@@ -1203,3 +1279,905 @@ async def test_ssvc_direct_sql_invariants_and_concurrency() -> None:
         assert not isinstance(rev_res, Exception)
         # Depending on commit order, either assignment committed before revocation OR was blocked
         assert asg_res == "assigned" or "STUDENT_SERVICE_" in str(asg_res)
+
+
+async def _wait_for_pg_lock(
+    observer_db: DatabaseManager,
+    ctx: TenantContext,
+    backend_pid: int,
+    worker_done: asyncio.Event,
+    worker_res_box: list[str],
+    timeout_s: float = 5.0,
+):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while loop.time() < deadline:
+        if worker_done.is_set():
+            raise AssertionError(
+                f"Worker backend pid={backend_pid} finished without waiting for PostgreSQL Lock "
+                f"(result={worker_res_box})"
+            )
+        async with observer_db.tenant_session(ctx) as s:
+            row = (
+                await s.execute(
+                    text(
+                        "SELECT a.wait_event_type, "
+                        "EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted) "
+                        "FROM pg_stat_activity a "
+                        "WHERE a.pid = :pid AND a.state = 'active'"
+                    ),
+                    {"pid": backend_pid},
+                )
+            ).one_or_none()
+            if row is not None and (row[0] == "Lock" or bool(row[1])):
+                return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for PostgreSQL backend pid={backend_pid} Lock")
+
+
+@pytest.mark.asyncio
+async def test_ssvc_020r_direct_sql_actor_authz_and_tampering_matrix() -> None:
+    async with _ssvc_env() as env:
+        app_db: DatabaseManager = env["app_db"]
+        mig_db: DatabaseManager = env["mig_db"]
+        ta: UUID = env["tenant_alpha"]
+        dept_cs: UUID = env["dept_cs"]
+        dept_me: UUID = env["dept_me"]
+        support_id: UUID = env["support_id"]
+        admin_id: UUID = env["admin_id"]
+        hod_cs_id: UUID = env["hod_cs_id"]
+        registrar_id: UUID = env["registrar_id"]
+        faculty_id: UUID = env["faculty_id"]
+        hr_id: UUID = env["hr_id"]
+        beta_support_id: UUID = env["beta_support_id"]
+        stu_a_id: UUID = env["student_a_id"]
+        stu_a_uid: UUID = env["student_a_user_id"]
+        stu_b_uid: UUID = env["student_b_user_id"]
+
+        ctx_a = TenantContext(tenant_id=ta, tenant_slug="alpha-020r", source="sql-authz")
+
+        async def _seed_sql_req(s, *, req_num: str, cat_id: UUID, dept_id: UUID | None) -> UUID:
+            rid = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_requests "
+                    "(id, tenant_id, request_number, category_id, student_id, "
+                    "requester_user_id, created_by_user_id, updated_by_user_id, "
+                    "department_id, subject, description, status) VALUES "
+                    "(:rid, :ta, :rn, :cid, :sid, :uid, :uid, :uid, :did, "
+                    "'Authz test req', 'Testing strict DB actor authorization', 'submitted')"
+                ),
+                {
+                    "rid": rid,
+                    "ta": ta,
+                    "rn": req_num,
+                    "cid": cat_id,
+                    "sid": stu_a_id,
+                    "uid": stu_a_uid,
+                    "did": dept_id,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_status_history "
+                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                    "reason, public_reason) VALUES "
+                    "(:hid, :ta, :rid, NULL, 'submitted', :uid, 'Submitted', 'Submitted')"
+                ),
+                {"hid": uuid.uuid4(), "ta": ta, "rid": rid, "uid": stu_a_uid},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "new_value_json) VALUES (:eid, :ta, 'request', :rid, :uid, "
+                    "'request_submitted', CAST(:nv AS jsonb))"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": ta,
+                    "rid": rid,
+                    "uid": stu_a_uid,
+                    "nv": (
+                        f'{{"request_number": "{req_num}", "priority": "normal", '
+                        '"status": "submitted"}'
+                    ),
+                },
+            )
+            return rid
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            cat_cs = uuid.uuid4()
+            cat_me = uuid.uuid4()
+            cat_cen = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO student_service_categories "
+                    "(id, tenant_id, code, name, department_id, default_priority, status) VALUES "
+                    "(:ccs, :ta, 'SQL_CS', 'CS Cat', :dcs, 'normal', 'active'), "
+                    "(:cme, :ta, 'SQL_ME', 'ME Cat', :dme, 'normal', 'active'), "
+                    "(:ccn, :ta, 'SQL_CN', 'Central Cat', NULL, 'normal', 'active')"
+                ),
+                {
+                    "ccs": cat_cs,
+                    "cme": cat_me,
+                    "ccn": cat_cen,
+                    "ta": ta,
+                    "dcs": dept_cs,
+                    "dme": dept_me,
+                },
+            )
+            req_cs = await _seed_sql_req(sa, req_num="SSR-020R-CS", cat_id=cat_cs, dept_id=dept_cs)
+            req_me = await _seed_sql_req(sa, req_num="SSR-020R-ME", cat_id=cat_me, dept_id=dept_me)
+            req_cen = await _seed_sql_req(sa, req_num="SSR-020R-CN", cat_id=cat_cen, dept_id=None)
+
+            # Seed extra multi-role user: Registrar (INSTITUTION) + HOD (dept_me)
+            # Verifies no privilege combination across unrelated role bindings.
+            mixed_uid = uuid.uuid4()
+            mixed_mem_id = uuid.uuid4()
+            async with mig_db.unscoped_session() as sm:
+                await sm.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, 'mixed@alpha.edu', 'Mixed Scope User', 'active', true)"
+                    ),
+                    {"uid": mixed_uid},
+                )
+                r_rows = {
+                    str(k): v
+                    for k, v in (await sm.execute(text("SELECT key, id FROM roles"))).all()
+                }
+            await sa.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:mid, :ta, :uid, 'active', now(), now())"
+                ),
+                {"mid": mixed_mem_id, "ta": ta, "uid": mixed_uid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) VALUES "
+                    "(:id1, :ta, :mid, :r_reg, 'INSTITUTION', NULL), "
+                    "(:id2, :ta, :mid, :r_hod, 'DEPARTMENT', :dme)"
+                ),
+                {
+                    "id1": uuid.uuid4(),
+                    "id2": uuid.uuid4(),
+                    "ta": ta,
+                    "mid": mixed_mem_id,
+                    "r_reg": r_rows["registrar"],
+                    "r_hod": r_rows["department_head"],
+                    "dme": dept_me,
+                },
+            )
+
+            # 1-3: Authorized University Admin, Support Staff, and Matching HOD succeed
+            for actor, rid_t, to_st in (
+                (admin_id, req_cen, "triaged"),
+                (support_id, req_me, "triaged"),
+                (hod_cs_id, req_cs, "triaged"),
+            ):
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = :st, updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"st": to_st, "act": actor, "rid": rid_t},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO student_service_status_history "
+                            "(id, tenant_id, request_id, from_status, to_status, actor_user_id) "
+                            "VALUES (:hid, :ta, :rid, 'submitted', :st, :act)"
+                        ),
+                        {"hid": uuid.uuid4(), "ta": ta, "rid": rid_t, "st": to_st, "act": actor},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO student_service_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json) VALUES "
+                            "(:eid, :ta, 'request', :rid, :act, :actn, "
+                            "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                        ),
+                        {
+                            "eid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": rid_t,
+                            "act": actor,
+                            "actn": f"request_{to_st}",
+                            "pv": '{"status": "submitted"}',
+                            "nv": f'{{"status": "{to_st}"}}',
+                        },
+                    )
+
+            # 4-7 + multi-role: Wrong-dept HOD, Central HOD, Registrar, Faculty, HR, Mixed denied
+            for bad_actor, target_req in (
+                (hod_cs_id, req_me),
+                (hod_cs_id, req_cen),
+                (registrar_id, req_cs),
+                (faculty_id, req_cs),
+                (hr_id, req_cs),
+                (mixed_uid, req_cs),
+                (mixed_uid, req_cen),
+                (stu_b_uid, req_cs),
+            ):
+                with pytest.raises(DBAPIError) as exc_d:
+                    async with sa.begin_nested():
+                        await sa.execute(
+                            text(
+                                "UPDATE student_service_requests "
+                                "SET status = 'in_progress', updated_by_user_id = :act "
+                                "WHERE id = :rid"
+                            ),
+                            {"act": bad_actor, "rid": target_req},
+                        )
+                assert "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED" in _extract_pg_err(exc_d.value)[2]
+
+            # 8: Student cannot perform staff-only transitions or priority changes
+            for stu_bad_st in ("waiting_for_student", "resolved", "cancelled"):
+                with pytest.raises(DBAPIError) as exc_s:
+                    async with sa.begin_nested():
+                        await sa.execute(
+                            text(
+                                "UPDATE student_service_requests "
+                                "SET status = :st, updated_by_user_id = :uid, "
+                                "resolution_summary = 'Self resolved attempt', "
+                                "resolved_at = now(), resolved_by_user_id = :uid, "
+                                "cancelled_at = now(), status_reason = 'self cancel' "
+                                "WHERE id = :rid"
+                            ),
+                            {"st": stu_bad_st, "uid": stu_a_uid, "rid": req_cs},
+                        )
+                assert (
+                    "STUDENT_SERVICE_INVALID_STUDENT_TRANSITION" in _extract_pg_err(exc_s.value)[2]
+                )
+
+            with pytest.raises(DBAPIError) as exc_sp:
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET priority = 'urgent', updated_by_user_id = :uid WHERE id = :rid"
+                        ),
+                        {"uid": stu_a_uid, "rid": req_cs},
+                    )
+            assert "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED" in _extract_pg_err(exc_sp.value)[2]
+
+            # 9: Student legitimate owner withdrawal succeeds
+            async with sa.begin_nested():
+                await sa.execute(
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET status = 'withdrawn', withdrawn_at = now(), "
+                        "status_reason = 'No longer needed', "
+                        "public_status_reason = 'No longer needed', "
+                        "updated_by_user_id = :uid WHERE id = :rid"
+                    ),
+                    {"uid": stu_a_uid, "rid": req_cen},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_status_history "
+                        "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                        "reason, public_reason) VALUES "
+                        "(:hid, :ta, :rid, 'triaged', 'withdrawn', :uid, "
+                        "'No longer needed', 'No longer needed')"
+                    ),
+                    {"hid": uuid.uuid4(), "ta": ta, "rid": req_cen, "uid": stu_a_uid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json, reason) VALUES "
+                        "(:eid, :ta, 'request', :rid, :uid, 'request_withdrawn', "
+                        '\'{"status": "triaged"}\'::jsonb, '
+                        "'{\"status\": \"withdrawn\"}'::jsonb, 'No longer needed')"
+                    ),
+                    {"eid": uuid.uuid4(), "ta": ta, "rid": req_cen, "uid": stu_a_uid},
+                )
+
+            # 10-12: Unauthorized department reassignment (even with assigned_to_user_id IS NULL)
+            for dept_actor, src_req, dst_dept in (
+                (registrar_id, req_cs, dept_me),
+                (faculty_id, req_cs, dept_me),
+                (hr_id, req_cs, dept_me),
+                (hod_cs_id, req_cs, dept_me),
+                (hod_cs_id, req_cs, None),
+                (hod_cs_id, req_me, dept_cs),
+                (mixed_uid, req_me, dept_cs),
+                (mixed_uid, req_cs, None),
+            ):
+                with pytest.raises(DBAPIError) as exc_dep:
+                    async with sa.begin_nested():
+                        await sa.execute(
+                            text(
+                                "UPDATE student_service_requests "
+                                "SET department_id = :dst, updated_by_user_id = :act "
+                                "WHERE id = :rid"
+                            ),
+                            {"dst": dst_dept, "act": dept_actor, "rid": src_req},
+                        )
+                err_dep = _extract_pg_err(exc_dep.value)[2]
+                assert "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED" in err_dep
+
+            # 13-14: Cross-tenant, expired, suspended, revoked, and revoked-mra actor rejections
+            with pytest.raises(DBAPIError) as exc_ct:
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = 'in_progress', updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"act": beta_support_id, "rid": req_cs},
+                    )
+            assert "STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP" in _extract_pg_err(exc_ct.value)[2]
+
+            # 15: Self-assignment directly blocked
+            with pytest.raises(DBAPIError) as exc_sa:
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET assigned_to_user_id = :uid, assigned_at = now(), "
+                            "assigned_by_user_id = :sup, updated_by_user_id = :sup "
+                            "WHERE id = :rid"
+                        ),
+                        {"uid": stu_a_uid, "sup": support_id, "rid": req_cs},
+                    )
+            assert "STUDENT_SERVICE_SELF_ASSIGNMENT_FORBIDDEN" in _extract_pg_err(exc_sa.value)[2]
+
+            # Expired actor membership
+            exp_uid = uuid.uuid4()
+            exp_mid = uuid.uuid4()
+            async with mig_db.unscoped_session() as sm:
+                await sm.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, 'expired@alpha.edu', 'Expired User', 'active', true)"
+                    ),
+                    {"uid": exp_uid},
+                )
+            await sa.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, ends_at, approved_at) "
+                    "VALUES (:mid, :ta, :uid, 'active', now() - interval '10 days', "
+                    "now() - interval '1 minute', now() - interval '10 days')"
+                ),
+                {"mid": exp_mid, "ta": ta, "uid": exp_uid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                    "VALUES (:aid, :ta, :mid, :rid, 'INSTITUTION', NULL)"
+                ),
+                {
+                    "aid": uuid.uuid4(),
+                    "ta": ta,
+                    "mid": exp_mid,
+                    "rid": r_rows["student_support_staff"],
+                },
+            )
+            with pytest.raises(DBAPIError) as exc_exp:
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = 'in_progress', updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"act": exp_uid, "rid": req_cs},
+                    )
+            assert "STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP" in _extract_pg_err(exc_exp.value)[2]
+
+            # Revoked MRA actor
+            await sa.execute(
+                text(
+                    "UPDATE institutional_memberships "
+                    "SET ends_at = now() + interval '10 days' WHERE id = :mid"
+                ),
+                {"mid": exp_mid},
+            )
+            await sa.execute(
+                text(
+                    "UPDATE membership_role_assignments "
+                    "SET revoked_at = now() WHERE membership_id = :mid"
+                ),
+                {"mid": exp_mid},
+            )
+            with pytest.raises(DBAPIError) as exc_rmra:
+                async with sa.begin_nested():
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = 'in_progress', updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"act": exp_uid, "rid": req_cs},
+                    )
+            assert "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED" in _extract_pg_err(exc_rmra.value)[2]
+
+        # Audit & History Tampering Matrix (each tested cleanly on real COMMIT boundary)
+        async def _try_status_commit(
+            *,
+            hist_from: str = "triaged",
+            hist_to: str = "in_progress",
+            hist_actor: UUID | None = None,
+            audit_action: str = "request_in_progress",
+            audit_actor: UUID | None = None,
+            audit_prev: str = '{"status": "triaged"}',
+            audit_new: str = '{"status": "in_progress"}',
+            omit_hist: bool = False,
+            omit_audit: bool = False,
+        ) -> str:
+            h_act = hist_actor or support_id
+            a_act = audit_actor or support_id
+            try:
+                async with app_db.tenant_session(ctx_a) as sx:
+                    await sx.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = 'in_progress', updated_by_user_id = :sup WHERE id = :rid"
+                        ),
+                        {"sup": support_id, "rid": req_cs},
+                    )
+                    if not omit_hist:
+                        await sx.execute(
+                            text(
+                                "INSERT INTO student_service_status_history "
+                                "(id, tenant_id, request_id, from_status, to_status, "
+                                "actor_user_id) VALUES "
+                                "(:hid, :ta, :rid, :fs, :ts, :act)"
+                            ),
+                            {
+                                "hid": uuid.uuid4(),
+                                "ta": ta,
+                                "rid": req_cs,
+                                "fs": hist_from,
+                                "ts": hist_to,
+                                "act": h_act,
+                            },
+                        )
+                    if not omit_audit:
+                        await sx.execute(
+                            text(
+                                "INSERT INTO student_service_audit_events "
+                                "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                                "previous_value_json, new_value_json) VALUES "
+                                "(:eid, :ta, 'request', :rid, :act, :actn, "
+                                "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                            ),
+                            {
+                                "eid": uuid.uuid4(),
+                                "ta": ta,
+                                "rid": req_cs,
+                                "act": a_act,
+                                "actn": audit_action,
+                                "pv": audit_prev,
+                                "nv": audit_new,
+                            },
+                        )
+                return "ok"
+            except DBAPIError as err:
+                return _extract_pg_err(err)[2]
+
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_status_commit(omit_hist=True)
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_status_commit(hist_from="submitted")
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_status_commit(hist_to="resolved")
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_status_commit(hist_actor=admin_id)
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_status_commit(omit_audit=True)
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_status_commit(
+            audit_action="request_resolved"
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_status_commit(audit_actor=admin_id)
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_status_commit(
+            audit_prev='{"status": "submitted"}'
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_status_commit(
+            audit_new='{"status": "resolved"}'
+        )
+
+        # Assignment history tampering checks
+        async def _try_assign_commit(
+            *,
+            ev_type: str = "reassigned",
+            from_dept: UUID | None = None,
+            to_dept: UUID | None = None,
+            a_reason: str = "Move to ME",
+            aud_action: str = "request_reassigned",
+            aud_new_dept: UUID | None = None,
+        ) -> str:
+            fd = dept_cs if from_dept is None else from_dept
+            td = dept_me if to_dept is None else to_dept
+            andep = td if aud_new_dept is None else aud_new_dept
+            try:
+                async with app_db.tenant_session(ctx_a) as sx:
+                    await sx.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET department_id = :dme, updated_by_user_id = :sup "
+                            "WHERE id = :rid"
+                        ),
+                        {"dme": dept_me, "sup": support_id, "rid": req_cs},
+                    )
+                    await sx.execute(
+                        text(
+                            "INSERT INTO student_service_assignments "
+                            "(id, tenant_id, request_id, event_type, "
+                            "from_department_id, to_department_id, actor_user_id, reason) "
+                            "VALUES (:aid, :ta, :rid, :evt, :fd, :td, :sup, :rsn)"
+                        ),
+                        {
+                            "aid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": req_cs,
+                            "evt": ev_type,
+                            "fd": fd,
+                            "td": td,
+                            "sup": support_id,
+                            "rsn": a_reason,
+                        },
+                    )
+                    await sx.execute(
+                        text(
+                            "INSERT INTO student_service_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:eid, :ta, 'request', :rid, :sup, :actn, "
+                            "CAST(:pv AS jsonb), CAST(:nv AS jsonb), :rsn)"
+                        ),
+                        {
+                            "eid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": req_cs,
+                            "sup": support_id,
+                            "actn": aud_action,
+                            "pv": f'{{"department_id": "{dept_cs}", "assigned_to_user_id": null}}',
+                            "nv": f'{{"department_id": "{andep}", "assigned_to_user_id": null}}',
+                            "rsn": a_reason,
+                        },
+                    )
+                return "ok"
+            except DBAPIError as err:
+                return _extract_pg_err(err)[2]
+
+        assert "STUDENT_SERVICE_ASSIGNMENT_LOG_REQUIRED" in await _try_assign_commit(
+            ev_type="assigned"
+        )
+        assert "STUDENT_SERVICE_ASSIGNMENT_LOG_REQUIRED" in await _try_assign_commit(
+            to_dept=dept_cs
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_assign_commit(aud_new_dept=dept_cs)
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_assign_commit(
+            aud_action="request_assigned"
+        )
+
+        # Rollback atomicity: req_cs must still be unmodified 'triaged' in dept_cs
+        async with app_db.tenant_session(ctx_a) as sv:
+            row = (
+                await sv.execute(
+                    text(
+                        "SELECT status, department_id FROM student_service_requests WHERE id = :r"
+                    ),
+                    {"r": req_cs},
+                )
+            ).one()
+            assert row.status == "triaged"
+            assert row.department_id == dept_cs
+
+
+@pytest.mark.asyncio
+async def test_ssvc_020r_concurrency_barriers_privacy_and_scope() -> None:
+    async with _ssvc_env() as env:
+        app = env["app"]
+        app_db: DatabaseManager = env["app_db"]
+        mig_db: DatabaseManager = env["mig_db"]
+        ta: UUID = env["tenant_alpha"]
+        dept_cs: UUID = env["dept_cs"]
+        dept_me: UUID = env["dept_me"]
+        support_id: UUID = env["support_id"]
+        admin_id: UUID = env["admin_id"]
+        hod_cs_id: UUID = env["hod_cs_id"]
+
+        ctx_a = TenantContext(tenant_id=ta, tenant_slug="alpha-020r2", source="conc-privacy")
+
+        # Part A: Privacy & Department Scope Filtering across API
+        support = await _login_client(app, email="support@alpha.edu", tenant_id=ta)
+        admin = await _login_client(app, email="admin@alpha.edu", tenant_id=ta)
+        hod_cs = await _login_client(app, email="hod.cs@alpha.edu", tenant_id=ta)
+        registrar = await _login_client(app, email="reg@alpha.edu", tenant_id=ta)
+        faculty = await _login_client(app, email="faculty@alpha.edu", tenant_id=ta)
+        stu_a = await _login_client(app, email="student.a@alpha.edu", tenant_id=ta)
+
+        try:
+            c_cs = (
+                await support.post(
+                    "/api/v1/student-services/categories",
+                    json={
+                        "code": "PRIV_CS",
+                        "name": "CS Privacy Cat",
+                        "department_id": str(dept_cs),
+                    },
+                )
+            ).json()["id"]
+            await support.post(
+                "/api/v1/student-services/categories",
+                json={"code": "PRIV_ME", "name": "ME Privacy Cat", "department_id": str(dept_me)},
+            )
+            await support.post(
+                "/api/v1/student-services/categories",
+                json={"code": "PRIV_CN", "name": "Central Privacy Cat", "department_id": None},
+            )
+
+            # Department list SQL scope checks
+            adm_depts = (await admin.get("/api/v1/student-services/departments")).json()
+            assert {d["code"] for d in adm_depts} == {"CS", "ME"}
+            sup_depts = (await support.get("/api/v1/student-services/departments")).json()
+            assert {d["code"] for d in sup_depts} == {"CS", "ME"}
+            reg_depts = (await registrar.get("/api/v1/student-services/departments")).json()
+            assert {d["code"] for d in reg_depts} == {"CS", "ME"}
+            hod_depts = (await hod_cs.get("/api/v1/student-services/departments")).json()
+            assert [d["code"] for d in hod_depts] == ["CS"]
+            assert (await stu_a.get("/api/v1/student-services/departments")).json() == []
+            assert (await faculty.get("/api/v1/student-services/departments")).json() == []
+
+            # Categories for HOD CS hide ME-specific category
+            hod_cats = (await hod_cs.get("/api/v1/student-services/categories")).json()["items"]
+            assert all(c["code"] != "PRIV_ME" for c in hod_cats)
+
+            # Central assignees (department_id omitted) exclude department-only HOD CS
+            cen_assignees = (await support.get("/api/v1/student-services/assignees")).json()
+            assert all(a["user_id"] != str(hod_cs_id) for a in cen_assignees)
+
+            # Create student request and verify staff reason vs student_visible_reason
+            req_id = (
+                await stu_a.post(
+                    "/api/v1/student-services/me/requests",
+                    json={
+                        "category_id": c_cs,
+                        "subject": "Transcript attestation inquiry",
+                        "description": "Need stamped transcript copies for visa application.",
+                    },
+                )
+            ).json()["id"]
+
+            tr = await support.post(
+                f"/api/v1/student-services/requests/{req_id}/transition",
+                json={
+                    "target_status": "waiting_for_student",
+                    "reason": "SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK",
+                    "student_visible_reason": "Please attach your passport scan.",
+                },
+            )
+            assert tr.status_code == 200, tr.text
+            assert tr.json()["status_reason"] == "SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK"
+            assert tr.json()["public_status_reason"] == "Please attach your passport scan."
+
+            # Student endpoints must NEVER expose SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK
+            stu_list = (await stu_a.get("/api/v1/student-services/me/requests")).json()
+            assert "SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK" not in str(stu_list)
+            assert stu_list["items"][0]["status_reason"] == "Please attach your passport scan."
+
+            stu_det = (await stu_a.get(f"/api/v1/student-services/me/requests/{req_id}")).json()
+            assert "SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK" not in str(stu_det)
+            assert stu_det["request"]["status_reason"] == "Please attach your passport scan."
+            assert any(
+                h["reason"] == "Please attach your passport scan."
+                for h in stu_det["status_history"]
+            )
+
+            stu_rep = await stu_a.post(
+                f"/api/v1/student-services/me/requests/{req_id}/messages",
+                json={"body": "Passport scan uploaded at portal."},
+            )
+            assert stu_rep.status_code == 201
+            assert "SECRET_STAFF_OPERATIONAL_REASON_DO_NOT_LEAK" not in stu_rep.text
+
+            # Staff resolve with resolution + staff-only reason, then reopen, withdraw, etc.
+            res = await support.post(
+                f"/api/v1/student-services/requests/{req_id}/transition",
+                json={
+                    "target_status": "resolved",
+                    "resolution_summary": "Attested transcript ready.",
+                    "reason": "STAFF_INTERNAL_ARCHIVE_NOTE_XYZ",
+                },
+            )
+            assert res.status_code == 200
+            stu_det2 = (await stu_a.get(f"/api/v1/student-services/me/requests/{req_id}")).json()
+            assert "STAFF_INTERNAL_ARCHIVE_NOTE_XYZ" not in str(stu_det2)
+
+            reop = await stu_a.post(
+                f"/api/v1/student-services/me/requests/{req_id}/reopen",
+                json={"reason": "One page missing stamp"},
+            )
+            assert reop.status_code == 200
+            assert "STAFF_INTERNAL_ARCHIVE_NOTE_XYZ" not in reop.text
+
+            wd = await stu_a.post(
+                f"/api/v1/student-services/me/requests/{req_id}/withdraw",
+                json={"reason": "Collected in person"},
+            )
+            assert wd.status_code == 200
+            assert "STAFF_INTERNAL_ARCHIVE_NOTE_XYZ" not in wd.text
+
+            # Staff detail still sees full internal audit reasons
+            staff_det = (await support.get(f"/api/v1/student-services/requests/{req_id}")).json()
+            assert any(
+                h["reason"] == "STAFF_INTERNAL_ARCHIVE_NOTE_XYZ"
+                for h in staff_det["status_history"]
+            )
+
+            # Part B: 4 Deterministic Concurrency Lock-Barrier Tests
+            # Create a fresh active request for concurrency tests
+            req_conc = (
+                await stu_a.post(
+                    "/api/v1/student-services/me/requests",
+                    json={
+                        "category_id": c_cs,
+                        "subject": "Lock barrier concurrency ticket",
+                        "description": "Testing deterministic PostgreSQL lock barriers.",
+                    },
+                )
+            ).json()["id"]
+        finally:
+            for c in (support, admin, hod_cs, registrar, faculty, stu_a):
+                await c.aclose()
+
+        async def _run_lock_barrier(
+            *,
+            blocker_sql: str,
+            blocker_params: dict[str, object],
+            worker_sql_list: list[tuple[str, dict[str, object]]],
+            expected_err: str,
+        ) -> None:
+            gate_locked = asyncio.Event()
+            worker_done = asyncio.Event()
+            worker_pid_box: list[int] = []
+            worker_res_box: list[str] = []
+
+            async def _blocker() -> None:
+                async with app_db.tenant_session(ctx_a) as sb:
+                    res = await sb.execute(text(blocker_sql), blocker_params)
+                    assert res.rowcount >= 1, f"Blocker SQL matched 0 rows: {blocker_sql}"
+                    gate_locked.set()
+                    while not worker_pid_box and not worker_done.is_set():
+                        await asyncio.sleep(0.01)
+                    if worker_done.is_set():
+                        raise AssertionError(
+                            f"Worker finished before reporting backend pid: {worker_res_box}"
+                        )
+                    await _wait_for_pg_lock(
+                        app_db, ctx_a, worker_pid_box[0], worker_done, worker_res_box
+                    )
+                # Exiting context commits blocker SQL cleanly, releasing lock for worker!
+
+            async def _worker() -> str:
+                await gate_locked.wait()
+                res = "unstarted"
+                try:
+                    async with app_db.tenant_session(ctx_a) as sw:
+                        pid = int((await sw.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+                        worker_pid_box.append(pid)
+                        for q, p in worker_sql_list:
+                            await sw.execute(text(q), p)
+                    res = "unexpected_commit"
+                    return res
+                except DBAPIError as err:
+                    res = _extract_pg_err(err)[2]
+                    return res
+                finally:
+                    worker_res_box.append(res)
+                    worker_done.set()
+
+            _, res_msg = await asyncio.gather(_blocker(), _worker())
+            assert expected_err in res_msg, f"Expected {expected_err}, got: {res_msg}"
+
+        # 1. Membership revocation vs status transition (admin_id revoked during transition)
+        await _run_lock_barrier(
+            blocker_sql=(
+                "UPDATE institutional_memberships SET status = 'revoked' "
+                "WHERE tenant_id = :ta AND user_id = :uid"
+            ),
+            blocker_params={"ta": ta, "uid": admin_id},
+            worker_sql_list=[
+                (
+                    "UPDATE student_service_requests "
+                    "SET status = 'triaged', updated_by_user_id = :uid WHERE id = :rid",
+                    {"uid": admin_id, "rid": req_conc},
+                )
+            ],
+            expected_err="STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP",
+        )
+
+        # 2. Role-assignment revocation vs status transition (hod_cs_id MRA revoked)
+        await _run_lock_barrier(
+            blocker_sql=(
+                "UPDATE membership_role_assignments SET revoked_at = now() "
+                "WHERE tenant_id = :ta AND membership_id = ("
+                "  SELECT id FROM institutional_memberships "
+                "  WHERE tenant_id = :ta AND user_id = :uid LIMIT 1"
+                ")"
+            ),
+            blocker_params={"ta": ta, "uid": hod_cs_id},
+            worker_sql_list=[
+                (
+                    "UPDATE student_service_requests "
+                    "SET status = 'triaged', updated_by_user_id = :uid WHERE id = :rid",
+                    {"uid": hod_cs_id, "rid": req_conc},
+                )
+            ],
+            expected_err="STUDENT_SERVICE_ACTOR_PERMISSION_DENIED",
+        )
+
+        # 3. Membership revocation vs assignment (support_id revoked as assignee)
+        # Re-activate support_id or seed a clean admin actor B first
+        actor2_id = uuid.uuid4()
+        actor2_mid = uuid.uuid4()
+        async with mig_db.unscoped_session() as sm:
+            r_id = (
+                await sm.execute(text("SELECT id FROM roles WHERE key = 'university_admin'"))
+            ).scalar_one()
+            await sm.execute(
+                text(
+                    "INSERT INTO users (id, email, full_name, status, email_verified) "
+                    "VALUES (:uid, 'admin2@alpha.edu', 'Admin Two', 'active', true)"
+                ),
+                {"uid": actor2_id},
+            )
+        async with app_db.tenant_session(ctx_a) as sa2:
+            await sa2.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:mid, :ta, :uid, 'active', now(), now())"
+                ),
+                {"mid": actor2_mid, "ta": ta, "uid": actor2_id},
+            )
+            await sa2.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                    "VALUES (:aid, :ta, :mid, :rid, 'INSTITUTION', NULL)"
+                ),
+                {"aid": uuid.uuid4(), "ta": ta, "mid": actor2_mid, "rid": r_id},
+            )
+
+        await _run_lock_barrier(
+            blocker_sql=(
+                "UPDATE institutional_memberships SET status = 'revoked' "
+                "WHERE tenant_id = :ta AND user_id = :uid"
+            ),
+            blocker_params={"ta": ta, "uid": support_id},
+            worker_sql_list=[
+                (
+                    "UPDATE student_service_requests "
+                    "SET assigned_to_user_id = :tgt, assigned_at = now(), "
+                    "assigned_by_user_id = :act, updated_by_user_id = :act "
+                    "WHERE id = :rid",
+                    {"tgt": support_id, "act": actor2_id, "rid": req_conc},
+                )
+            ],
+            expected_err="STUDENT_SERVICE_INVALID_ASSIGNEE_MEMBERSHIP",
+        )
+
+        # 4. Role-assignment revocation vs department reassignment (actor2 MRA revoked mid-flight)
+        await _run_lock_barrier(
+            blocker_sql=(
+                "UPDATE membership_role_assignments SET revoked_at = now() "
+                "WHERE tenant_id = :ta AND membership_id = :mid"
+            ),
+            blocker_params={"ta": ta, "mid": actor2_mid},
+            worker_sql_list=[
+                (
+                    "UPDATE student_service_requests "
+                    "SET department_id = :dme, updated_by_user_id = :act "
+                    "WHERE id = :rid",
+                    {"dme": dept_me, "act": actor2_id, "rid": req_conc},
+                )
+            ],
+            expected_err="STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED",
+        )

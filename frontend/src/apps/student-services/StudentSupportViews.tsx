@@ -315,7 +315,38 @@ export function StudentSupportViews({
                   </p>
                 </div>
               ) : null}
+              {selectedDetail.request.status_reason ? (
+                <div className="mt-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+                  <p className="font-semibold text-[11px] uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                    Latest Status Explanation
+                  </p>
+                  <p className="mt-0.5 whitespace-pre-wrap">
+                    {selectedDetail.request.status_reason}
+                  </p>
+                </div>
+              ) : null}
             </div>
+
+            {selectedDetail.status_history.length > 0 ? (
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Status Timeline ({selectedDetail.status_history.length})
+                </h4>
+                <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                  {selectedDetail.status_history.map((h) => (
+                    <div
+                      key={h.id}
+                      className="rounded-lg border border-slate-200/70 bg-white/60 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/50"
+                    >
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        {h.from_status ? `${h.from_status} → ${h.to_status}` : h.to_status}
+                      </span>
+                      {h.reason ? ` • ${h.reason}` : ""}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
 
             <div className="space-y-2">
               <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-200">

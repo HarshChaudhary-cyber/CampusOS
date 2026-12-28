@@ -2722,6 +2722,7 @@ export interface ServiceStatusHistoryItem {
   actor_user_id: string | null;
   actor_name: string | null;
   reason: string | null;
+  public_reason?: string | null;
   created_at: string;
 }
 
@@ -2769,6 +2770,7 @@ export interface ServiceRequestItem {
   withdrawn_at: string | null;
   cancelled_at: string | null;
   status_reason: string | null;
+  public_status_reason?: string | null;
   reopen_count: number;
   last_reopened_at: string | null;
   can_student_reply: boolean;

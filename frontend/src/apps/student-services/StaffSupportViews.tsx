@@ -71,6 +71,7 @@ interface StaffSupportViewsProps {
       priority?: ServiceRequestPriority;
       resolution_summary?: string | null;
       reason?: string | null;
+      student_visible_reason?: string | null;
     }
   ) => void;
   onPostMessage: (requestId: string, visibility: ServiceMessageVisibility, body: string) => void;
@@ -124,6 +125,7 @@ export function StaffSupportViews({
   const [transitionPriority, setTransitionPriority] = useState<ServiceRequestPriority>("normal");
   const [resolutionSummary, setResolutionSummary] = useState("");
   const [transitionReason, setTransitionReason] = useState("");
+  const [studentVisibleReason, setStudentVisibleReason] = useState("");
 
   const [msgVisibility, setMsgVisibility] = useState<ServiceMessageVisibility>("public");
   const [msgBody, setMsgBody] = useState("");
@@ -649,9 +651,11 @@ export function StaffSupportViews({
                       resolution_summary:
                         targetStatus === "resolved" ? resolutionSummary || null : null,
                       reason: transitionReason || null,
+                      student_visible_reason: studentVisibleReason || null,
                     }
                   );
                   setTransitionReason("");
+                  setStudentVisibleReason("");
                 }}
               >
                 <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -704,12 +708,19 @@ export function StaffSupportViews({
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                 ) : null}
+                <input
+                  aria-label="Student-Visible Explanation (Optional)"
+                  value={studentVisibleReason}
+                  onChange={(e) => setStudentVisibleReason(e.target.value)}
+                  placeholder="Optional explanation visible to student (e.g., clarification needed)"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
                 <div className="flex flex-wrap gap-2">
                   <input
                     aria-label="Transition Reason"
                     value={transitionReason}
                     onChange={(e) => setTransitionReason(e.target.value)}
-                    placeholder="Status change note (required for cancellation)"
+                    placeholder="Internal staff status note (hidden from student)"
                     className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   <button
