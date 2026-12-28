@@ -447,16 +447,18 @@ def test_placement_dto_validation_and_conflict_translation() -> None:
         raise_placement_conflict(vac_err, fallback_detail="fallback")
     assert raised_vac.value.code == "PLACEMENT_VACANCY_LIMIT_REACHED"
 
-    for marker in (
-        "PLACEMENT_UNVERIFIED_INITIAL_ELIGIBILITY",
-        "PLACEMENT_ELIGIBILITY_REVIEW_PENDING",
-        "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED",
-        "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE",
-        "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP",
-        "PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN",
-        "PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED",
+    for marker, expected_status in (
+        ("PLACEMENT_UNVERIFIED_INITIAL_ELIGIBILITY", 409),
+        ("PLACEMENT_ELIGIBILITY_REVIEW_PENDING", 409),
+        ("PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED", 409),
+        ("PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE", 409),
+        ("PLACEMENT_INVALID_VERIFIER_MEMBERSHIP", 409),
+        ("PLACEMENT_VERIFIER_PERMISSION_DENIED", 403),
+        ("PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN", 409),
+        ("PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED", 409),
     ):
         err = DBAPIError("stmt", {}, _VacOrig(f"{marker}: detail"))
         with pytest.raises(CampusOSError) as raised_m:
             raise_placement_conflict(err, fallback_detail="fallback")
         assert raised_m.value.code == marker
+        assert raised_m.value.status_code == expected_status

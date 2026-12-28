@@ -1074,6 +1074,7 @@ class AccessControlService:
                         MembershipRoleAssignment.tenant_id == tenant_ctx.tenant_id,
                         MembershipRoleAssignment.revoked_at.is_(None),
                     )
+                    .with_for_update(of=MembershipRoleAssignment)
                 )
             ).one_or_none()
             if row is None:

@@ -127,6 +127,18 @@ def raise_placement_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoRetu
                 "Applications cannot be submitted outside the active opportunity or drive window."
             ),
         ) from exc
+    if "PLACEMENT_VERIFIER_PERMISSION_DENIED" in msg:
+        detail = (
+            msg.split("PLACEMENT_VERIFIER_PERMISSION_DENIED:", 1)[-1].strip()
+            if "PLACEMENT_VERIFIER_PERMISSION_DENIED:" in msg
+            else msg
+        )
+        raise CampusOSError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="PLACEMENT_VERIFIER_PERMISSION_DENIED",
+            title="Verifier lacks authorization",
+            detail=detail.splitlines()[0],
+        ) from exc
     if "PLACEMENT_STUDENT_INELIGIBLE" in msg:
         raise CampusOSError(
             status_code=status.HTTP_409_CONFLICT,

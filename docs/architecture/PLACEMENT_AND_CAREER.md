@@ -1,4 +1,4 @@
-# CampusOS — Placement & Career Management Foundation (`CAMPUSOS-019` + `019R` + `019S`)
+# CampusOS — Placement & Career Management Foundation (`CAMPUSOS-019` + `019R` + `019S` + `019T`)
 
 ## 1. Domain Model & Separation of Concerns
 
@@ -56,13 +56,14 @@ Eligibility evaluation executes strictly server-side (`app/modules/placement/eli
 - **Advisory Lock Serialization**: Simultaneous duplicate submissions for `(tenant_id, student_id, opportunity_id[, drive_id])` serialize on the deterministic transaction-local advisory lock alongside partial unique indexes (`uq_plc_apps_no_drive_active`, `uq_plc_apps_with_drive_active`), yielding `201 Created` for one caller and `409 PLACEMENT_DUPLICATE_APPLICATION` cleanly for the other.
 - **Offer Vacancy Guard**: `campusos_enforce_placement_offer_rules` locks the parent `placement_opportunities` row `FOR UPDATE` and counts committed `accepted` offers in real time rather than storing a mutable counter column.
 - **Catalog Visibility, Detail & Nested Builder Consistency (`service.py`, `workflow_service.py`)**: All listing endpoints, direct UUID detail endpoints (`/employers/{id}`, `/opportunities/{id}`, `/drives/{id}`, `/opportunities/{id}/stages`, `/me/eligibility`, `/eligibility/evaluate`), and nested `DriveItem.opportunities` builders reuse identical SQL predicates (`opportunity_visibility_conditions`, `drive_visibility_conditions`). Non-operational users cannot bypass visibility by requesting draft/cancelled/archived or out-of-department UUIDs directly.
-- **Database Hardening (`20261227_0025` + `20261227_0026_placement_hardening` + `20261227_0027_placement_verification_provenance`)**:
+- **Database Hardening (`20261227_0025` + `20261227_0026_placement_hardening` + `20261227_0027_placement_verification_provenance` + `20261227_0028_placement_verifier_permission_integrity`)**:
   - All 13 `placement_*` tables enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped by `app.current_tenant_id`; `campusos_app` has `NOBYPASSRLS`, zero `DELETE`/`TRUNCATE` grants, and `SELECT, INSERT`-only privileges on `placement_application_status_history` and `placement_audit_events`.
   - Forward migration `20261227_0026` hardens `campusos_enforce_placement_offer_rules()` (requiring `eligibility_status = 'eligible'` on offers) and installs deferred `trg_verify_placement_app_eligibility_audit`.
-  - Forward migration `20261227_0027` replaces `campusos_enforce_placement_application_rules()` and `campusos_verify_placement_app_eligibility_audit()` so PostgreSQL independently enforces:
-    1. **Fail-closed initial insertion**: `INSERT` rejects `eligibility_status = 'eligible'` (`PLACEMENT_UNVERIFIED_INITIAL_ELIGIBILITY`) and rejects pre-set verifier user, timestamp, or notes (`PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_REQUIRED`). Applications requiring staff confirmation always start in `requires_review` (`ineligible` only when structural rules fail, draft-only).
-    2. **Immutable verification provenance**: When `eligibility_status` is unchanged, `eligibility_verified_by_user_id`, `eligibility_verified_at`, and `eligibility_verification_notes` are strictly immutable (`PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE`). Legitimate subsequent eligibility transitions require valid verifier metadata, block student self-verification (`students FOR SHARE`), and lock the verifier's active non-expired membership row (`institutional_memberships ... FOR SHARE` in lock order `placement_applications -> students -> institutional_memberships`).
-    3. **Complete deferred audit snapshot pairing**: `DEFERRABLE INITIALLY DEFERRED` `trg_verify_placement_app_eligibility_audit` verifies a same-transaction (`created_txid = pg_current_xact_id()`) `placement_audit_events` row (`action = 'application_eligibility_verified'`) matching tenant, entity, actor (`NEW.eligibility_verified_by_user_id`), exact `reason = NEW.eligibility_verification_notes`, `previous_value_json` (`eligibility_status = OLD.eligibility_status`, `status = OLD.status`), and `new_value_json` (`eligibility_status = NEW.eligibility_status`, `status = NEW.status`, including same-tx `rejected` transition when marked `ineligible`).
+  - Forward migration `20261227_0027` replaces `campusos_enforce_placement_application_rules()` and `campusos_verify_placement_app_eligibility_audit()` to enforce fail-closed `INSERT`, immutable verification provenance (`PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE`), active non-expired verifier membership `FOR SHARE`, and complete `xid8` deferred audit snapshot pairing.
+  - Forward migration `20261227_0028` extends `campusos_enforce_placement_application_rules()` so PostgreSQL independently checks RBAC permission and department scope via `membership_role_assignments`, `roles`, `role_permissions`, and `permissions` under canonical lock order `placement_applications (UPDATE) -> students (FOR SHARE) -> institutional_memberships (FOR SHARE) -> membership_role_assignments (FOR SHARE OF mra)`:
+    1. Requires an unrevoked (`revoked_at IS NULL`) institutional role assignment on the active membership granting `placement.eligibility.evaluate` (`scope_category = 'institutional'`).
+    2. Requires scope coverage for `NEW.department_id` (`scope_type = 'INSTITUTION'` with `scope_id IS NULL`, or `scope_type = 'DEPARTMENT'` with `scope_id = NEW.department_id`), preventing cross-binding privilege escalation and rejecting unauthorized members/roles/departments with `PLACEMENT_VERIFIER_PERMISSION_DENIED`.
+    3. `FOR SHARE OF mra` locks only `membership_role_assignments` (never catalog tables `roles`/`role_permissions`/`permissions`), serializing concurrent role revocations without introducing deadlocks with `InstitutionalMembershipService.revoke_role_assignment`.
 
 ---
 
@@ -81,7 +82,7 @@ Eligibility evaluation executes strictly server-side (`app/modules/placement/eli
 
 ---
 
-## 6. Explicit Non-Claims & Scope Exclusions (`CAMPUSOS-019` + `019R` + `019S`)
+## 6. Explicit Non-Claims & Scope Exclusions (`CAMPUSOS-019` + `019R` + `019S` + `019T`)
 
 - Centralized CGPA calculation, credit-weighted cumulative percentage transcript computation, authoritative course-level active-backlog tracking, AI resume parsing, employer self-service external login portals, bulk offer-letter PDF generation, alumni referral networks, compensation tax/payroll disbursement, and third-party job-board integrations are **not implemented** in `CAMPUSOS-019` / `019R`.
 - Whenever an opportunity or drive configures `min_cgpa`, `min_percentage_score`, or `max_active_backlogs`, CampusOS evaluates those criteria conservatively as `requires_review` rather than claiming automated transcript calculation.

@@ -908,7 +908,8 @@ async def test_placement_rls_grants_lifecycle_eligibility_privacy_concurrency_an
                 )
                 await sa_sql.rollback()
 
-        # 7. Alembic 20261227_0027 -> 20261227_0026 -> 20261227_0025 -> head AND 0024 round-trips
+        # 7. Alembic 0028 -> 0027 -> 0026 -> 0025 -> head AND 0024 round-trips
+        _run_alembic(migration_url, "downgrade", "20261227_0027")
         _run_alembic(migration_url, "downgrade", "20261227_0026")
         _run_alembic(migration_url, "downgrade", "20261227_0025")
         async with mig_db.unscoped_session() as sd25:
@@ -3203,6 +3204,993 @@ async def test_placement_019s_verification_provenance_and_audit_snapshot() -> No
             # ---- E. Migration 20261227_0027 -> 20261227_0026 -> 20261227_0027 round-trip ----
             _run_alembic(migration_url, "downgrade", "20261227_0026")
             _run_alembic(migration_url, "upgrade", "head")
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_placement_019t_verifier_permission_and_scope_db_enforcement() -> None:
+    """
+    CAMPUSOS-019T direct-SQL (`campusos_app`) verifier authorization & locking suite:
+    1-3. Allowed verifiers: university_admin (INSTITUTION), placement_staff (INSTITUTION),
+         department_head (DEPARTMENT matching NEW.department_id).
+    4-13. Denied verifiers: student, faculty, registrar, cross-dept HOD, no-role membership,
+          combined non-authorizing roles (registrar INSTITUTION + ME HOD DEPARTMENT),
+          suspended/expired/cross-tenant memberships, and self-verifying applicant even when
+          holding an institutional placement_staff binding.
+    14-19. Concurrent role-assignment revocation & membership revocation locking (`FOR SHARE OF
+           mra` / `FOR SHARE` vs `FOR UPDATE`), provenance immutability, deferred audit snapshot,
+           subsequent ineligible auto-reject correction, rollback atomicity, and `0028 -> 0027 ->
+           0028` migration round-trip restoring exact pre-0028 behavior.
+    """
+    runtime_url, migration_url = _require_live_postgres_settings()
+    _run_alembic(migration_url, "upgrade", "head")
+
+    app_settings = Settings(
+        APP_ENV="test",
+        TEST_DATABASE_URL=runtime_url,
+        TEST_MIGRATION_DATABASE_URL=migration_url,
+        SESSION_SECRET=TEST_SECRET,
+        SESSION_COOKIE_SECURE=False,
+        DB_POOL_SIZE=12,
+        DB_MAX_OVERFLOW=4,
+        DB_STATEMENT_CACHE_SIZE=0,
+    )
+    app_db = DatabaseManager(app_settings)
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=4,
+            DB_MAX_OVERFLOW=2,
+        )
+    )
+
+    try:
+        await verify_disposable_connection_pair(
+            mig_db,
+            app_db,
+            migration_label="TEST_MIGRATION_DATABASE_URL",
+            runtime_label="TEST_DATABASE_URL",
+        )
+        await _truncate_all(mig_db)
+
+        tenant_a = uuid.uuid4()
+        tenant_b = uuid.uuid4()
+        dept_cs = uuid.uuid4()
+        dept_me = uuid.uuid4()
+        dept_b = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        prog_me = uuid.uuid4()
+        year_a = uuid.uuid4()
+        course_cs = uuid.uuid4()
+
+        admin_uid = uuid.uuid4()
+        plc_uid = uuid.uuid4()
+        plc_race_uid = uuid.uuid4()
+        hod_cs_uid = uuid.uuid4()
+        hod_me_uid = uuid.uuid4()
+        fac_uid = uuid.uuid4()
+        reg_uid = uuid.uuid4()
+        norole_uid = uuid.uuid4()
+        combo_bad_uid = uuid.uuid4()
+        susp_uid = uuid.uuid4()
+        exp_uid = uuid.uuid4()
+        plc_b_uid = uuid.uuid4()
+        stu_cs1_uid = uuid.uuid4()
+        stu_cs2_uid = uuid.uuid4()
+        stu_cs3_uid = uuid.uuid4()
+
+        stu_cs1_id = uuid.uuid4()
+        stu_cs2_id = uuid.uuid4()
+        stu_cs3_id = uuid.uuid4()
+
+        now = datetime.now(UTC)
+        pw_hash = Argon2PasswordService().hash_password("CampusOS19T2026!")
+
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'Alpha Univ 19T', 'alpha-19t', 'IN', 'active'), "
+                    "(:tb, 'Beta Univ 19T', 'beta-19t', 'IN', 'active')"
+                ),
+                {"ta": tenant_a, "tb": tenant_b},
+            )
+            for uid, em, fn in (
+                (admin_uid, "admin@alpha19t.edu", "University Admin"),
+                (plc_uid, "plc@alpha19t.edu", "Placement Staff"),
+                (plc_race_uid, "plcrace@alpha19t.edu", "Placement Race"),
+                (hod_cs_uid, "hodcs@alpha19t.edu", "HOD CS"),
+                (hod_me_uid, "hodme@alpha19t.edu", "HOD ME"),
+                (fac_uid, "fac@alpha19t.edu", "Faculty Member"),
+                (reg_uid, "reg@alpha19t.edu", "Registrar Alpha"),
+                (norole_uid, "norole@alpha19t.edu", "Member Without Role"),
+                (combo_bad_uid, "combo@alpha19t.edu", "Registrar Plus ME HOD"),
+                (susp_uid, "susp@alpha19t.edu", "Suspended Placement"),
+                (exp_uid, "exp@alpha19t.edu", "Expired Placement"),
+                (plc_b_uid, "plc@beta19t.edu", "Placement Beta"),
+                (stu_cs1_uid, "cs1@alpha19t.edu", "CS Student One"),
+                (stu_cs2_uid, "cs2@alpha19t.edu", "CS Student Two"),
+                (stu_cs3_uid, "cs3@alpha19t.edu", "CS Student Three"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:id, :em, :fn, 'active', true)"
+                    ),
+                    {"id": uid, "em": em, "fn": fn},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO user_credentials "
+                        "(id, user_id, provider_type, password_hash, "
+                        "password_updated_at, failed_attempts) "
+                        "VALUES (:cid, :uid, 'local_password', :ph, :now, 0)"
+                    ),
+                    {"cid": uuid.uuid4(), "uid": uid, "ph": pw_hash, "now": now},
+                )
+            roles = {
+                str(k): v for k, v in (await s.execute(text("SELECT key, id FROM roles"))).all()
+            }
+
+        ctx_a = TenantContext(tenant_id=tenant_a, tenant_slug="alpha-19t", source="test")
+        ctx_b = TenantContext(tenant_id=tenant_b, tenant_slug="beta-19t", source="test")
+
+        plc_mem_id = uuid.uuid4()
+        plc_race_mra_id = uuid.uuid4()
+        plc_race_mem_id = uuid.uuid4()
+        hod_cs_mra_id = uuid.uuid4()
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active'), "
+                    "(:dme, :ta, 'ME', 'Mechanical Engineering', 'active')"
+                ),
+                {"dcs": dept_cs, "dme": dept_me, "ta": tenant_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO programs (id, tenant_id, department_id, name, code, "
+                    "degree_type, duration_semesters, status) VALUES "
+                    "(:pcs, :ta, :dcs, 'BTech CS', 'BTCSE', 'undergraduate', 8, 'active'), "
+                    "(:pme, :ta, :dme, 'BTech ME', 'BTME', 'undergraduate', 8, 'active')"
+                ),
+                {"pcs": prog_cs, "pme": prog_me, "ta": tenant_a, "dcs": dept_cs, "dme": dept_me},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO academic_years (id, tenant_id, name, code, start_date, "
+                    "end_date, status) VALUES "
+                    "(:y, :ta, 'AY 2026-27', 'AY26T', '2026-07-01', '2027-06-30', 'active')"
+                ),
+                {"y": year_a, "ta": tenant_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO courses (id, tenant_id, department_id, code, title, "
+                    "credits, course_type, status) VALUES "
+                    "(:c, :ta, :dcs, 'CS101', 'Algorithms', 4.0, 'core', 'active')"
+                ),
+                {"c": course_cs, "ta": tenant_a, "dcs": dept_cs},
+            )
+
+            memberships_cfg: list[
+                tuple[
+                    uuid.UUID,
+                    str,
+                    datetime | None,
+                    uuid.UUID | None,
+                    list[tuple[uuid.UUID | None, str, str, uuid.UUID | None]],
+                ]
+            ] = [
+                (
+                    admin_uid,
+                    "active",
+                    None,
+                    None,
+                    [(None, "university_admin", "INSTITUTION", None)],
+                ),
+                (
+                    plc_uid,
+                    "active",
+                    None,
+                    plc_mem_id,
+                    [(None, "placement_staff", "INSTITUTION", None)],
+                ),
+                (
+                    plc_race_uid,
+                    "active",
+                    None,
+                    plc_race_mem_id,
+                    [(plc_race_mra_id, "placement_staff", "INSTITUTION", None)],
+                ),
+                (
+                    hod_cs_uid,
+                    "active",
+                    None,
+                    None,
+                    [(hod_cs_mra_id, "department_head", "DEPARTMENT", dept_cs)],
+                ),
+                (
+                    hod_me_uid,
+                    "active",
+                    None,
+                    None,
+                    [(None, "department_head", "DEPARTMENT", dept_me)],
+                ),
+                (fac_uid, "active", None, None, [(None, "faculty", "COURSE", course_cs)]),
+                (reg_uid, "active", None, None, [(None, "registrar", "INSTITUTION", None)]),
+                (norole_uid, "active", None, None, []),
+                (
+                    combo_bad_uid,
+                    "active",
+                    None,
+                    None,
+                    [
+                        (None, "registrar", "INSTITUTION", None),
+                        (None, "department_head", "DEPARTMENT", dept_me),
+                    ],
+                ),
+                (
+                    susp_uid,
+                    "suspended",
+                    None,
+                    None,
+                    [(None, "placement_staff", "INSTITUTION", None)],
+                ),
+                (
+                    exp_uid,
+                    "active",
+                    now - timedelta(hours=2),
+                    None,
+                    [(None, "placement_staff", "INSTITUTION", None)],
+                ),
+                (
+                    stu_cs1_uid,
+                    "active",
+                    None,
+                    None,
+                    [
+                        (None, "student", "SELF", stu_cs1_uid),
+                        # Deliberately ALSO grant placement_staff so Test 13 proves
+                        # self-verification stays blocked regardless of admin role!
+                        (None, "placement_staff", "INSTITUTION", None),
+                    ],
+                ),
+                (stu_cs2_uid, "active", None, None, [(None, "student", "SELF", stu_cs2_uid)]),
+                (stu_cs3_uid, "active", None, None, [(None, "student", "SELF", stu_cs3_uid)]),
+            ]
+
+            for uid, mstatus, ends_at, mid_override, bindings in memberships_cfg:
+                mid = mid_override or uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, ends_at, approved_at) "
+                        "VALUES (:id, :ta, :u, :ms, :now, :end, :now)"
+                    ),
+                    {
+                        "id": mid,
+                        "ta": tenant_a,
+                        "u": uid,
+                        "ms": mstatus,
+                        "now": now - timedelta(days=1),
+                        "end": ends_at,
+                    },
+                )
+                for mra_id, rk, stype, scid in bindings:
+                    await sa.execute(
+                        text(
+                            "INSERT INTO membership_role_assignments "
+                            "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                            "VALUES (:id, :ta, :mid, :rid, :st, :sid)"
+                        ),
+                        {
+                            "id": mra_id or uuid.uuid4(),
+                            "ta": tenant_a,
+                            "mid": mid,
+                            "rid": roles[rk],
+                            "st": stype,
+                            "sid": scid,
+                        },
+                    )
+
+            # Admissions + SIS conversion for CS1, CS2, CS3
+            cyc_id = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status) VALUES "
+                    "(:id, :ta, :y, 'Intake 2026', 'INT19T', '2026-01-01', '2027-06-30', "
+                    "'2026-01-01', '2027-06-30', 'open')"
+                ),
+                {"id": cyc_id, "ta": tenant_a, "y": year_a},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id) VALUES (:id, :ta, :cid, :pcs)"
+                ),
+                {"id": uuid.uuid4(), "ta": tenant_a, "cid": cyc_id, "pcs": prog_cs},
+            )
+            for idx, (sid, uid, full_n, snum) in enumerate(
+                (
+                    (stu_cs1_id, stu_cs1_uid, "CS Student One", "STU-2026-800001"),
+                    (stu_cs2_id, stu_cs2_uid, "CS Student Two", "STU-2026-800002"),
+                    (stu_cs3_id, stu_cs3_uid, "CS Student Three", "STU-2026-800003"),
+                ),
+                start=1,
+            ):
+                aplt_id = uuid.uuid4()
+                appl_id = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO applicants "
+                        "(id, tenant_id, full_name, normalized_email, status) "
+                        "VALUES (:id, :ta, :fn, :em, 'active')"
+                    ),
+                    {"id": aplt_id, "ta": tenant_a, "fn": full_n, "em": f"t19_{idx}@ex.org"},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO applications "
+                        "(id, tenant_id, application_number, cycle_id, applicant_id, "
+                        "program_id, status) VALUES "
+                        "(:id, :ta, :ano, :cid, :aplt, :pid, 'approved')"
+                    ),
+                    {
+                        "id": appl_id,
+                        "ta": tenant_a,
+                        "ano": f"APP19T-{idx}",
+                        "cid": cyc_id,
+                        "aplt": aplt_id,
+                        "pid": prog_cs,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO students (id, tenant_id, student_number, "
+                        "admission_application_id, applicant_id, user_id, preferred_name, "
+                        "status, enrolled_at) VALUES "
+                        "(:id, :ta, :snum, :aid, :aplt, :uid, :fn, 'enrolled', :now)"
+                    ),
+                    {
+                        "id": sid,
+                        "ta": tenant_a,
+                        "snum": snum,
+                        "aid": appl_id,
+                        "aplt": aplt_id,
+                        "uid": uid,
+                        "fn": full_n,
+                        "now": now,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_academic_associations "
+                        "(id, tenant_id, student_id, academic_year_id, program_id, "
+                        "department_id, cohort_label, academic_status, is_primary, "
+                        "effective_from) VALUES "
+                        "(:id, :ta, :sid, :y, :pid, :did, '2026-2030', 'active', true, "
+                        "'2026-07-01')"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "sid": sid,
+                        "y": year_a,
+                        "pid": prog_cs,
+                        "did": dept_cs,
+                    },
+                )
+
+        # Tenant B placement officer (active in Tenant B)
+        async with app_db.tenant_session(ctx_b) as sb:
+            await sb.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) "
+                    "VALUES (:db, :tb, 'CS', 'Beta CS', 'active')"
+                ),
+                {"db": dept_b, "tb": tenant_b},
+            )
+            mb = uuid.uuid4()
+            await sb.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:id, :tb, :u, 'active', :now, :now)"
+                ),
+                {"id": mb, "tb": tenant_b, "u": plc_b_uid, "now": now},
+            )
+            await sb.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                    "VALUES (:id, :tb, :mid, :rid, 'INSTITUTION', NULL)"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "tb": tenant_b,
+                    "mid": mb,
+                    "rid": roles["placement_staff"],
+                },
+            )
+
+        app = create_app(app_settings)
+        app.state.db_manager = app_db
+
+        open_at = (now - timedelta(hours=2)).isoformat()
+        close_at = (now + timedelta(days=10)).isoformat()
+
+        async with (
+            _login(
+                app, email="plc@alpha19t.edu", password="CampusOS19T2026!", tenant_id=tenant_a
+            ) as plc_c,
+            _login(
+                app, email="cs1@alpha19t.edu", password="CampusOS19T2026!", tenant_id=tenant_a
+            ) as cs1_c,
+            _login(
+                app, email="cs2@alpha19t.edu", password="CampusOS19T2026!", tenant_id=tenant_a
+            ) as cs2_c,
+            _login(
+                app, email="cs3@alpha19t.edu", password="CampusOS19T2026!", tenant_id=tenant_a
+            ) as cs3_c,
+        ):
+            emp = (
+                await plc_c.post(
+                    "/api/v1/placement/employers",
+                    json={"name": "RBAC Security Corp", "industry": "Systems"},
+                )
+            ).json()
+            opp = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp["id"],
+                        "department_id": str(dept_cs),
+                        "title": "PostgreSQL Security Engineer",
+                        "eligible_department_ids": [str(dept_cs)],
+                        "eligible_program_ids": [str(prog_cs)],
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            assert (
+                await plc_c.post(
+                    f"/api/v1/placement/opportunities/{opp['id']}/transition",
+                    json={"target_status": "open"},
+                )
+            ).status_code == 200
+
+            app1 = (
+                await cs1_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp["id"], "submit_immediately": True},
+                )
+            ).json()
+            app2 = (
+                await cs2_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp["id"], "submit_immediately": True},
+                )
+            ).json()
+            app3 = (
+                await cs3_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp["id"], "submit_immediately": True},
+                )
+            ).json()
+            assert app1["eligibility_status"] == "requires_review"
+            assert app2["eligibility_status"] == "requires_review"
+            assert app3["eligibility_status"] == "requires_review"
+
+            async def _direct_sql_verify_pass(
+                target_app_id: str,
+                verifier_uid: uuid.UUID,
+                *,
+                new_elig: str,
+                old_elig: str,
+                new_status: str,
+                old_status: str,
+                notes: str,
+            ) -> None:
+                async with app_db.tenant_session(ctx_a) as sa_ok:
+                    await sa_ok.execute(
+                        text(
+                            "UPDATE placement_applications "
+                            "SET eligibility_status = :ne, status = :ns, "
+                            "eligibility_verified_by_user_id = :u, "
+                            "eligibility_verified_at = now(), "
+                            "eligibility_verification_notes = :notes "
+                            "WHERE id = :aid"
+                        ),
+                        {
+                            "ne": new_elig,
+                            "ns": new_status,
+                            "u": verifier_uid,
+                            "notes": notes,
+                            "aid": target_app_id,
+                        },
+                    )
+                    await sa_ok.execute(
+                        text(
+                            "INSERT INTO placement_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:id, :ta, 'application', :eid, :actor, "
+                            "'application_eligibility_verified', "
+                            "CAST(:prev AS jsonb), CAST(:new AS jsonb), :reason)"
+                        ),
+                        {
+                            "id": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": target_app_id,
+                            "actor": verifier_uid,
+                            "prev": (
+                                f'{{"eligibility_status": "{old_elig}", "status": "{old_status}"}}'
+                            ),
+                            "new": (
+                                f'{{"eligibility_status": "{new_elig}", "status": "{new_status}"}}'
+                            ),
+                            "reason": notes,
+                        },
+                    )
+                    if new_status != old_status:
+                        await sa_ok.execute(
+                            text(
+                                "INSERT INTO placement_application_status_history "
+                                "(id, tenant_id, application_id, from_status, to_status, "
+                                "reason, actor_user_id) VALUES "
+                                "(:id, :ta, :eid, :fs, :ts, :reason, :actor)"
+                            ),
+                            {
+                                "id": uuid.uuid4(),
+                                "ta": tenant_a,
+                                "eid": target_app_id,
+                                "fs": old_status,
+                                "ts": new_status,
+                                "reason": notes,
+                                "actor": verifier_uid,
+                            },
+                        )
+
+            async def _direct_sql_verify_fail(
+                target_app_id: str,
+                verifier_uid: uuid.UUID,
+                marker: str,
+            ) -> None:
+                async with app_db.tenant_session(ctx_a) as sa_err:
+                    with pytest.raises(DBAPIError) as exc_info:
+                        await sa_err.execute(
+                            text(
+                                "UPDATE placement_applications "
+                                "SET eligibility_status = 'eligible', "
+                                "eligibility_verified_by_user_id = :u, "
+                                "eligibility_verified_at = now(), "
+                                "eligibility_verification_notes = 'Unauthorized verify try' "
+                                "WHERE id = :aid"
+                            ),
+                            {"u": verifier_uid, "aid": target_app_id},
+                        )
+                        await sa_err.commit()
+                    assert marker in _extract_pg_err(exc_info.value)[2], (
+                        f"Expected {marker}, got {_extract_pg_err(exc_info.value)}"
+                    )
+                    await sa_err.rollback()
+
+            # ---- Items 4-13: Direct-SQL campusos_app Denied Verifiers ----
+            # 4. Active student without permission verifying another student's app
+            await _direct_sql_verify_fail(
+                app1["id"], stu_cs2_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 5. Active faculty without permission
+            await _direct_sql_verify_fail(
+                app1["id"], fac_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 6. Active registrar without placement.eligibility.evaluate permission
+            await _direct_sql_verify_fail(
+                app1["id"], reg_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 7. Department head assigned to DIFFERENT department (ME HOD on CS application)
+            await _direct_sql_verify_fail(
+                app1["id"], hod_me_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 8. Active membership with zero role assignments
+            await _direct_sql_verify_fail(
+                app1["id"], norole_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 9. Combined roles (registrar INSTITUTION + ME HOD DEPARTMENT) cannot bypass binding
+            await _direct_sql_verify_fail(
+                app1["id"], combo_bad_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # 10. Suspended membership with placement_staff role
+            await _direct_sql_verify_fail(
+                app1["id"], susp_uid, "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP"
+            )
+            # 11. Expired active membership with placement_staff role
+            await _direct_sql_verify_fail(
+                app1["id"], exp_uid, "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP"
+            )
+            # 12. Cross-tenant active membership
+            await _direct_sql_verify_fail(
+                app1["id"], plc_b_uid, "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP"
+            )
+            # 13. Self-verification denied EVEN when applicant holds placement_staff binding!
+            await _direct_sql_verify_fail(
+                app1["id"], stu_cs1_uid, "PLACEMENT_SELF_ELIGIBILITY_VERIFICATION_FORBIDDEN"
+            )
+
+            # ---- Items 1-3: Direct-SQL campusos_app Allowed Verifiers ----
+            # 1. university_admin (INSTITUTION scope)
+            await _direct_sql_verify_pass(
+                app1["id"],
+                admin_uid,
+                new_elig="eligible",
+                old_elig="requires_review",
+                new_status="submitted",
+                old_status="submitted",
+                notes="Verified directly by University Admin.",
+            )
+            # 2. placement_staff (INSTITUTION scope)
+            await _direct_sql_verify_pass(
+                app2["id"],
+                plc_uid,
+                new_elig="eligible",
+                old_elig="requires_review",
+                new_status="submitted",
+                old_status="submitted",
+                notes="Verified directly by Placement Staff.",
+            )
+            # 3. department_head (DEPARTMENT matching NEW.department_id)
+            await _direct_sql_verify_pass(
+                app3["id"],
+                hod_cs_uid,
+                new_elig="eligible",
+                old_elig="requires_review",
+                new_status="submitted",
+                old_status="submitted",
+                notes="Verified directly by CS Department Head.",
+            )
+
+            # ---- Items 16-19: Immutability, Snapshot, Subsequent Ineligible Correction ----
+            # 16. Metadata rewrite without transition rejected
+            async with app_db.tenant_session(ctx_a) as sa_imm:
+                with pytest.raises(DBAPIError) as e_imm:
+                    await sa_imm.execute(
+                        text(
+                            "UPDATE placement_applications "
+                            "SET eligibility_verification_notes = 'Tampered note' WHERE id = :id"
+                        ),
+                        {"id": app3["id"]},
+                    )
+                    await sa_imm.commit()
+                assert (
+                    "PLACEMENT_ELIGIBILITY_VERIFICATION_METADATA_IMMUTABLE"
+                    in _extract_pg_err(e_imm.value)[2]
+                )
+                await sa_imm.rollback()
+
+            # 17. Deferred audit snapshot rejects spoofed actor or status
+            async with app_db.tenant_session(ctx_a) as sa_bad_aud:
+                await sa_bad_aud.execute(
+                    text(
+                        "UPDATE placement_applications "
+                        "SET eligibility_status = 'ineligible', status = 'rejected', "
+                        "eligibility_verified_by_user_id = :u, eligibility_verified_at = now(), "
+                        "eligibility_verification_notes = 'Audit check correction' WHERE id = :id"
+                    ),
+                    {"u": hod_cs_uid, "id": app3["id"]},
+                )
+                await sa_bad_aud.execute(
+                    text(
+                        "INSERT INTO placement_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json, reason) VALUES "
+                        "(:id, :ta, 'application', :eid, :actor, "
+                        "'application_eligibility_verified', "
+                        'CAST(\'{"eligibility_status": "eligible", '
+                        '"status": "submitted"}\' AS jsonb), '
+                        'CAST(\'{"eligibility_status": "ineligible", '
+                        '"status": "submitted"}\' AS jsonb), '
+                        "'Audit check correction')"
+                    ),
+                    {"id": uuid.uuid4(), "ta": tenant_a, "eid": app3["id"], "actor": hod_cs_uid},
+                )
+                with pytest.raises(DBAPIError) as e_bad_aud:
+                    await sa_bad_aud.commit()
+                assert "PLACEMENT_ELIGIBILITY_AUDIT_REQUIRED" in _extract_pg_err(e_bad_aud.value)[2]
+                await sa_bad_aud.rollback()
+
+            # 19. Rollback left app3 untouched as eligible / submitted verified by hod_cs_uid
+            async with app_db.tenant_session(ctx_a) as sa_chk_rb:
+                rb_state = (
+                    await sa_chk_rb.execute(
+                        text(
+                            "SELECT eligibility_status, status, eligibility_verified_by_user_id "
+                            "FROM placement_applications WHERE id = :id"
+                        ),
+                        {"id": app3["id"]},
+                    )
+                ).one()
+                assert rb_state == ("eligible", "submitted", hod_cs_uid)
+
+            # 18. Valid subsequent ineligible correction by matching CS HOD succeeds & records audit
+            await _direct_sql_verify_pass(
+                app3["id"],
+                hod_cs_uid,
+                new_elig="ineligible",
+                old_elig="eligible",
+                new_status="rejected",
+                old_status="submitted",
+                notes="CS HOD revoked eligibility after backlog audit.",
+            )
+
+            # ---- Item 14: Deterministic Concurrent Role-Assignment Revocation vs Verification ----
+            # Create a second open opportunity so CS2 and CS3 can submit fresh apps
+            opp_c1 = (
+                await plc_c.post(
+                    "/api/v1/placement/opportunities",
+                    json={
+                        "employer_id": emp["id"],
+                        "department_id": str(dept_cs),
+                        "title": "Concurrency Opp One",
+                        "eligible_department_ids": [str(dept_cs)],
+                        "applications_open_at": open_at,
+                        "applications_close_at": close_at,
+                    },
+                )
+            ).json()
+            assert (
+                await plc_c.post(
+                    f"/api/v1/placement/opportunities/{opp_c1['id']}/transition",
+                    json={"target_status": "open"},
+                )
+            ).status_code == 200
+            app_race_1 = (
+                await cs2_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_c1["id"], "submit_immediately": True},
+                )
+            ).json()
+            app_race_2 = (
+                await cs3_c.post(
+                    "/api/v1/placement/me/applications",
+                    json={"opportunity_id": opp_c1["id"], "submit_immediately": True},
+                )
+            ).json()
+
+            # Case 14b FIRST (before revoking plc_race_mra_id!):
+            # Placement TX1 verifies app_race_1 using plc_race_uid -> holds FOR SHARE OF mra ->
+            # Admin TX2 attempts to revoke plc_race_mra_id -> TX2 deterministically blocks on Lock
+            # until TX1 commits cleanly!
+            tx1_locked_b = asyncio.Event()
+            release_tx1_b = asyncio.Event()
+
+            async def _placement_verify_holds_mra() -> None:
+                async with app_db.tenant_session(ctx_a) as sa_v:
+                    await sa_v.execute(
+                        text(
+                            "UPDATE placement_applications "
+                            "SET eligibility_status = 'eligible', "
+                            "eligibility_verified_by_user_id = :u, "
+                            "eligibility_verified_at = now(), "
+                            "eligibility_verification_notes = 'Active role before revoke' "
+                            "WHERE id = :aid"
+                        ),
+                        {"u": plc_race_uid, "aid": app_race_1["id"]},
+                    )
+                    await sa_v.execute(
+                        text(
+                            "INSERT INTO placement_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:id, :ta, 'application', :eid, :actor, "
+                            "'application_eligibility_verified', "
+                            'CAST(\'{"eligibility_status": "requires_review", '
+                            '"status": "submitted"}\' AS jsonb), '
+                            'CAST(\'{"eligibility_status": "eligible", '
+                            '"status": "submitted"}\' AS jsonb), '
+                            "'Active role before revoke')"
+                        ),
+                        {
+                            "id": uuid.uuid4(),
+                            "ta": tenant_a,
+                            "eid": app_race_1["id"],
+                            "actor": plc_race_uid,
+                        },
+                    )
+                    tx1_locked_b.set()
+                    await release_tx1_b.wait()
+
+            async def _admin_revoke_blocked_by_share() -> None:
+                await tx1_locked_b.wait()
+                async with app_db.tenant_session(ctx_a) as sa_r:
+                    pid_r = int((await sa_r.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+                    async def _obs_r() -> None:
+                        await _wait_for_pg_lock_waiter(app_db, backend_pid=pid_r)
+                        release_tx1_b.set()
+
+                    obs_task = asyncio.create_task(_obs_r())
+                    try:
+                        await sa_r.execute(
+                            text(
+                                "UPDATE membership_role_assignments "
+                                "SET revoked_at = now(), revocation_reason = 'Concurrent revoke' "
+                                "WHERE id = :mra AND tenant_id = :ta"
+                            ),
+                            {"mra": plc_race_mra_id, "ta": tenant_a},
+                        )
+                    finally:
+                        await obs_task
+
+            await asyncio.gather(_placement_verify_holds_mra(), _admin_revoke_blocked_by_share())
+
+            # Note: plc_race_mra_id is now revoked -> later direct verify attempt by plc_race_uid
+            # immediately fails PLACEMENT_VERIFIER_PERMISSION_DENIED!
+            await _direct_sql_verify_fail(
+                app_race_2["id"], plc_race_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+
+            # Case 14a: Admin TX1 locks hod_cs_mra_id FOR UPDATE -> Placement TX2 blocks on Lock ->
+            # Admin TX1 revokes hod_cs_mra_id & commits -> TX2 unblocks & fails
+            # PLACEMENT_VERIFIER_PERMISSION_DENIED!
+            mra_locked = asyncio.Event()
+            release_mra = asyncio.Event()
+
+            async def _admin_revoke_mra_first() -> None:
+                async with app_db.tenant_session(ctx_a) as sa1:
+                    await sa1.execute(
+                        text(
+                            "SELECT id FROM membership_role_assignments "
+                            "WHERE id = :mra AND tenant_id = :ta FOR UPDATE"
+                        ),
+                        {"mra": hod_cs_mra_id, "ta": tenant_a},
+                    )
+                    mra_locked.set()
+                    await release_mra.wait()
+                    await sa1.execute(
+                        text(
+                            "UPDATE membership_role_assignments "
+                            "SET revoked_at = now(), revocation_reason = 'Race test' "
+                            "WHERE id = :mra AND tenant_id = :ta"
+                        ),
+                        {"mra": hod_cs_mra_id, "ta": tenant_a},
+                    )
+
+            async def _placement_verify_blocked_by_mra() -> str:
+                await mra_locked.wait()
+                async with app_db.tenant_session(ctx_a) as sa2:
+                    pid2 = int((await sa2.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+                    async def _obs_mra() -> None:
+                        await _wait_for_pg_lock_waiter(app_db, backend_pid=pid2)
+                        release_mra.set()
+
+                    obs_task = asyncio.create_task(_obs_mra())
+                    try:
+                        await sa2.execute(
+                            text(
+                                "UPDATE placement_applications "
+                                "SET eligibility_status = 'eligible', "
+                                "eligibility_verified_by_user_id = :u, "
+                                "eligibility_verified_at = now(), "
+                                "eligibility_verification_notes = 'Verify after role revoke' "
+                                "WHERE id = :aid"
+                            ),
+                            {"u": hod_cs_uid, "aid": app_race_2["id"]},
+                        )
+                        return "unexpected_success"
+                    except DBAPIError as exc:
+                        await sa2.rollback()
+                        return _extract_pg_err(exc)[2]
+                    finally:
+                        await obs_task
+
+            _, mra_err = await asyncio.gather(
+                _admin_revoke_mra_first(), _placement_verify_blocked_by_mra()
+            )
+            assert "PLACEMENT_VERIFIER_PERMISSION_DENIED" in mra_err, mra_err
+
+            # ---- Item 15: Deterministic Membership Revocation vs Verification Regression ----
+            mem_locked = asyncio.Event()
+            release_mem = asyncio.Event()
+
+            async def _admin_revoke_mem_first() -> None:
+                async with app_db.tenant_session(ctx_a) as sa1:
+                    await sa1.execute(
+                        text(
+                            "SELECT id FROM institutional_memberships "
+                            "WHERE id = :mid AND tenant_id = :ta FOR UPDATE"
+                        ),
+                        {"mid": plc_mem_id, "ta": tenant_a},
+                    )
+                    mem_locked.set()
+                    await release_mem.wait()
+                    await sa1.execute(
+                        text(
+                            "UPDATE institutional_memberships "
+                            "SET status = 'revoked', revoked_at = now() WHERE id = :mid"
+                        ),
+                        {"mid": plc_mem_id},
+                    )
+
+            async def _placement_verify_blocked_by_mem() -> str:
+                await mem_locked.wait()
+                async with app_db.tenant_session(ctx_a) as sa2:
+                    pid2 = int((await sa2.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+                    async def _obs_mem() -> None:
+                        await _wait_for_pg_lock_waiter(app_db, backend_pid=pid2)
+                        release_mem.set()
+
+                    obs_task = asyncio.create_task(_obs_mem())
+                    try:
+                        await sa2.execute(
+                            text(
+                                "UPDATE placement_applications "
+                                "SET eligibility_status = 'eligible', "
+                                "eligibility_verified_by_user_id = :u, "
+                                "eligibility_verified_at = now(), "
+                                "eligibility_verification_notes = 'Verify after mem revoke' "
+                                "WHERE id = :aid"
+                            ),
+                            {"u": plc_uid, "aid": app_race_2["id"]},
+                        )
+                        return "unexpected_success"
+                    except DBAPIError as exc:
+                        await sa2.rollback()
+                        return _extract_pg_err(exc)[2]
+                    finally:
+                        await obs_task
+
+            _, mem_err = await asyncio.gather(
+                _admin_revoke_mem_first(), _placement_verify_blocked_by_mem()
+            )
+            assert "PLACEMENT_INVALID_VERIFIER_MEMBERSHIP" in mem_err, mem_err
+
+            # ---- Item 20: Alembic 0028 -> 0027 -> 0028 round-trip ----
+            _run_alembic(migration_url, "downgrade", "20261227_0027")
+            # Under pre-0028 (0027), registrar (active membership without permission) was not
+            # blocked by the permission check (only audit/membership). Verify 0027 downgrade
+            # restored cleanly, then roll back cleanly and re-upgrade to 0028 and verify block!
+            async with app_db.tenant_session(ctx_a) as sa_27:
+                await sa_27.execute(
+                    text(
+                        "UPDATE placement_applications "
+                        "SET eligibility_status = 'eligible', "
+                        "eligibility_verified_by_user_id = :u, "
+                        "eligibility_verified_at = now(), "
+                        "eligibility_verification_notes = 'Pre-0028 check' "
+                        "WHERE id = :aid"
+                    ),
+                    {"u": reg_uid, "aid": app_race_2["id"]},
+                )
+                await sa_27.rollback()
+
+            _run_alembic(migration_url, "upgrade", "head")
+            await _direct_sql_verify_fail(
+                app_race_2["id"], reg_uid, "PLACEMENT_VERIFIER_PERMISSION_DENIED"
+            )
+            # Confirm historical verified records remain intact after round-trip
+            async with app_db.tenant_session(ctx_a) as sa_preserve:
+                app1_row = (
+                    await sa_preserve.execute(
+                        text(
+                            "SELECT eligibility_status, eligibility_verified_by_user_id "
+                            "FROM placement_applications WHERE id = :id"
+                        ),
+                        {"id": app1["id"]},
+                    )
+                ).one()
+                assert app1_row == ("eligible", admin_uid)
     finally:
         await app_db.dispose()
         await mig_db.dispose()
