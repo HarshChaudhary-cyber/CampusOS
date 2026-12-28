@@ -619,7 +619,31 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
             ).scalar_one()
             assert cnt == 0
 
-        # Alembic 0030 -> 0029 -> 0030 hardening roundtrip
+        # Alembic 0031 -> 0030 -> 0031 hardening roundtrip
+        _run_alembic(migration_url, "downgrade", "20261228_0030")
+        async with mig_db.unscoped_session() as s:
+            prosrc_30 = (
+                await s.execute(
+                    text(
+                        "SELECT prosrc FROM pg_proc "
+                        "WHERE proname='campusos_enforce_ssvc_request_rules'"
+                    )
+                )
+            ).scalar_one()
+            assert "source_assign_mra_id" not in prosrc_30
+        _run_alembic(migration_url, "upgrade", "20261228_0031")
+        async with mig_db.unscoped_session() as s:
+            prosrc_31 = (
+                await s.execute(
+                    text(
+                        "SELECT prosrc FROM pg_proc "
+                        "WHERE proname='campusos_enforce_ssvc_request_rules'"
+                    )
+                )
+            ).scalar_one()
+            assert "source_assign_mra_id" in prosrc_31
+
+        # Alembic 0031 -> 0029 -> 0031 hardening roundtrip
         _run_alembic(migration_url, "downgrade", "20261228_0029")
         async with mig_db.unscoped_session() as s:
             col_gone = (
@@ -632,7 +656,7 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert col_gone is False
-        _run_alembic(migration_url, "upgrade", "20261228_0030")
+        _run_alembic(migration_url, "upgrade", "20261228_0031")
         async with mig_db.unscoped_session() as s:
             col_back = (
                 await s.execute(
@@ -645,7 +669,7 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
             ).scalar_one()
             assert col_back is True
 
-        # Alembic 0030 -> 0028 -> head full module roundtrip
+        # Alembic 0031 -> 0028 -> head full module roundtrip
         _run_alembic(migration_url, "downgrade", "20261227_0028")
         async with mig_db.unscoped_session() as s:
             for tbl in SSVC_TABLES:
@@ -2181,3 +2205,779 @@ async def test_ssvc_020r_concurrency_barriers_privacy_and_scope() -> None:
             ],
             expected_err="STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED",
         )
+
+
+@pytest.mark.asyncio
+async def test_ssvc_020s_reassignment_scope_and_audit_reason_integrity() -> None:
+    async with _ssvc_env() as env:
+        app = env["app"]
+        app_db: DatabaseManager = env["app_db"]
+        mig_db: DatabaseManager = env["mig_db"]
+        ta: UUID = env["tenant_alpha"]
+        dept_cs: UUID = env["dept_cs"]
+        dept_me: UUID = env["dept_me"]
+        support_id: UUID = env["support_id"]
+        hod_cs_id: UUID = env["hod_cs_id"]
+        faculty_id: UUID = env["faculty_id"]
+        beta_support_id: UUID = env["beta_support_id"]
+        stu_a_id: UUID = env["student_a_id"]
+        stu_a_uid: UUID = env["student_a_user_id"]
+        pw_hash: str = Argon2PasswordService().hash_password("CorrectHorse!23")
+
+        ctx_a = TenantContext(tenant_id=ta, tenant_slug="alpha-020s", source="020s-test")
+
+        # Seed extra users + dept_ee for multi-department and non-composition testing:
+        # 1. hod_me_uid: HOD scoped ONLY to dept_me
+        # 2. dual_hod_uid: Two active HOD bindings (dept_cs + dept_me)
+        # 3. combo_uid: Registrar (INSTITUTION, no assign) + HOD(dept_cs) + Faculty(dept_me)
+        dept_ee = uuid.uuid4()
+        hod_me_uid = uuid.uuid4()
+        dual_hod_uid = uuid.uuid4()
+        combo_uid = uuid.uuid4()
+        dual_hod_mid = uuid.uuid4()
+        dual_hod_me_mra_id = uuid.uuid4()
+
+        async with mig_db.unscoped_session() as sm:
+            r_rows = {
+                str(k): v for k, v in (await sm.execute(text("SELECT key, id FROM roles"))).all()
+            }
+            for uid, em, fn in (
+                (hod_me_uid, "hod.me@alpha.edu", "HOD ME"),
+                (dual_hod_uid, "dual.hod@alpha.edu", "Dual HOD CS+ME"),
+                (combo_uid, "combo@alpha.edu", "Combo NoMix User"),
+            ):
+                await sm.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, :em, :fn, 'active', true)"
+                    ),
+                    {"uid": uid, "em": em, "fn": fn},
+                )
+                await sm.execute(
+                    text(
+                        "INSERT INTO user_credentials "
+                        "(id, user_id, provider_type, password_hash, "
+                        "password_updated_at, failed_attempts) "
+                        "VALUES (:cid, :uid, 'local_password', :ph, now(), 0)"
+                    ),
+                    {"cid": uuid.uuid4(), "uid": uid, "ph": pw_hash},
+                )
+
+        async def _seed_req(s, req_num: str, cat_id: UUID, dept_id: UUID | None) -> UUID:
+            rid = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_requests "
+                    "(id, tenant_id, request_number, category_id, student_id, "
+                    "requester_user_id, created_by_user_id, updated_by_user_id, "
+                    "department_id, subject, description, status) VALUES "
+                    "(:rid, :ta, :rn, :cid, :sid, :uid, :uid, :uid, :did, "
+                    "'020S ticket', 'Testing scope & audit reason integrity', 'submitted')"
+                ),
+                {
+                    "rid": rid,
+                    "ta": ta,
+                    "rn": req_num,
+                    "cid": cat_id,
+                    "sid": stu_a_id,
+                    "uid": stu_a_uid,
+                    "did": dept_id,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_status_history "
+                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                    "reason, public_reason) VALUES "
+                    "(:hid, :ta, :rid, NULL, 'submitted', :uid, 'Submitted', 'Submitted')"
+                ),
+                {"hid": uuid.uuid4(), "ta": ta, "rid": rid, "uid": stu_a_uid},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO student_service_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "new_value_json) VALUES (:eid, :ta, 'request', :rid, :uid, "
+                    "'request_submitted', CAST(:nv AS jsonb))"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": ta,
+                    "rid": rid,
+                    "uid": stu_a_uid,
+                    "nv": (
+                        f'{{"request_number": "{req_num}", "priority": "normal", '
+                        '"status": "submitted"}'
+                    ),
+                },
+            )
+            return rid
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) "
+                    "VALUES (:dee, :ta, 'EE', 'Electrical Engineering', 'active')"
+                ),
+                {"dee": dept_ee, "ta": ta},
+            )
+            hod_me_mid = uuid.uuid4()
+            combo_mid = uuid.uuid4()
+            for mid, uid in (
+                (hod_me_mid, hod_me_uid),
+                (dual_hod_mid, dual_hod_uid),
+                (combo_mid, combo_uid),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', now(), now())"
+                    ),
+                    {"mid": mid, "ta": ta, "uid": uid},
+                )
+            await sa.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) VALUES "
+                    "(:id1, :ta, :m_me, :r_hod, 'DEPARTMENT', :dme), "
+                    "(:id2, :ta, :m_dual, :r_hod, 'DEPARTMENT', :dcs), "
+                    "(:id3, :ta, :m_dual, :r_hod, 'DEPARTMENT', :dme), "
+                    "(:id4, :ta, :m_cmb, :r_reg, 'INSTITUTION', NULL), "
+                    "(:id5, :ta, :m_cmb, :r_hod, 'DEPARTMENT', :dcs), "
+                    "(:id6, :ta, :m_cmb, :r_fac, 'DEPARTMENT', :dme)"
+                ),
+                {
+                    "id1": uuid.uuid4(),
+                    "id2": uuid.uuid4(),
+                    "id3": dual_hod_me_mra_id,
+                    "id4": uuid.uuid4(),
+                    "id5": uuid.uuid4(),
+                    "id6": uuid.uuid4(),
+                    "ta": ta,
+                    "m_me": hod_me_mid,
+                    "m_dual": dual_hod_mid,
+                    "m_cmb": combo_mid,
+                    "r_hod": r_rows["department_head"],
+                    "r_reg": r_rows["registrar"],
+                    "r_fac": r_rows["faculty"],
+                    "dcs": dept_cs,
+                    "dme": dept_me,
+                },
+            )
+
+            cat_cs = uuid.uuid4()
+            cat_cen = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO student_service_categories "
+                    "(id, tenant_id, code, name, department_id, default_priority, status) VALUES "
+                    "(:ccs, :ta, 'S20_CS', 'CS 020S Cat', :dcs, 'normal', 'active'), "
+                    "(:ccn, :ta, 'S20_CN', 'Central 020S Cat', NULL, 'normal', 'active')"
+                ),
+                {"ccs": cat_cs, "ccn": cat_cen, "ta": ta, "dcs": dept_cs},
+            )
+
+            req_cs = await _seed_req(sa, "SSR-020S-CS", cat_cs, dept_cs)
+            req_cen = await _seed_req(sa, "SSR-020S-CN", cat_cen, None)
+            req_reasons = await _seed_req(sa, "SSR-020S-RSN", cat_cs, dept_cs)
+            req_020s_conc = await _seed_req(sa, "SSR-020S-CONC", cat_cs, dept_cs)
+
+            # Part A: Cross-department reassignment authorization (direct SQL via campusos_app)
+            async def _attempt_reassign(
+                rid: UUID,
+                actor: UUID,
+                old_dept: UUID | None,
+                new_dept: UUID | None,
+                assignee: UUID | None = None,
+            ) -> None:
+                ev = (
+                    "unassigned"
+                    if (new_dept is None and assignee is None)
+                    else ("assigned" if old_dept is None else "reassigned")
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET department_id = :nd, assigned_to_user_id = CAST(:asg AS uuid), "
+                        "assigned_at = CASE WHEN CAST(:asg AS uuid) IS NOT NULL "
+                        "THEN now() ELSE NULL END, "
+                        "assigned_by_user_id = CASE WHEN CAST(:asg AS uuid) IS NOT NULL "
+                        "THEN CAST(:act AS uuid) ELSE NULL END, "
+                        "updated_by_user_id = CAST(:act AS uuid) WHERE id = :rid"
+                    ),
+                    {"nd": new_dept, "asg": assignee, "act": actor, "rid": rid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_assignments "
+                        "(id, tenant_id, request_id, event_type, "
+                        "from_department_id, to_department_id, "
+                        "from_assignee_user_id, to_assignee_user_id, actor_user_id, reason) "
+                        "VALUES (:aid, :ta, :rid, :evt, :fd, :td, NULL, :asg, :act, 'Valid move')"
+                    ),
+                    {
+                        "aid": uuid.uuid4(),
+                        "ta": ta,
+                        "rid": rid,
+                        "evt": ev,
+                        "fd": old_dept,
+                        "td": new_dept,
+                        "asg": assignee,
+                        "act": actor,
+                    },
+                )
+                old_d_json = f'"{old_dept}"' if old_dept else "null"
+                new_d_json = f'"{new_dept}"' if new_dept else "null"
+                new_a_json = f'"{assignee}"' if assignee else "null"
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json, reason) VALUES "
+                        "(:eid, :ta, 'request', :rid, :act, :actn, "
+                        "CAST(:pv AS jsonb), CAST(:nv AS jsonb), 'Valid move')"
+                    ),
+                    {
+                        "eid": uuid.uuid4(),
+                        "ta": ta,
+                        "rid": rid,
+                        "act": actor,
+                        "actn": f"request_{ev}",
+                        "pv": f'{{"department_id": {old_d_json}, "assigned_to_user_id": null}}',
+                        "nv": (
+                            f'{{"department_id": {new_d_json}, '
+                            f'"assigned_to_user_id": {new_a_json}}}'
+                        ),
+                    },
+                )
+
+            # A1. Source-only HOD (CS), Target-only HOD (ME), Combo user (Registrar+HOD_CS+Fac_ME),
+            #     and cross-tenant support denied on CS -> ME
+            for bad_actor, err_code in (
+                (hod_cs_id, "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED"),
+                (hod_me_uid, "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED"),
+                (combo_uid, "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED"),
+                (beta_support_id, "STUDENT_SERVICE_INVALID_ACTOR_MEMBERSHIP"),
+            ):
+                with pytest.raises(DBAPIError) as exc_bad:
+                    async with sa.begin_nested():
+                        await _attempt_reassign(req_cs, bad_actor, dept_cs, dept_me)
+                assert err_code in _extract_pg_err(exc_bad.value)[2]
+
+            # A2. Dual-department HOD (CS + ME) CANNOT move CS -> EE, CS -> NULL, or NULL -> ME
+            for src_r, src_d, dst_d in (
+                (req_cs, dept_cs, dept_ee),
+                (req_cs, dept_cs, None),
+                (req_cen, None, dept_me),
+            ):
+                with pytest.raises(DBAPIError) as exc_lim:
+                    async with sa.begin_nested():
+                        await _attempt_reassign(src_r, dual_hod_uid, src_d, dst_d)
+                assert (
+                    "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED" in _extract_pg_err(exc_lim.value)[2]
+                )
+
+            # A3. Dual-department HOD cannot assign ineligible target-dept staff (hod_cs / faculty)
+            for bad_assignee in (hod_cs_id, faculty_id):
+                with pytest.raises(DBAPIError) as exc_asg:
+                    async with sa.begin_nested():
+                        await _attempt_reassign(
+                            req_cs, dual_hod_uid, dept_cs, dept_me, assignee=bad_assignee
+                        )
+                assert (
+                    "STUDENT_SERVICE_ASSIGNEE_PERMISSION_DENIED"
+                    in _extract_pg_err(exc_asg.value)[2]
+                )
+
+            # A4. Dual-department HOD succeeds on CS -> ME (and assigning hod_me_uid),
+            #     and institution-scoped support succeeds on NULL -> CS and CS -> NULL.
+            async with sa.begin_nested():
+                await _attempt_reassign(req_cs, dual_hod_uid, dept_cs, dept_me, assignee=hod_me_uid)
+            async with sa.begin_nested():
+                await _attempt_reassign(req_cen, support_id, None, dept_cs)
+            async with sa.begin_nested():
+                await _attempt_reassign(req_cen, support_id, dept_cs, None)
+
+        # A5. API parity: Dual-department HOD reassigns back ME -> CS via HTTP endpoint
+        dual_cli = await _login_client(app, email="dual.hod@alpha.edu", tenant_id=ta)
+        try:
+            api_mv = await dual_cli.post(
+                f"/api/v1/student-services/requests/{req_cs}/assign",
+                json={
+                    "department_id": str(dept_cs),
+                    "assigned_to_user_id": str(hod_cs_id),
+                    "reason": "Cross-dept dual HOD move back to CS",
+                },
+            )
+            assert api_mv.status_code == 200, api_mv.text
+            assert api_mv.json()["department_id"] == str(dept_cs)
+            assert (
+                await dual_cli.post(
+                    f"/api/v1/student-services/requests/{req_cs}/assign",
+                    json={"clear_department": True, "reason": "Unauthorized central move"},
+                )
+            ).status_code == 403
+        finally:
+            await dual_cli.aclose()
+
+        # Part B: Exact status audit reason pairing checks (across real COMMIT boundaries)
+        async def _try_reason_tx(
+            *,
+            actor: UUID = support_id,
+            old_st: str = "submitted",
+            new_st: str = "triaged",
+            req_reason: str | None = None,
+            req_pub: str | None = None,
+            hist_reason: str | None = None,
+            hist_pub: str | None = None,
+            hist_actor: UUID | None = None,
+            audit_reason: str | None = None,
+            audit_actor: UUID | None = None,
+            audit_action: str | None = None,
+            new_prio: str | None = None,
+            res_summary: str | None = None,
+            extra_split_forge: bool = False,
+        ) -> str:
+            h_act = hist_actor or actor
+            a_act = audit_actor or actor
+            actn = audit_action or f"request_{new_st}"
+            try:
+                async with app_db.tenant_session(ctx_a) as sx:
+                    extra_set = ""
+                    params: dict[str, object] = {
+                        "st": new_st,
+                        "sr": req_reason,
+                        "pr": req_pub,
+                        "act": actor,
+                        "rid": req_reasons,
+                    }
+                    if new_prio is not None:
+                        extra_set += ", priority = :prio"
+                        params["prio"] = new_prio
+                    if new_st == "resolved":
+                        extra_set += (
+                            ", resolution_summary = :rsum, resolved_at = now(), "
+                            "resolved_by_user_id = :act"
+                        )
+                        params["rsum"] = res_summary or "Resolved via verification"
+                    elif new_st == "cancelled":
+                        extra_set += ", cancelled_at = now()"
+                    elif new_st == "withdrawn":
+                        extra_set += ", withdrawn_at = now()"
+                    elif new_st == "closed":
+                        extra_set += ", closed_at = now(), closed_by_user_id = :act"
+                    elif old_st == "resolved" and new_st == "in_progress":
+                        extra_set += ", reopen_count = reopen_count + 1, last_reopened_at = now()"
+
+                    await sx.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            f"SET status = :st, status_reason = :sr, "
+                            f"public_status_reason = :pr, updated_by_user_id = :act{extra_set} "
+                            "WHERE id = :rid"
+                        ),
+                        params,
+                    )
+                    if extra_split_forge:
+                        # Forged row 1: right status/wrong reason; row 2: wrong status/right reason
+                        await sx.execute(
+                            text(
+                                "INSERT INTO student_service_status_history "
+                                "(id, tenant_id, request_id, from_status, to_status, "
+                                "actor_user_id, reason, public_reason) VALUES "
+                                "(:h1, :ta, :rid, :fs, :ts, :act, 'WRONG_SPLIT', :hp), "
+                                "(:h2, :ta, :rid, 'triaged', :ts, :act, :hr, :hp)"
+                            ),
+                            {
+                                "h1": uuid.uuid4(),
+                                "h2": uuid.uuid4(),
+                                "ta": ta,
+                                "rid": req_reasons,
+                                "fs": old_st,
+                                "ts": new_st,
+                                "act": h_act,
+                                "hr": hist_reason,
+                                "hp": hist_pub,
+                            },
+                        )
+                    else:
+                        await sx.execute(
+                            text(
+                                "INSERT INTO student_service_status_history "
+                                "(id, tenant_id, request_id, from_status, to_status, "
+                                "actor_user_id, reason, public_reason) VALUES "
+                                "(:hid, :ta, :rid, :fs, :ts, :act, :hr, :hp)"
+                            ),
+                            {
+                                "hid": uuid.uuid4(),
+                                "ta": ta,
+                                "rid": req_reasons,
+                                "fs": old_st,
+                                "ts": new_st,
+                                "act": h_act,
+                                "hr": hist_reason,
+                                "hp": hist_pub,
+                            },
+                        )
+                    pv_dict: dict[str, object] = {"status": old_st}
+                    nv_dict: dict[str, object] = {"status": new_st}
+                    if new_prio is not None:
+                        pv_dict["priority"] = "normal"
+                        nv_dict["priority"] = new_prio
+                    import json as _json
+
+                    await sx.execute(
+                        text(
+                            "INSERT INTO student_service_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:eid, :ta, 'request', :rid, :act, :actn, "
+                            "CAST(:pv AS jsonb), CAST(:nv AS jsonb), :ar)"
+                        ),
+                        {
+                            "eid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": req_reasons,
+                            "act": a_act,
+                            "actn": actn,
+                            "pv": _json.dumps(pv_dict),
+                            "nv": _json.dumps(nv_dict),
+                            "ar": audit_reason,
+                        },
+                    )
+                return "ok"
+            except DBAPIError as err:
+                return _extract_pg_err(err)[2]
+
+        # B1. Mismatched internal/public reasons on optional & non-optional transitions rejected
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub="PUBLIC_A",
+            hist_reason="INTERNAL_A",
+            hist_pub="PUBLIC_A",
+            audit_reason="TAMPERED_AUDIT",
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub="PUBLIC_A",
+            hist_reason="INTERNAL_A",
+            hist_pub="PUBLIC_A",
+            audit_reason=None,
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_reason_tx(
+            req_reason=None,
+            req_pub=None,
+            hist_reason=None,
+            hist_pub=None,
+            audit_reason="FABRICATED_AUDIT_ON_NULL",
+        )
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub="PUBLIC_A",
+            hist_reason="WRONG_HIST",
+            hist_pub="PUBLIC_A",
+            audit_reason="INTERNAL_A",
+        )
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub="PUBLIC_A",
+            hist_reason="INTERNAL_A",
+            hist_pub="INTERNAL_A",
+            audit_reason="INTERNAL_A",
+        )
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub=None,
+            hist_reason="INTERNAL_A",
+            hist_pub="LEAKED_INTERNAL",
+            audit_reason="INTERNAL_A",
+        )
+        # Split-row forged history rejected
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            req_pub="PUBLIC_A",
+            hist_reason="INTERNAL_A",
+            hist_pub="PUBLIC_A",
+            audit_reason="INTERNAL_A",
+            extra_split_forge=True,
+        )
+        # Wrong actor with matching status/reason rejected
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            hist_reason="INTERNAL_A",
+            hist_actor=hod_cs_id,
+            audit_reason="INTERNAL_A",
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_reason_tx(
+            req_reason="INTERNAL_A",
+            hist_reason="INTERNAL_A",
+            audit_reason="INTERNAL_A",
+            audit_actor=hod_cs_id,
+        )
+        # Standalone status_reason update without status change rejected
+        with pytest.raises(DBAPIError) as exc_standalone:
+            async with app_db.tenant_session(ctx_a) as sx:
+                await sx.execute(
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET status_reason = 'Silent tamper', updated_by_user_id = :sup "
+                        "WHERE id = :rid"
+                    ),
+                    {"sup": support_id, "rid": req_reasons},
+                )
+        assert "STUDENT_SERVICE_INVALID_TRANSITION" in _extract_pg_err(exc_standalone.value)[2]
+
+        # B2. Pre-existing history/audit rows from an earlier tx cannot satisfy a new tx
+        async with app_db.tenant_session(ctx_a) as sx:
+            await sx.execute(
+                text(
+                    "INSERT INTO student_service_status_history "
+                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                    "reason, public_reason) VALUES "
+                    "(:hid, :ta, :rid, 'submitted', 'triaged', :sup, 'PRE_REASON', 'PRE_PUB')"
+                ),
+                {"hid": uuid.uuid4(), "ta": ta, "rid": req_reasons, "sup": support_id},
+            )
+            await sx.execute(
+                text(
+                    "INSERT INTO student_service_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) VALUES "
+                    "(:eid, :ta, 'request', :rid, :sup, 'request_triaged', "
+                    '\'{"status": "submitted"}\'::jsonb, \'{"status": "triaged"}\'::jsonb, '
+                    "'PRE_REASON')"
+                ),
+                {"eid": uuid.uuid4(), "ta": ta, "rid": req_reasons, "sup": support_id},
+            )
+        # Now mutate status in a NEW tx with neither new history nor new audit -> audit fails first
+        with pytest.raises(DBAPIError) as exc_xtx_a:
+            async with app_db.tenant_session(ctx_a) as sx:
+                await sx.execute(
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET status = 'triaged', status_reason = 'PRE_REASON', "
+                        "public_status_reason = 'PRE_PUB', updated_by_user_id = :sup "
+                        "WHERE id = :rid"
+                    ),
+                    {"sup": support_id, "rid": req_reasons},
+                )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in _extract_pg_err(exc_xtx_a.value)[2]
+
+        # And even with a fresh same-tx audit row, pre-existing history still fails xid8 check
+        with pytest.raises(DBAPIError) as exc_xtx_h:
+            async with app_db.tenant_session(ctx_a) as sx:
+                await sx.execute(
+                    text(
+                        "UPDATE student_service_requests "
+                        "SET status = 'triaged', status_reason = 'PRE_REASON', "
+                        "public_status_reason = 'PRE_PUB', updated_by_user_id = :sup "
+                        "WHERE id = :rid"
+                    ),
+                    {"sup": support_id, "rid": req_reasons},
+                )
+                await sx.execute(
+                    text(
+                        "INSERT INTO student_service_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json, reason) VALUES "
+                        "(:eid, :ta, 'request', :rid, :sup, 'request_triaged', "
+                        '\'{"status": "submitted"}\'::jsonb, \'{"status": "triaged"}\'::jsonb, '
+                        "'PRE_REASON')"
+                    ),
+                    {"eid": uuid.uuid4(), "ta": ta, "rid": req_reasons, "sup": support_id},
+                )
+        assert "STUDENT_SERVICE_HISTORY_REQUIRED" in _extract_pg_err(exc_xtx_h.value)[2]
+
+        # B3. Legitimate optional-reason transition succeeds, plus internal-only & combined prio,
+        #     student reply (missing reason blocked vs valid), resolve, reopen, cancel missing
+        assert (
+            await _try_reason_tx(
+                old_st="submitted",
+                new_st="triaged",
+                req_reason=None,
+                req_pub=None,
+                hist_reason=None,
+                hist_pub=None,
+                audit_reason=None,
+            )
+            == "ok"
+        )
+        assert (
+            await _try_reason_tx(
+                old_st="triaged",
+                new_st="waiting_for_student",
+                req_reason="INTERNAL_STAFF_CHECK_99",
+                req_pub="Please attach signed form",
+                hist_reason="INTERNAL_STAFF_CHECK_99",
+                hist_pub="Please attach signed form",
+                audit_reason="INTERNAL_STAFF_CHECK_99",
+                new_prio="urgent",
+            )
+            == "ok"
+        )
+        # Student reply missing reason rejected, valid student reply succeeds
+        assert "STUDENT_SERVICE_RESOLUTION_REQUIRED" in await _try_reason_tx(
+            actor=stu_a_uid,
+            old_st="waiting_for_student",
+            new_st="in_progress",
+            req_reason=None,
+            req_pub=None,
+            hist_reason=None,
+            hist_pub=None,
+            audit_reason=None,
+            audit_action="request_student_replied",
+        )
+        assert (
+            await _try_reason_tx(
+                actor=stu_a_uid,
+                old_st="waiting_for_student",
+                new_st="in_progress",
+                req_reason="Attached signed form",
+                req_pub="Attached signed form",
+                hist_reason="Attached signed form",
+                hist_pub="Attached signed form",
+                audit_reason="Attached signed form",
+                audit_action="request_student_replied",
+            )
+            == "ok"
+        )
+        # Resolve with internal reason only, then fail reopen without reason, then student reopen
+        assert (
+            await _try_reason_tx(
+                old_st="in_progress",
+                new_st="resolved",
+                req_reason="Completed registrar audit",
+                req_pub=None,
+                hist_reason="Completed registrar audit",
+                hist_pub=None,
+                audit_reason="Completed registrar audit",
+                res_summary="Certificate verified and issued",
+            )
+            == "ok"
+        )
+        assert "STUDENT_SERVICE_RESOLUTION_REQUIRED" in await _try_reason_tx(
+            actor=stu_a_uid,
+            old_st="resolved",
+            new_st="in_progress",
+            req_reason=None,
+            req_pub=None,
+            hist_reason=None,
+            hist_pub=None,
+            audit_reason=None,
+            audit_action="request_reopened_by_student",
+        )
+        assert (
+            await _try_reason_tx(
+                actor=stu_a_uid,
+                old_st="resolved",
+                new_st="in_progress",
+                req_reason="Stamp missing on page 2",
+                req_pub="Stamp missing on page 2",
+                hist_reason="Stamp missing on page 2",
+                hist_pub="Stamp missing on page 2",
+                audit_reason="Stamp missing on page 2",
+                audit_action="request_reopened_by_student",
+            )
+            == "ok"
+        )
+        # Missing cancel / withdraw reason rejected; valid withdraw succeeds
+        assert "STUDENT_SERVICE_RESOLUTION_REQUIRED" in await _try_reason_tx(
+            old_st="in_progress",
+            new_st="cancelled",
+            req_reason=None,
+            req_pub=None,
+            hist_reason=None,
+            hist_pub=None,
+            audit_reason=None,
+        )
+        assert "STUDENT_SERVICE_RESOLUTION_REQUIRED" in await _try_reason_tx(
+            actor=stu_a_uid,
+            old_st="in_progress",
+            new_st="withdrawn",
+            req_reason="Only internal",
+            req_pub=None,
+            hist_reason="Only internal",
+            hist_pub=None,
+            audit_reason="Only internal",
+            audit_action="request_withdrawn",
+        )
+        # Verify failed tx above rolled back cleanly (status still in_progress, no withdrawn row)
+        async with app_db.tenant_session(ctx_a) as sv:
+            row_r = (
+                await sv.execute(
+                    text(
+                        "SELECT status, status_reason, public_status_reason "
+                        "FROM student_service_requests WHERE id = :r"
+                    ),
+                    {"r": req_reasons},
+                )
+            ).one()
+            assert row_r.status == "in_progress"
+            assert row_r.status_reason == "Stamp missing on page 2"
+            assert row_r.public_status_reason == "Stamp missing on page 2"
+
+        # Student-visible API never exposes internal operational reasons recorded above
+        stu_cli = await _login_client(app, email="student.a@alpha.edu", tenant_id=ta)
+        try:
+            s_det = await stu_cli.get(f"/api/v1/student-services/me/requests/{req_reasons}")
+            assert s_det.status_code == 200, s_det.text
+            assert "INTERNAL_STAFF_CHECK_99" not in s_det.text
+            assert "Completed registrar audit" not in s_det.text
+            s_hist_pub = [h["public_reason"] for h in s_det.json()["status_history"]]
+            assert "Please attach signed form" in s_hist_pub
+            assert "Stamp missing on page 2" in s_hist_pub
+        finally:
+            await stu_cli.aclose()
+
+        # Part C: Concurrency lock barrier — revoking dual_hod's target dept_me role assignment
+        #         mid-flight during CS -> ME reassignment deterministically blocks and denies.
+
+        gate = asyncio.Event()
+        w_done = asyncio.Event()
+        w_pid: list[int] = []
+        w_res: list[str] = []
+
+        async def _blocker_dual() -> None:
+            async with app_db.tenant_session(ctx_a) as sb:
+                res = await sb.execute(
+                    text(
+                        "UPDATE membership_role_assignments SET revoked_at = now() "
+                        "WHERE tenant_id = :ta AND id = :mra_id"
+                    ),
+                    {"ta": ta, "mra_id": dual_hod_me_mra_id},
+                )
+                assert res.rowcount == 1
+                gate.set()
+                while not w_pid and not w_done.is_set():
+                    await asyncio.sleep(0.01)
+                if w_done.is_set():
+                    raise AssertionError(f"Worker finished without waiting: {w_res}")
+                await _wait_for_pg_lock(app_db, ctx_a, w_pid[0], w_done, w_res)
+
+        async def _worker_dual() -> str:
+            await gate.wait()
+            res = "unstarted"
+            try:
+                async with app_db.tenant_session(ctx_a) as sw:
+                    w_pid.append(
+                        int((await sw.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+                    )
+                    await sw.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET department_id = :dme, updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"dme": dept_me, "act": dual_hod_uid, "rid": req_020s_conc},
+                    )
+                res = "unexpected_commit"
+                return res
+            except DBAPIError as err:
+                res = _extract_pg_err(err)[2]
+                return res
+            finally:
+                w_res.append(res)
+                w_done.set()
+
+        _, dual_res = await asyncio.gather(_blocker_dual(), _worker_dual())
+        assert "STUDENT_SERVICE_ASSIGN_PERMISSION_DENIED" in dual_res

@@ -1,4 +1,4 @@
-# CampusOS — Student Services & Support Management Foundation (`CAMPUSOS-020` + `020R`)
+# CampusOS — Student Services & Support Management Foundation (`CAMPUSOS-020`..`020S`)
 
 ## 1. Domain Model & Separation of Concerns
 
@@ -50,16 +50,19 @@ Student Services & Support Management provides a tenant-isolated university help
 
 ---
 
-## 3. PostgreSQL Trigger & Concurrency Hardening (`20261228_0029` & `20261228_0030`)
+## 3. PostgreSQL Trigger & Concurrency Hardening (`20261228_0029` – `20261228_0031`)
 
 1. **Tenant RLS & Least-Privilege Grants**:
    - All 7 `student_service_*` tables have `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped by `app.current_tenant_id`.
    - `campusos_app` runs with `NOBYPASSRLS` and zero `DELETE`/`TRUNCATE` privileges on all 7 tables, plus `SELECT, INSERT`-only privileges on `student_service_messages`, `student_service_assignments`, `student_service_status_history`, and `student_service_audit_events`.
-2. **Database-Enforced Actor, Department Reassignment & Assignee Authorization (`0030`)**:
+2. **Database-Enforced Actor, Cross-Department Reassignment & Assignee Authorization (`0030` + `0031`)**:
    - `campusos_enforce_ssvc_request_rules()` locks involved rows in deterministic canonical order (`student_service_requests -> student_service_categories -> students -> institutional_memberships (im.id ASC FOR SHARE) -> membership_role_assignments (mra.id ASC FOR SHARE OF mra)` without locking read-only RBAC catalog tables `roles`, `role_permissions`, `permissions`).
-   - Enforces active non-expired actor membership (`institutional_memberships`), optional session verification when `app.current_user_id` is set, single-role-assignment `student_service.request.manage` permission & `INSTITUTION`/`DEPARTMENT` scope for staff transitions, strict `requester_user_id == students.user_id` + `student_service.self.update` limits for student actions (blocking priority changes and staff-only states), single-role-assignment `student_service.request.assign` covering **both** `OLD.department_id` and `NEW.department_id` on department reassignment (even when `assigned_to_user_id` is unchanged or `NULL`), and assignee eligibility/scope validation (`student_service.request.manage` or `student_service.request.respond`).
-3. **Strict Same-Transaction Deferred Provenance & Snapshot Pairing (`xid8`, `0030`)**:
-   - `campusos_verify_ssvc_request_history()` and `campusos_verify_ssvc_request_audit()` (`DEFERRABLE INITIALLY DEFERRED`) verify via `pg_current_xact_id()` that creates, status/priority updates, and department/assignee changes pair in the same transaction with matching actor, `from_status -> to_status`, audit `action` + JSONB `previous_value_json`/`new_value_json` state snapshots (type-checked via `campusos_ssvc_jsonb_matches_uuid`), and `student_service_assignments` records.
+   - Enforces active non-expired actor membership (`institutional_memberships`), optional session verification when `app.current_user_id` is set, single-role-assignment `student_service.request.manage` permission & `INSTITUTION`/`DEPARTMENT` scope for staff transitions, and strict `requester_user_id == students.user_id` + `student_service.self.update` limits for student actions (blocking priority changes and staff-only states).
+   - **Cross-department reassignment (`0031`)**: An active `INSTITUTION`-scoped `student_service.request.assign` role assignment authorizes any department move (including central `NULL <-> department`). Otherwise, central `NULL` source or target moves are denied fail-closed, and department-to-department moves (`OLD.department_id -> NEW.department_id`) independently verify an active unrevoked `student_service.request.assign` + `DEPARTMENT` assignment for `OLD.department_id` **and** an active unrevoked `student_service.request.assign` + `DEPARTMENT` assignment for `NEW.department_id` on the same active actor membership (allowing dual-department holders to reassign between their departments without ever combining a permission from one binding with a scope from another).
+   - Assignee eligibility/scope (`student_service.request.manage` or `student_service.request.respond`) remains enforced on assignments and cross-department reassignments.
+3. **Strict Same-Transaction Deferred Provenance & Reason-Chain Integrity (`xid8`, `0030` + `0031`)**:
+   - `campusos_enforce_ssvc_request_rules()` rejects standalone `status_reason` / `public_status_reason` edits without a status transition, rejects blank non-null status reasons, and enforces non-blank required reasons for `withdrawn`, `cancelled`, reopen (`resolved -> in_progress`), and student reply (`waiting_for_student -> in_progress`).
+   - `campusos_verify_ssvc_request_history()` and `campusos_verify_ssvc_request_audit()` (`DEFERRABLE INITIALLY DEFERRED`) verify via `pg_current_xact_id()` that creates (`INSERT`), all status transitions (`request_triaged`, `request_in_progress`, `request_waiting_for_student`, `request_resolved`, `request_closed`, `request_cancelled`, `request_withdrawn`, `request_student_replied`, `request_reopened_by_student`), and combined status+priority updates match `student_service_status_history` (`h.reason IS NOT DISTINCT FROM NEW.status_reason`, `h.public_reason IS NOT DISTINCT FROM NEW.public_status_reason`) and `student_service_audit_events` (`e.reason IS NOT DISTINCT FROM COALESCE(NEW.status_reason, NEW.public_status_reason)`) while keeping student-visible explanations (`public_status_reason` / `public_reason`) strictly isolated from internal operational reasons (`status_reason` / `reason`). Assignment mutations require an atomic `JOIN` across `student_service_audit_events` and `student_service_assignments` matching endpoints, actor, event type, JSONB UUIDs, and non-blank reason in `pg_current_xact_id()`.
 
 ---
 
