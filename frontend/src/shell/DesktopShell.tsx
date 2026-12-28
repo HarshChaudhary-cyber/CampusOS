@@ -34,6 +34,7 @@ import { HRApp } from "@/apps/HRApp";
 import { FacilitiesApp } from "@/apps/FacilitiesApp";
 import { PlacementApp } from "@/apps/PlacementApp";
 import { SisApp } from "@/apps/SisApp";
+import { StudentServicesApp } from "@/apps/StudentServicesApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
@@ -342,6 +343,8 @@ export function DesktopShell() {
                 <FacilitiesApp />
               ) : win.moduleId === "placement" ? (
                 <PlacementApp />
+              ) : win.moduleId === "student_services" ? (
+                <StudentServicesApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

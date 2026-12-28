@@ -12,6 +12,7 @@ from app.api.v1.health import router as health_router
 from app.api.v1.hr import router as hr_router
 from app.api.v1.placement import router as placement_router
 from app.api.v1.sis import router as sis_router
+from app.api.v1.student_services import router as student_services_router
 from app.api.v1.tenants import router as tenants_router
 
 api_v1_router = APIRouter(prefix="/api/v1")
@@ -27,4 +28,5 @@ api_v1_router.include_router(health_router)
 api_v1_router.include_router(hr_router)
 api_v1_router.include_router(placement_router)
 api_v1_router.include_router(sis_router)
+api_v1_router.include_router(student_services_router)
 api_v1_router.include_router(tenants_router)

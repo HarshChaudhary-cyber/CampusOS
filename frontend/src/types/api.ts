@@ -2662,3 +2662,174 @@ export interface PlacementAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
+// ------------------------------------------------------------------
+// CAMPUSOS-020 — Student Services & Support Management Foundation
+// ------------------------------------------------------------------
+
+export type ServiceCategoryStatus = "active" | "inactive";
+export type ServiceRequestPriority = "low" | "normal" | "high" | "urgent";
+export type ServiceStudentPriority = "low" | "normal" | "high";
+export type ServiceRequestStatus =
+  | "submitted"
+  | "triaged"
+  | "in_progress"
+  | "waiting_for_student"
+  | "resolved"
+  | "closed"
+  | "withdrawn"
+  | "cancelled";
+export type ServiceMessageVisibility = "public" | "internal_note";
+export type ServiceMessageSenderRole = "student" | "staff" | "system";
+
+export interface ServiceDepartmentOptionItem {
+  id: string;
+  code: string;
+  name: string;
+}
+
+export interface ServiceCategoryItem {
+  id: string;
+  tenant_id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  department_id: string | null;
+  department_code: string | null;
+  department_name: string | null;
+  default_priority: ServiceRequestPriority;
+  display_order: number;
+  status: ServiceCategoryStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ServiceMessageItem {
+  id: string;
+  request_id: string;
+  author_user_id: string | null;
+  author_name: string | null;
+  sender_role: ServiceMessageSenderRole;
+  visibility: ServiceMessageVisibility;
+  body: string;
+  created_at: string;
+}
+
+export interface ServiceStatusHistoryItem {
+  id: string;
+  from_status: string | null;
+  to_status: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface ServiceAssignmentHistoryItem {
+  id: string;
+  event_type: "assigned" | "reassigned" | "unassigned";
+  from_department_id: string | null;
+  to_department_id: string | null;
+  from_department_name: string | null;
+  to_department_name: string | null;
+  from_assignee_user_id: string | null;
+  to_assignee_user_id: string | null;
+  from_assignee_name: string | null;
+  to_assignee_name: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface ServiceRequestItem {
+  id: string;
+  tenant_id: string;
+  request_number: string;
+  category_id: string;
+  category_code: string;
+  category_name: string;
+  student_id: string;
+  student_number: string;
+  student_name: string;
+  department_id: string | null;
+  department_code: string | null;
+  department_name: string | null;
+  assigned_service_team: string;
+  assigned_to_user_id: string | null;
+  assigned_to_name: string | null;
+  assigned_at: string | null;
+  subject: string;
+  description: string;
+  priority: ServiceRequestPriority;
+  status: ServiceRequestStatus;
+  resolution_summary: string | null;
+  resolved_at: string | null;
+  closed_at: string | null;
+  withdrawn_at: string | null;
+  cancelled_at: string | null;
+  status_reason: string | null;
+  reopen_count: number;
+  last_reopened_at: string | null;
+  can_student_reply: boolean;
+  can_student_withdraw: boolean;
+  can_student_reopen: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ServiceRequestDetailResponse {
+  request: ServiceRequestItem;
+  messages: ServiceMessageItem[];
+  status_history: ServiceStatusHistoryItem[];
+  assignment_history: ServiceAssignmentHistoryItem[];
+}
+
+export interface ServiceAssigneeCandidateItem {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role_key: string;
+  role_name: string;
+  scope_type: string;
+  scope_id: string | null;
+}
+
+export interface ServiceCategoryBreakdownItem {
+  category_id: string;
+  category_code: string;
+  category_name: string;
+  total_requests: number;
+  open_requests: number;
+}
+
+export interface StudentServicesSummaryResponse {
+  total_requests: number;
+  submitted_count: number;
+  triaged_count: number;
+  in_progress_count: number;
+  waiting_for_student_count: number;
+  resolved_count: number;
+  closed_count: number;
+  withdrawn_count: number;
+  cancelled_count: number;
+  unassigned_active_count: number;
+  urgent_active_count: number;
+  active_categories_count: number;
+  category_breakdown: ServiceCategoryBreakdownItem[];
+}
+
+export interface ServiceAuditEventItem {
+  id: string;
+  tenant_id: string;
+  entity_type: string;
+  entity_id: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: string;
+  previous_value: Record<string, unknown> | null;
+  new_value: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

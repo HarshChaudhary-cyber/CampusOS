@@ -30,7 +30,18 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo Student Workspace",
     subtitle: "Sample UG Engineering Layout · Not an authenticated session",
     defaultWorkspace: "General",
-    pinnedModules: ["overview", "admissions", "academics", "attendance", "examinations", "finance", "hr", "facilities", "placement"],
+    pinnedModules: [
+      "overview",
+      "admissions",
+      "academics",
+      "attendance",
+      "examinations",
+      "finance",
+      "hr",
+      "facilities",
+      "placement",
+      "student_services",
+    ],
     summaryCards: [
       {
         label: "Sample Schedule",
@@ -70,7 +81,17 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo Faculty Workspace",
     subtitle: "Sample Teaching & Roster Layout · Not an authenticated session",
     defaultWorkspace: "Academics",
-    pinnedModules: ["overview", "academics", "attendance", "examinations", "hr", "facilities", "placement", "communications"],
+    pinnedModules: [
+      "overview",
+      "academics",
+      "attendance",
+      "examinations",
+      "hr",
+      "facilities",
+      "placement",
+      "student_services",
+      "communications",
+    ],
     summaryCards: [
       {
         label: "Assigned Sections (Demo)",
@@ -110,7 +131,18 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
     displayName: "Demo University Admin Workspace",
     subtitle: "Sample Institutional Governance Layout · Not an authenticated session",
     defaultWorkspace: "Academics",
-    pinnedModules: ["overview", "admissions", "sis", "academics", "finance", "hr", "facilities", "placement", "communications"],
+    pinnedModules: [
+      "overview",
+      "admissions",
+      "sis",
+      "academics",
+      "finance",
+      "hr",
+      "facilities",
+      "placement",
+      "student_services",
+      "communications",
+    ],
     summaryCards: [
       {
         label: "Tenant Boundary",

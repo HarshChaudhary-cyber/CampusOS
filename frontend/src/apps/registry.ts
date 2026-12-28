@@ -193,6 +193,24 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     ],
   },
   {
+    id: "student_services",
+    title: "Student Services & Support",
+    shortTitle: "Support",
+    routeSlug: "student-services",
+    workspace: "General",
+    category: "Operations & Finance",
+    description:
+      "Student helpdesk tickets, service request categories, staff triage, departmental assignment, public replies, internal notes, and resolution tracking.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "student_service.category.view",
+      "student_service.request.view",
+      "student_service.report.view",
+      "student_service.self.view",
+    ],
+  },
+  {
     id: "communications",
     title: "Communications & Reports (M12)",
     shortTitle: "Comms",

@@ -93,6 +93,7 @@ def resolve_institutional_scope_filter(
                 "exams.cycle.view",
                 "placement.opportunity.view",
                 "placement.drive.view",
+                "student_service.category.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -108,6 +109,10 @@ def resolve_institutional_scope_filter(
                 "facilities.maintenance.create",
                 "placement.self.view",
                 "placement.self.apply",
+                "student_service.category.view",
+                "student_service.self.view",
+                "student_service.self.create",
+                "student_service.self.update",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             continue
@@ -190,14 +195,18 @@ def evaluate_institutional_authorization(
                     matched_binding=binding,
                 )
             if (
-                permission in ("placement.opportunity.view", "placement.drive.view")
+                permission
+                in (
+                    "placement.opportunity.view",
+                    "placement.drive.view",
+                    "student_service.category.view",
+                )
                 and resolved_target.department_id is None
             ):
                 return AuthorizationDecision(
                     allowed=True,
                     reason=(
-                        f"Authorized scoped placement catalog view via {binding.role} "
-                        "(DEPARTMENT scope)."
+                        f"Authorized scoped catalog view via {binding.role} (DEPARTMENT scope)."
                     ),
                     matched_binding=binding,
                 )
@@ -219,6 +228,7 @@ def evaluate_institutional_authorization(
                 "exams.cycle.view",
                 "placement.opportunity.view",
                 "placement.drive.view",
+                "student_service.category.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,
@@ -248,6 +258,10 @@ def evaluate_institutional_authorization(
                     "facilities.maintenance.create",
                     "placement.self.view",
                     "placement.self.apply",
+                    "student_service.category.view",
+                    "student_service.self.view",
+                    "student_service.self.create",
+                    "student_service.self.update",
                 )
                 and resolved_target.owner_user_id is None
             ):

@@ -907,6 +907,81 @@ PLACEMENT_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+STUDENT_SERVICES_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.category.view"),
+        code="student_service.category.view",
+        scope_category="institutional",
+        description="View student service categories and helpdesk intake metadata.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.category.manage"),
+        code="student_service.category.manage",
+        scope_category="institutional",
+        description="Create, update, reorder, activate, and deactivate service categories.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.self.view"),
+        code="student_service.self.view",
+        scope_category="institutional",
+        description="View own student service requests, public responses, and status history.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.self.create"),
+        code="student_service.self.create",
+        scope_category="institutional",
+        description="Submit new student service requests for active service categories.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.self.update"),
+        code="student_service.self.update",
+        scope_category="institutional",
+        description=(
+            "Post follow-up messages, withdraw eligible active requests, and reopen "
+            "eligible resolved requests owned by self."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.request.view"),
+        code="student_service.request.view",
+        scope_category="institutional",
+        description="View student service requests and public message threads within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.request.assign"),
+        code="student_service.request.assign",
+        scope_category="institutional",
+        description="Assign, reassign, or unassign requests to authorized staff or departments.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.request.manage"),
+        code="student_service.request.manage",
+        scope_category="institutional",
+        description=(
+            "Triage, prioritize, progress, resolve, reopen, close, or cancel requests "
+            "within authorized scope."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.request.respond"),
+        code="student_service.request.respond",
+        scope_category="institutional",
+        description="Post student-visible official service responses within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.request.internal_note"),
+        code="student_service.request.internal_note",
+        scope_category="institutional",
+        description="View and record private internal staff notes on student service requests.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "student_service.report.view"),
+        code="student_service.report.view",
+        scope_category="institutional",
+        description="View student services queue workload statistics and audit history.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -921,6 +996,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *HR_PERMISSION_CATALOG,
     *FACILITIES_PERMISSION_CATALOG,
     *PLACEMENT_PERMISSION_CATALOG,
+    *STUDENT_SERVICES_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1677,6 +1753,50 @@ PLACEMENT_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+STUDENT_SERVICES_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "student_service.category.view",
+        "student_service.category.manage",
+        "student_service.request.view",
+        "student_service.request.assign",
+        "student_service.request.manage",
+        "student_service.request.respond",
+        "student_service.request.internal_note",
+        "student_service.report.view",
+    ),
+    RoleKey.STUDENT_SUPPORT_STAFF: (
+        "student_service.category.view",
+        "student_service.category.manage",
+        "student_service.request.view",
+        "student_service.request.assign",
+        "student_service.request.manage",
+        "student_service.request.respond",
+        "student_service.request.internal_note",
+        "student_service.report.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "student_service.category.view",
+        "student_service.request.view",
+        "student_service.request.assign",
+        "student_service.request.manage",
+        "student_service.request.respond",
+        "student_service.request.internal_note",
+        "student_service.report.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "student_service.category.view",
+        "student_service.request.view",
+        "student_service.report.view",
+    ),
+    RoleKey.FACULTY: ("student_service.category.view",),
+    RoleKey.STUDENT: (
+        "student_service.category.view",
+        "student_service.self.view",
+        "student_service.self.create",
+        "student_service.self.update",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1692,6 +1812,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *HR_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *FACILITIES_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *PLACEMENT_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *STUDENT_SERVICES_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

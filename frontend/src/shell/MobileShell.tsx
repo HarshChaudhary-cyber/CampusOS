@@ -24,6 +24,7 @@ import { HRApp } from "@/apps/HRApp";
 import { FacilitiesApp } from "@/apps/FacilitiesApp";
 import { PlacementApp } from "@/apps/PlacementApp";
 import { SisApp } from "@/apps/SisApp";
+import { StudentServicesApp } from "@/apps/StudentServicesApp";
 import { EmptyState } from "@/components/ui/StatusStates";
 
 interface MobileShellProps {
@@ -245,6 +246,13 @@ export function MobileShell({
               {selectedModDef?.title ?? "Placement & Career Management"}
             </h1>
             <PlacementApp />
+          </div>
+        ) : activeModule === "student_services" ? (
+          <div className="space-y-3">
+            <h1 className="text-sm font-bold">
+              {selectedModDef?.title ?? "Student Services & Support"}
+            </h1>
+            <StudentServicesApp />
           </div>
         ) : activeModule && selectedModDef ? (
           <EmptyState
