@@ -619,7 +619,33 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
             ).scalar_one()
             assert cnt == 0
 
-        # Alembic 0032 -> 0031 -> 0032 hardening roundtrip
+        # Alembic 0033 -> 0032 -> 0033 hardening roundtrip
+        _run_alembic(migration_url, "downgrade", "20261228_0032")
+        async with mig_db.unscoped_session() as s:
+            aud_32 = (
+                await s.execute(
+                    text(
+                        "SELECT prosrc FROM pg_proc "
+                        "WHERE proname='campusos_verify_ssvc_request_audit'"
+                    )
+                )
+            ).scalar_one()
+            assert "OLD.status IS NOT DISTINCT FROM NEW.status\n" in aud_32
+            assert "char_length(btrim(e.reason)) >= 3" in aud_32
+        _run_alembic(migration_url, "upgrade", "20261228_0033")
+        async with mig_db.unscoped_session() as s:
+            aud_33 = (
+                await s.execute(
+                    text(
+                        "SELECT prosrc FROM pg_proc "
+                        "WHERE proname='campusos_verify_ssvc_request_audit'"
+                    )
+                )
+            ).scalar_one()
+            # In 0033 the priority-only OR e.reason IS NULL bypass is removed
+            assert "OR e.reason IS NULL" not in aud_33
+
+        # Alembic 0033 -> 0031 -> 0033 hardening roundtrip
         _run_alembic(migration_url, "downgrade", "20261228_0031")
         async with mig_db.unscoped_session() as s:
             has_opt_31 = (
@@ -631,9 +657,9 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert has_opt_31 is False
-        _run_alembic(migration_url, "upgrade", "20261228_0032")
+        _run_alembic(migration_url, "upgrade", "20261228_0033")
         async with mig_db.unscoped_session() as s:
-            has_opt_32 = (
+            has_opt_33 = (
                 await s.execute(
                     text(
                         "SELECT EXISTS (SELECT 1 FROM pg_proc "
@@ -641,9 +667,9 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                     )
                 )
             ).scalar_one()
-            assert has_opt_32 is True
+            assert has_opt_33 is True
 
-        # Alembic 0032 -> 0030 -> 0032 hardening roundtrip
+        # Alembic 0033 -> 0030 -> 0033 hardening roundtrip
         _run_alembic(migration_url, "downgrade", "20261228_0030")
         async with mig_db.unscoped_session() as s:
             prosrc_30 = (
@@ -655,9 +681,9 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert "source_assign_mra_id" not in prosrc_30
-        _run_alembic(migration_url, "upgrade", "20261228_0032")
+        _run_alembic(migration_url, "upgrade", "20261228_0033")
         async with mig_db.unscoped_session() as s:
-            prosrc_32 = (
+            prosrc_33 = (
                 await s.execute(
                     text(
                         "SELECT prosrc FROM pg_proc "
@@ -665,9 +691,9 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                     )
                 )
             ).scalar_one()
-            assert "source_assign_mra_id" in prosrc_32
+            assert "source_assign_mra_id" in prosrc_33
 
-        # Alembic 0032 -> 0029 -> 0032 hardening roundtrip
+        # Alembic 0033 -> 0029 -> 0033 hardening roundtrip
         _run_alembic(migration_url, "downgrade", "20261228_0029")
         async with mig_db.unscoped_session() as s:
             col_gone = (
@@ -680,7 +706,7 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert col_gone is False
-        _run_alembic(migration_url, "upgrade", "20261228_0032")
+        _run_alembic(migration_url, "upgrade", "20261228_0033")
         async with mig_db.unscoped_session() as s:
             col_back = (
                 await s.execute(
@@ -693,7 +719,7 @@ async def test_ssvc_rls_grants_and_migration_roundtrip() -> None:
             ).scalar_one()
             assert col_back is True
 
-        # Alembic 0032 -> 0028 -> head full module roundtrip
+        # Alembic 0033 -> 0028 -> head full module roundtrip
         _run_alembic(migration_url, "downgrade", "20261227_0028")
         async with mig_db.unscoped_session() as s:
             for tbl in SSVC_TABLES:
@@ -3672,3 +3698,486 @@ async def test_ssvc_020t_complete_reason_and_snapshot_provenance() -> None:
             ).scalar_one()
             assert "source_assign_mra_id" in prosrc_32
             assert dept_me != dept_cs
+
+
+@pytest.mark.asyncio
+async def test_ssvc_020u_priority_only_audit_reason_provenance() -> None:
+    """Direct campusos_app PostgreSQL verification of 0033 priority-only audit reason integrity."""
+    import json as _json
+
+    async with _ssvc_env() as env:
+        app_db: DatabaseManager = env["app_db"]
+        ta: UUID = env["tenant_alpha"]
+        tb: UUID = env["tenant_beta"]
+        dept_cs: UUID = env["dept_cs"]
+        support_id: UUID = env["support_id"]
+        hod_cs_id: UUID = env["hod_cs_id"]
+        registrar_id: UUID = env["registrar_id"]
+        stu_a_id: UUID = env["student_a_id"]
+        stu_a_uid: UUID = env["student_a_user_id"]
+
+        ctx_a = TenantContext(tenant_id=ta, tenant_slug="alpha-020u", source="020u-test")
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            cat_cs = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO student_service_categories "
+                    "(id, tenant_id, code, name, department_id, default_priority, status) "
+                    "VALUES (:cid, :ta, 'U20_CS', '020U CS Cat', :dcs, 'normal', 'active')"
+                ),
+                {"cid": cat_cs, "ta": ta, "dcs": dept_cs},
+            )
+
+            async def _seed_prio_ticket(
+                num: str,
+                *,
+                status: str,
+                priority: str = "normal",
+                status_reason: str | None = None,
+                public_status_reason: str | None = None,
+            ) -> UUID:
+                rid = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_requests "
+                        "(id, tenant_id, request_number, category_id, student_id, "
+                        "requester_user_id, created_by_user_id, updated_by_user_id, "
+                        "department_id, subject, description, priority, status) VALUES "
+                        "(:rid, :ta, :rn, :cid, :sid, :uid, :uid, :uid, :dcs, "
+                        "'020U ticket', 'Priority audit test', :prio, 'submitted')"
+                    ),
+                    {
+                        "rid": rid,
+                        "ta": ta,
+                        "rn": num,
+                        "cid": cat_cs,
+                        "sid": stu_a_id,
+                        "uid": stu_a_uid,
+                        "dcs": dept_cs,
+                        "prio": priority,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_status_history "
+                        "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                        "reason, public_reason) VALUES "
+                        "(:hid, :ta, :rid, NULL, 'submitted', :uid, "
+                        "'Submitted by student', 'Submitted by student')"
+                    ),
+                    {"hid": uuid.uuid4(), "ta": ta, "rid": rid, "uid": stu_a_uid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO student_service_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "new_value_json) VALUES "
+                        "(:eid, :ta, 'request', :rid, :uid, "
+                        "'request_submitted', CAST(:nv AS jsonb))"
+                    ),
+                    {
+                        "eid": uuid.uuid4(),
+                        "ta": ta,
+                        "rid": rid,
+                        "uid": stu_a_uid,
+                        "nv": _json.dumps(
+                            {
+                                "request_number": num,
+                                "priority": priority,
+                                "status": "submitted",
+                                "status_reason": None,
+                                "public_status_reason": None,
+                            }
+                        ),
+                    },
+                )
+                if status != "submitted":
+                    await sa.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET status = :st, status_reason = :sr, "
+                            "public_status_reason = :pr, updated_by_user_id = :sup "
+                            "WHERE id = :rid"
+                        ),
+                        {
+                            "st": status,
+                            "sr": status_reason,
+                            "pr": public_status_reason,
+                            "sup": support_id,
+                            "rid": rid,
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO student_service_status_history "
+                            "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                            "reason, public_reason) VALUES "
+                            "(:hid, :ta, :rid, 'submitted', :st, :sup, :sr, :pr)"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": rid,
+                            "st": status,
+                            "sup": support_id,
+                            "sr": status_reason,
+                            "pr": public_status_reason,
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO student_service_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                            "previous_value_json, new_value_json, reason) VALUES "
+                            "(:eid, :ta, 'request', :rid, :sup, :actn, "
+                            "CAST(:pv AS jsonb), CAST(:nv AS jsonb), :ar)"
+                        ),
+                        {
+                            "eid": uuid.uuid4(),
+                            "ta": ta,
+                            "rid": rid,
+                            "sup": support_id,
+                            "actn": f"request_{status}",
+                            "pv": _json.dumps(
+                                {
+                                    "status": "submitted",
+                                    "priority": priority,
+                                    "status_reason": None,
+                                    "public_status_reason": None,
+                                }
+                            ),
+                            "nv": _json.dumps(
+                                {
+                                    "status": status,
+                                    "priority": priority,
+                                    "status_reason": status_reason,
+                                    "public_status_reason": public_status_reason,
+                                }
+                            ),
+                            "ar": status_reason
+                            if status_reason is not None
+                            else public_status_reason,
+                        },
+                    )
+                return rid
+
+            req_null = await _seed_prio_ticket("SSR-020U-NULL", status="triaged")
+            req_int = await _seed_prio_ticket(
+                "SSR-020U-INT",
+                status="waiting_for_student",
+                status_reason="INTERNAL_PRIORITY_CHECK",
+                public_status_reason="Please attach signed form",
+            )
+            req_pub = await _seed_prio_ticket(
+                "SSR-020U-PUB",
+                status="waiting_for_student",
+                status_reason=None,
+                public_status_reason="Public-only waiting note",
+            )
+
+        async def _try_prio_only(
+            rid: UUID,
+            *,
+            new_prio: str,
+            audit_reason: str | None,
+            actor: UUID = support_id,
+            audit_actor: UUID | None = None,
+            audit_action: str | None = None,
+            audit_tenant: UUID | None = None,
+            audit_entity: UUID | None = None,
+            pv_override: dict[str, object] | None = None,
+            nv_override: dict[str, object] | None = None,
+            omit_audit: bool = False,
+        ) -> str:
+            a_act = audit_actor or actor
+            a_ten = audit_tenant or ta
+            a_ent = audit_entity or rid
+            try:
+                async with app_db.tenant_session(ctx_a) as sx:
+                    cur = (
+                        await sx.execute(
+                            text(
+                                "SELECT status, priority, status_reason, public_status_reason "
+                                "FROM student_service_requests WHERE id = :rid"
+                            ),
+                            {"rid": rid},
+                        )
+                    ).one()
+                    await sx.execute(
+                        text(
+                            "UPDATE student_service_requests "
+                            "SET priority = :prio, updated_by_user_id = :act WHERE id = :rid"
+                        ),
+                        {"prio": new_prio, "act": actor, "rid": rid},
+                    )
+                    if not omit_audit:
+                        pv = (
+                            pv_override
+                            if pv_override is not None
+                            else {
+                                "status": cur.status,
+                                "priority": cur.priority,
+                                "status_reason": cur.status_reason,
+                                "public_status_reason": cur.public_status_reason,
+                            }
+                        )
+                        nv = (
+                            nv_override
+                            if nv_override is not None
+                            else {
+                                "status": cur.status,
+                                "priority": new_prio,
+                                "status_reason": cur.status_reason,
+                                "public_status_reason": cur.public_status_reason,
+                            }
+                        )
+                        await sx.execute(
+                            text(
+                                "INSERT INTO student_service_audit_events "
+                                "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                                "previous_value_json, new_value_json, reason) VALUES "
+                                "(:eid, :ta, 'request', :ent, :act, :actn, "
+                                "CAST(:pv AS jsonb), CAST(:nv AS jsonb), :ar)"
+                            ),
+                            {
+                                "eid": uuid.uuid4(),
+                                "ta": a_ten,
+                                "ent": a_ent,
+                                "act": a_act,
+                                "actn": audit_action or f"request_{cur.status}",
+                                "pv": _json.dumps(pv),
+                                "nv": _json.dumps(nv),
+                                "ar": audit_reason,
+                            },
+                        )
+                return "ok"
+            except DBAPIError as err:
+                return _extract_pg_err(err)[2]
+
+        # 4. Forged non-NULL audit reason when both request reason fields are NULL -> rejected
+        for forged in ("Urgent escalation", "   ", "ok"):
+            assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+                req_null, new_prio="urgent", audit_reason=forged
+            )
+
+        # 5. Mismatched audit reason when internal reason exists -> rejected (even public note!)
+        for bad_int in ("Tampered internal reason", "Please attach signed form"):
+            assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+                req_int, new_prio="high", audit_reason=bad_int
+            )
+
+        # 6. Mismatched audit reason when only public reason exists -> rejected
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_pub, new_prio="high", audit_reason="Mismatched public audit"
+        )
+
+        # 7. Missing (NULL) audit reason when canonical reason is non-NULL -> rejected
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_int, new_prio="high", audit_reason=None
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_pub, new_prio="high", audit_reason=None
+        )
+
+        # 8. Incorrect OLD or NEW JSONB snapshot -> rejected
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_int,
+            new_prio="high",
+            audit_reason="INTERNAL_PRIORITY_CHECK",
+            pv_override={
+                "status": "waiting_for_student",
+                "priority": "low",
+                "status_reason": "INTERNAL_PRIORITY_CHECK",
+                "public_status_reason": "Please attach signed form",
+            },
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_int,
+            new_prio="high",
+            audit_reason="INTERNAL_PRIORITY_CHECK",
+            nv_override={
+                "status": "waiting_for_student",
+                "priority": "high",
+                "status_reason": "INTERNAL_PRIORITY_CHECK",
+            },
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_null,
+            new_prio="high",
+            audit_reason=None,
+            nv_override={
+                "status": "triaged",
+                "priority": "low",
+                "status_reason": None,
+                "public_status_reason": None,
+            },
+        )
+
+        # 9. Wrong actor, wrong action, wrong entity, cross-tx audit row -> rejected
+        assert "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, actor=registrar_id
+        )
+        assert "STUDENT_SERVICE_ACTOR_PERMISSION_DENIED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, actor=stu_a_uid
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, actor=hod_cs_id, audit_actor=support_id
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, audit_action="request_escalated"
+        )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, audit_entity=req_int
+        )
+        err_ten = await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, audit_tenant=tb
+        )
+        assert "row-level security" in err_ten or "STUDENT_SERVICE_" in err_ten
+        # Pre-seeded audit row from earlier tx cannot satisfy priority-only update in new tx
+        async with app_db.tenant_session(ctx_a) as sx:
+            await sx.execute(
+                text(
+                    "INSERT INTO student_service_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) VALUES "
+                    "(:eid, :ta, 'request', :rid, :sup, 'request_triaged', "
+                    "CAST(:pv AS jsonb), CAST(:nv AS jsonb), NULL)"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": ta,
+                    "rid": req_null,
+                    "sup": support_id,
+                    "pv": _json.dumps(
+                        {
+                            "status": "triaged",
+                            "priority": "normal",
+                            "status_reason": None,
+                            "public_status_reason": None,
+                        }
+                    ),
+                    "nv": _json.dumps(
+                        {
+                            "status": "triaged",
+                            "priority": "urgent",
+                            "status_reason": None,
+                            "public_status_reason": None,
+                        }
+                    ),
+                },
+            )
+        assert "STUDENT_SERVICE_AUDIT_REQUIRED" in await _try_prio_only(
+            req_null, new_prio="urgent", audit_reason=None, omit_audit=True
+        )
+
+        # Verify failed transactions rolled back completely (priority unchanged, 0 extra rows)
+        async with app_db.tenant_session(ctx_a) as sv:
+            rows = (
+                await sv.execute(
+                    text(
+                        "SELECT id, priority, status_reason, public_status_reason "
+                        "FROM student_service_requests WHERE id IN (:r1, :r2, :r3)"
+                    ),
+                    {"r1": req_null, "r2": req_int, "r3": req_pub},
+                )
+            ).all()
+            by_id = {r.id: r for r in rows}
+            assert by_id[req_null].priority == "normal"
+            assert by_id[req_int].priority == "normal"
+            assert by_id[req_pub].priority == "normal"
+            forged_cnt = (
+                await sv.execute(
+                    text(
+                        "SELECT count(*) FROM student_service_audit_events "
+                        "WHERE entity_id IN (:r1, :r2, :r3) "
+                        "AND reason IN ('Urgent escalation', 'Tampered internal reason', "
+                        "'Mismatched public audit')"
+                    ),
+                    {"r1": req_null, "r2": req_int, "r3": req_pub},
+                )
+            ).scalar_one()
+            assert forged_cnt == 0
+
+        # 1, 2 & 3: Valid priority-only updates across all 3 canonical reason states succeed
+        assert await _try_prio_only(req_null, new_prio="urgent", audit_reason=None) == "ok"
+        assert (
+            await _try_prio_only(req_int, new_prio="high", audit_reason="INTERNAL_PRIORITY_CHECK")
+            == "ok"
+        )
+        assert (
+            await _try_prio_only(
+                req_pub, new_prio="urgent", audit_reason="Public-only waiting note"
+            )
+            == "ok"
+        )
+
+        # 10. Combined status + priority transition remains valid with exact history/audit
+        async with app_db.tenant_session(ctx_a) as sx:
+            await sx.execute(
+                text(
+                    "UPDATE student_service_requests "
+                    "SET status = 'in_progress', priority = 'high', "
+                    "status_reason = 'Re-evaluating priority', "
+                    "public_status_reason = 'Reviewing updated urgency', "
+                    "updated_by_user_id = :sup WHERE id = :rid"
+                ),
+                {"sup": support_id, "rid": req_null},
+            )
+            await sx.execute(
+                text(
+                    "INSERT INTO student_service_status_history "
+                    "(id, tenant_id, request_id, from_status, to_status, actor_user_id, "
+                    "reason, public_reason) VALUES "
+                    "(:hid, :ta, :rid, 'triaged', 'in_progress', :sup, "
+                    "'Re-evaluating priority', 'Reviewing updated urgency')"
+                ),
+                {"hid": uuid.uuid4(), "ta": ta, "rid": req_null, "sup": support_id},
+            )
+            await sx.execute(
+                text(
+                    "INSERT INTO student_service_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) VALUES "
+                    "(:eid, :ta, 'request', :rid, :sup, 'request_in_progress', "
+                    "CAST(:pv AS jsonb), CAST(:nv AS jsonb), 'Re-evaluating priority')"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": ta,
+                    "rid": req_null,
+                    "sup": support_id,
+                    "pv": _json.dumps(
+                        {
+                            "status": "triaged",
+                            "priority": "urgent",
+                            "status_reason": None,
+                            "public_status_reason": None,
+                        }
+                    ),
+                    "nv": _json.dumps(
+                        {
+                            "status": "in_progress",
+                            "priority": "high",
+                            "status_reason": "Re-evaluating priority",
+                            "public_status_reason": "Reviewing updated urgency",
+                        }
+                    ),
+                },
+            )
+
+        async with app_db.tenant_session(ctx_a) as sv:
+            fin_rows = (
+                await sv.execute(
+                    text(
+                        "SELECT id, status, priority, status_reason, public_status_reason "
+                        "FROM student_service_requests WHERE id IN (:r1, :r2, :r3)"
+                    ),
+                    {"r1": req_null, "r2": req_int, "r3": req_pub},
+                )
+            ).all()
+            fin_by_id = {r.id: r for r in fin_rows}
+            assert fin_by_id[req_null].status == "in_progress"
+            assert fin_by_id[req_null].priority == "high"
+            assert fin_by_id[req_int].priority == "high"
+            assert fin_by_id[req_pub].priority == "urgent"
