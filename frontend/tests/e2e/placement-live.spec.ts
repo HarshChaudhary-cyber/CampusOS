@@ -266,22 +266,25 @@ test.describe.serial("Placement & Career Live E2E (FastAPI + PostgreSQL 16)", ()
     await expect(page.getByText(/Eligibility Result: Not Eligible/i)).toBeVisible();
     await expect(page.getByRole("button", { name: /^Submit Application$/i })).toHaveCount(0);
 
-    // 4. Eligible CS Student inspects eligibility and submits application
+    // 4. Eligible CS Student inspects preliminary eligibility and submits application (pending staff verification)
     await signOutViaUi(page);
     await loginViaUi(page, "student@alpha.edu", "Alpha University", isMobile);
     await openPlacementApp(page, isMobile);
     await page
       .getByRole("button", { name: new RegExp(`Check Drive Role: ${oppTitle}`, "i") })
       .click();
-    await expect(page.getByText(/Eligibility Result: Eligible/i)).toBeVisible();
+    await expect(
+      page.getByText(/Preliminary Check Passed — Pending Staff Verification/i)
+    ).toBeVisible();
     await page.getByRole("button", { name: /^Submit Application$/i }).click();
     await page
       .getByRole("alertdialog")
       .getByRole("button", { name: /^Submit Application$/i })
       .click();
     await expect(page.getByText(/Application PLC-.*submitted/i)).toBeVisible();
+    await expect(page.getByText(/Pending Staff Verification/i).first()).toBeVisible();
 
-    // 5. Placement Officer shortlists -> schedules interview -> marks passed & selected -> issues offer
+    // 5. Placement Officer verifies manual eligibility -> shortlists -> schedules interview -> marks passed & selected -> issues offer
     await signOutViaUi(page);
     await loginViaUi(page, "placement@alpha.edu", "Alpha University", isMobile);
     await openPlacementApp(page, isMobile);
@@ -291,6 +294,9 @@ test.describe.serial("Placement & Career Live E2E (FastAPI + PostgreSQL 16)", ()
       .locator("div.rounded-xl", { hasText: oppTitle })
       .filter({ hasText: "Student Alpha" })
       .first();
+    await appCard.getByRole("button", { name: /^Approve Manual Eligibility$/i }).click();
+    await expect(page.getByText(/eligibility to eligible/i)).toBeVisible();
+    await expect(appCard.getByText(/Eligibility: Verified Eligible/i)).toBeVisible();
     await appCard.getByRole("button", { name: /^Shortlist$/i }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: /Confirm shortlisted/i }).click();
     await expect(page.getByText(/marked shortlisted/i)).toBeVisible();

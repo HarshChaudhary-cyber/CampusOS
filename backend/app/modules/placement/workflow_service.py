@@ -189,6 +189,15 @@ class PlacementWorkflowService:
             ],
             evaluated_criteria_version=app.evaluated_criteria_version,
             evaluated_criteria=app.evaluated_criteria_json or {},
+            is_eligibility_verified=(
+                app.eligibility_verified_by_user_id is not None
+                and app.eligibility_verified_at is not None
+            ),
+            pending_staff_verification=app.eligibility_status == "requires_review",
+            eligibility_verified_by_user_id=(
+                app.eligibility_verified_by_user_id if include_staff_notes else None
+            ),
+            eligibility_verified_at=app.eligibility_verified_at,
             eligibility_verification_notes=(
                 app.eligibility_verification_notes if include_staff_notes else None
             ),
@@ -482,14 +491,36 @@ class PlacementWorkflowService:
                 opp=opp,
                 drive=drv,
             )
+            effective_status = (
+                "ineligible" if res.eligibility_status == "ineligible" else "requires_review"
+            )
+            requires_verif = res.eligibility_status != "ineligible"
+            notice = (
+                "Did not meet preliminary opportunity eligibility criteria."
+                if res.eligibility_status == "ineligible"
+                else (
+                    "Preliminary checks passed; final application eligibility remains pending "
+                    "placement staff verification after submission."
+                    if res.eligibility_status == "eligible"
+                    else "Academic or cohort requirements require placement staff verification "
+                    "after submission."
+                )
+            )
             return EligibilityEvaluationResponse(
                 student_id=res.student_id,
                 student_number=res.student_number,
                 opportunity_id=res.opportunity_id,
                 drive_id=res.drive_id,
-                eligibility_status=res.eligibility_status,
+                eligibility_status=effective_status,
+                preliminary_status=res.eligibility_status,
+                requires_staff_verification=requires_verif,
+                verification_notice=notice,
                 criteria_version=res.criteria_version,
-                evaluated_criteria=res.evaluated_criteria,
+                evaluated_criteria={
+                    **res.evaluated_criteria,
+                    "preliminary_eligibility_status": res.eligibility_status,
+                    "staff_verification_required": requires_verif,
+                },
                 reasons=res.reasons,
                 can_submit_application=res.can_submit_application,
             )
@@ -572,14 +603,36 @@ class PlacementWorkflowService:
                 opp=opp,
                 drive=drv,
             )
+            effective_status = (
+                "ineligible" if res.eligibility_status == "ineligible" else "requires_review"
+            )
+            requires_verif = res.eligibility_status != "ineligible"
+            notice = (
+                "Did not meet preliminary opportunity eligibility criteria."
+                if res.eligibility_status == "ineligible"
+                else (
+                    "Preliminary checks passed; final application eligibility remains pending "
+                    "placement staff verification after submission."
+                    if res.eligibility_status == "eligible"
+                    else "Academic or cohort requirements require placement staff verification "
+                    "after submission."
+                )
+            )
             return EligibilityEvaluationResponse(
                 student_id=res.student_id,
                 student_number=res.student_number,
                 opportunity_id=res.opportunity_id,
                 drive_id=res.drive_id,
-                eligibility_status=res.eligibility_status,
+                eligibility_status=effective_status,
+                preliminary_status=res.eligibility_status,
+                requires_staff_verification=requires_verif,
+                verification_notice=notice,
                 criteria_version=res.criteria_version,
-                evaluated_criteria=res.evaluated_criteria,
+                evaluated_criteria={
+                    **res.evaluated_criteria,
+                    "preliminary_eligibility_status": res.eligibility_status,
+                    "staff_verification_required": requires_verif,
+                },
                 reasons=res.reasons,
                 can_submit_application=res.can_submit_application,
             )
@@ -619,7 +672,18 @@ class PlacementWorkflowService:
                     resource_type="placement_application",
                     resource_id=app.id,
                 )
+                if app.eligibility_status == payload.eligibility_status:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="PLACEMENT_ELIGIBILITY_UNCHANGED",
+                        title="Eligibility decision unchanged",
+                        detail=(
+                            f"Application eligibility is already '{app.eligibility_status}'; "
+                            "only a distinct eligibility transition may be verified."
+                        ),
+                    )
                 prev_elig = app.eligibility_status
+                prev_status = app.status
                 now = datetime.now(UTC)
                 app.eligibility_status = payload.eligibility_status
                 app.eligibility_verified_by_user_id = identity.user_id
@@ -659,14 +723,18 @@ class PlacementWorkflowService:
                     action="application_eligibility_verified",
                     previous_value={
                         "eligibility_status": prev_elig,
-                        "status": auto_rejected_from or app.status,
+                        "status": prev_status,
                     },
                     new_value={"eligibility_status": app.eligibility_status, "status": app.status},
                     reason=payload.notes,
                 )
                 await db.flush()
                 await db.refresh(app)
-                return await self._build_application_item(db, app, include_staff_notes=True)
+                return await self._build_application_item(
+                    db,
+                    app,
+                    include_staff_notes=has_perm(identity, "placement.application.review"),
+                )
             except DBAPIError as exc:
                 raise_placement_conflict(
                     exc, fallback_detail="Unable to verify application eligibility."
@@ -988,6 +1056,14 @@ class PlacementWorkflowService:
 
                 now = datetime.now(UTC)
                 initial_status = "submitted" if payload.submit_immediately else "draft"
+                initial_eligibility = (
+                    "ineligible" if elig.eligibility_status == "ineligible" else "requires_review"
+                )
+                evaluated_criteria_snapshot = {
+                    **elig.evaluated_criteria,
+                    "preliminary_eligibility_status": elig.eligibility_status,
+                    "staff_verification_required": initial_eligibility != "ineligible",
+                }
                 app_no = await allocate_placement_code(
                     db, tenant_id=tenant_context.tenant_id, counter_type="application"
                 )
@@ -999,9 +1075,9 @@ class PlacementWorkflowService:
                     student_id=stu.id,
                     department_id=snap.department_id,
                     program_id=snap.program_id,
-                    eligibility_status=elig.eligibility_status,
+                    eligibility_status=initial_eligibility,
                     eligibility_reasons_json=[r.model_dump(mode="json") for r in elig.reasons],
-                    evaluated_criteria_json=elig.evaluated_criteria,
+                    evaluated_criteria_json=evaluated_criteria_snapshot,
                     evaluated_criteria_version=elig.criteria_version,
                     status=initial_status,
                     student_statement=payload.student_statement,
@@ -1035,6 +1111,7 @@ class PlacementWorkflowService:
                         "application_number": app.application_number,
                         "status": app.status,
                         "eligibility_status": app.eligibility_status,
+                        "preliminary_eligibility_status": elig.eligibility_status,
                         "criteria_version": app.evaluated_criteria_version,
                     },
                 )
@@ -1108,8 +1185,8 @@ class PlacementWorkflowService:
                             )
                         )
                     ).scalar_one()
-                # Re-evaluate at submission time against current authoritative criteria,
-                # never clearing requires_review/ineligible without staff verification
+                # Re-evaluate at submission time against current authoritative criteria.
+                # Unverified applications remain in `requires_review` until staff verifies.
                 elig = await evaluate_opportunity_eligibility_for_student(
                     db,
                     tenant_id=tenant_context.tenant_id,
@@ -1117,7 +1194,10 @@ class PlacementWorkflowService:
                     opp=opp,
                     drive=drv,
                 )
-                if elig.eligibility_status == "ineligible":
+                if (
+                    elig.eligibility_status == "ineligible"
+                    or app.eligibility_status == "ineligible"
+                ):
                     fail_msgs = [r.message for r in elig.reasons if r.status == "failed"]
                     raise CampusOSError(
                         status_code=status.HTTP_409_CONFLICT,
@@ -1125,13 +1205,14 @@ class PlacementWorkflowService:
                         title="Student is ineligible",
                         detail=" ".join(fail_msgs) or "Student does not meet eligibility criteria.",
                     )
-                if (
-                    app.eligibility_status == "eligible"
-                    or elig.eligibility_status == "requires_review"
-                ):
-                    app.eligibility_status = elig.eligibility_status
+                if app.eligibility_verified_by_user_id is None:
+                    app.eligibility_status = "requires_review"
                 app.eligibility_reasons_json = [r.model_dump(mode="json") for r in elig.reasons]
-                app.evaluated_criteria_json = elig.evaluated_criteria
+                app.evaluated_criteria_json = {
+                    **elig.evaluated_criteria,
+                    "preliminary_eligibility_status": elig.eligibility_status,
+                    "staff_verification_required": app.eligibility_status == "requires_review",
+                }
                 app.evaluated_criteria_version = elig.criteria_version
 
                 prev_status = app.status

@@ -874,7 +874,12 @@ export function PlacementStaffViews({
                     {fmtLabel(app.status)}
                   </span>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold border border-[var(--campus-border)]">
-                    Eligibility: {fmtLabel(app.eligibility_status)}
+                    Eligibility:{" "}
+                    {app.eligibility_status === "eligible"
+                      ? "Verified Eligible"
+                      : app.eligibility_status === "requires_review"
+                        ? "Pending Staff Verification"
+                        : "Not Eligible"}
                   </span>
                 </div>
               </div>

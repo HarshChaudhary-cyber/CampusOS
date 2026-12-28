@@ -108,6 +108,8 @@ describe("PlacementApp UI unit tests", () => {
         eligibility_reasons: [],
         evaluated_criteria_version: 1,
         evaluated_criteria: {},
+        is_eligibility_verified: true,
+        pending_staff_verification: false,
         eligibility_verification_notes: null,
         status: "submitted",
         student_statement: "Interested",
@@ -351,7 +353,11 @@ describe("PlacementApp UI unit tests", () => {
           student_number: "STU-2026-000001",
           opportunity_id: OPP_ID,
           drive_id: null,
-          eligibility_status: "eligible",
+          eligibility_status: "requires_review",
+          preliminary_status: "eligible",
+          requires_staff_verification: true,
+          verification_notice:
+            "Preliminary checks passed; final application eligibility remains pending placement staff verification after submission.",
           criteria_version: 1,
           evaluated_criteria: {},
           reasons: [
@@ -386,10 +392,12 @@ describe("PlacementApp UI unit tests", () => {
           department_code: "CS",
           program_id: "prog-1",
           program_code: "BTCSE",
-          eligibility_status: "eligible",
+          eligibility_status: "requires_review",
           eligibility_reasons: [],
           evaluated_criteria_version: 1,
-          evaluated_criteria: {},
+          evaluated_criteria: { preliminary_eligibility_status: "eligible" },
+          is_eligibility_verified: false,
+          pending_staff_verification: true,
           eligibility_verification_notes: null,
           status: "submitted",
           student_statement: null,
@@ -438,7 +446,9 @@ describe("PlacementApp UI unit tests", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Check Eligibility & Apply/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Eligibility Result: Eligible/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/Preliminary Check Passed — Pending Staff Verification/i)
+      ).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: /^Submit Application$/i }));
@@ -447,6 +457,7 @@ describe("PlacementApp UI unit tests", () => {
     );
     await waitFor(() => {
       expect(screen.getByText(/Application PLC-2026-000001 submitted/i)).toBeInTheDocument();
+      expect(screen.getByText(/Pending Staff Verification/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("tab", { name: /Offers & Outcomes/i }));

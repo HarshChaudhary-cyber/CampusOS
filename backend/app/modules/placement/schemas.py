@@ -584,6 +584,9 @@ class EligibilityEvaluationResponse(BaseModel):
     opportunity_id: UUID
     drive_id: UUID | None
     eligibility_status: EligibilityStatus
+    preliminary_status: EligibilityStatus = "requires_review"
+    requires_staff_verification: bool = True
+    verification_notice: str | None = None
     criteria_version: int
     evaluated_criteria: dict[str, Any]
     reasons: list[EligibilityReasonItem]
@@ -676,6 +679,10 @@ class ApplicationItem(BaseModel):
     eligibility_reasons: list[EligibilityReasonItem]
     evaluated_criteria_version: int
     evaluated_criteria: dict[str, Any]
+    is_eligibility_verified: bool = False
+    pending_staff_verification: bool = False
+    eligibility_verified_by_user_id: UUID | None = None
+    eligibility_verified_at: datetime | None = None
     eligibility_verification_notes: str | None = None
     status: ApplicationStatus
     student_statement: str | None

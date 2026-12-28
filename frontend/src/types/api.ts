@@ -2459,6 +2459,9 @@ export interface EligibilityEvaluationResponse {
   opportunity_id: string;
   drive_id: string | null;
   eligibility_status: PlacementEligibilityStatus;
+  preliminary_status?: PlacementEligibilityStatus;
+  requires_staff_verification?: boolean;
+  verification_notice?: string | null;
   criteria_version: number;
   evaluated_criteria: Record<string, unknown>;
   reasons: EligibilityReasonItem[];
@@ -2488,6 +2491,10 @@ export interface PlacementApplicationItem {
   eligibility_reasons: EligibilityReasonItem[];
   evaluated_criteria_version: number;
   evaluated_criteria: Record<string, unknown>;
+  is_eligibility_verified?: boolean;
+  pending_staff_verification?: boolean;
+  eligibility_verified_by_user_id?: string | null;
+  eligibility_verified_at?: string | null;
   eligibility_verification_notes: string | null;
   status: PlacementApplicationStatus;
   student_statement: string | null;

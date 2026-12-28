@@ -809,10 +809,12 @@ class AccessControlService:
         async with self._db.tenant_session(tenant_ctx) as db:
             membership = (
                 await db.execute(
-                    select(InstitutionalMembership).where(
+                    select(InstitutionalMembership)
+                    .where(
                         InstitutionalMembership.id == membership_id,
                         InstitutionalMembership.tenant_id == tenant_ctx.tenant_id,
                     )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if membership is None:
@@ -926,10 +928,12 @@ class AccessControlService:
         async with self._db.tenant_session(tenant_ctx) as db:
             membership = (
                 await db.execute(
-                    select(InstitutionalMembership).where(
+                    select(InstitutionalMembership)
+                    .where(
                         InstitutionalMembership.id == membership_id,
                         InstitutionalMembership.tenant_id == tenant_ctx.tenant_id,
                     )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if membership is None:

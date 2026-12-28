@@ -43,15 +43,23 @@ interface PlacementStudentViewsProps {
   ) => void;
 }
 
-function formatEligibilityLabel(status: string): string {
-  switch (status) {
-    case "eligible":
-      return "Eligible";
-    case "ineligible":
-      return "Not Eligible";
-    default:
-      return "Requires Review";
+function formatEligibilityLabel(
+  status: string,
+  options?: { isVerified?: boolean; preliminaryStatus?: string; requiresStaffVerification?: boolean }
+): string {
+  if (status === "ineligible") {
+    return "Not Eligible";
   }
+  if (options?.requiresStaffVerification === true || status === "requires_review") {
+    if (options?.preliminaryStatus === "eligible") {
+      return "Preliminary Check Passed — Pending Staff Verification";
+    }
+    return "Pending Staff Verification";
+  }
+  if (status === "eligible") {
+    return options?.isVerified === false ? "Pending Staff Verification" : "Verified Eligible";
+  }
+  return "Pending Staff Verification";
 }
 
 function formatAppStatusLabel(status: string): string {
@@ -240,7 +248,8 @@ export function PlacementStudentViews({
             ) : eligResult ? (
               <div className="space-y-3">
                 <div className="flex items-center gap-2">
-                  {eligResult.eligibility_status === "eligible" ? (
+                  {eligResult.eligibility_status === "eligible" &&
+                  eligResult.requires_staff_verification === false ? (
                     <CheckCircle2 className="w-4 h-4 text-emerald-700" aria-hidden="true" />
                   ) : eligResult.eligibility_status === "ineligible" ? (
                     <XCircle className="w-4 h-4 text-rose-700" aria-hidden="true" />
@@ -248,9 +257,19 @@ export function PlacementStudentViews({
                     <HelpCircle className="w-4 h-4 text-amber-700" aria-hidden="true" />
                   )}
                   <span className="text-xs font-bold">
-                    Eligibility Result: {formatEligibilityLabel(eligResult.eligibility_status)}
+                    Eligibility Result:{" "}
+                    {formatEligibilityLabel(eligResult.eligibility_status, {
+                      preliminaryStatus: eligResult.preliminary_status,
+                      requiresStaffVerification:
+                        eligResult.requires_staff_verification ?? true,
+                    })}
                   </span>
                 </div>
+                {eligResult.verification_notice && (
+                  <p className="text-xs text-[var(--campus-muted)]">
+                    {eligResult.verification_notice}
+                  </p>
+                )}
 
                 <ul className="space-y-1.5">
                   {eligResult.reasons.map((r, idx) => (
@@ -370,10 +389,21 @@ export function PlacementStudentViews({
                       {formatAppStatusLabel(app.status)}
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold border border-[var(--campus-border)]">
-                      {formatEligibilityLabel(app.eligibility_status)}
+                      {formatEligibilityLabel(app.eligibility_status, {
+                        isVerified: app.is_eligibility_verified,
+                        requiresStaffVerification:
+                          app.pending_staff_verification ??
+                          app.eligibility_status === "requires_review",
+                      })}
                     </span>
                   </div>
                 </div>
+                {app.eligibility_status === "requires_review" && (
+                  <p className="text-xs text-[var(--campus-muted)]">
+                    Awaiting placement officer verification of your academic eligibility before
+                    shortlisting.
+                  </p>
+                )}
                 {app.decision_reason && (
                   <p className="text-xs text-[var(--campus-muted)]">
                     Decision Note: {app.decision_reason}
