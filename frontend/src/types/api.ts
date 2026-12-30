@@ -2835,3 +2835,435 @@ export interface ServiceAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Research & Institutional Development Management (CAMPUSOS-021)
+// ---------------------------------------------------------------------------
+
+export type ResearchCategory =
+  | "basic_research"
+  | "applied_research"
+  | "experimental_development"
+  | "institutional_grant"
+  | "consultancy"
+  | "innovation";
+
+export type ResearchProjectStatus =
+  | "draft"
+  | "submitted"
+  | "under_review"
+  | "approved"
+  | "active"
+  | "suspended"
+  | "completed"
+  | "rejected"
+  | "cancelled";
+
+export type ResearchConfidentialityLevel = "public" | "internal" | "confidential" | "restricted";
+
+export type ResearchParticipantType = "faculty" | "employee" | "student" | "external_collaborator";
+
+export type ResearchTeamRole =
+  | "principal_investigator"
+  | "co_investigator"
+  | "researcher"
+  | "student_researcher"
+  | "external_collaborator"
+  | "advisor";
+
+export type ResearchProposalStatus = "draft" | "submitted" | "under_review" | "approved" | "rejected";
+export type ResearchProposalDecision = "approved" | "rejected";
+
+export type ResearchFundingType =
+  | "internal_seed"
+  | "government_grant"
+  | "industry_sponsored"
+  | "international_grant"
+  | "philanthropic"
+  | "consultancy"
+  | "other";
+
+export type ResearchFundingStatus = "draft" | "active" | "on_hold" | "completed" | "cancelled";
+
+export type ResearchBudgetHead =
+  | "equipment"
+  | "consumables"
+  | "travel"
+  | "fellowship_stipend"
+  | "manpower"
+  | "publication_fee"
+  | "overhead"
+  | "other";
+
+export type ResearchAllocationStatus = "active" | "exhausted" | "closed";
+
+export type ResearchMilestoneStatus =
+  | "pending"
+  | "in_progress"
+  | "submitted"
+  | "completed"
+  | "cancelled";
+
+export type ResearchMilestoneSubmissionState =
+  | "not_submitted"
+  | "submitted"
+  | "approved"
+  | "revision_requested";
+
+export type ResearchOutputType =
+  | "journal_article"
+  | "conference_paper"
+  | "book"
+  | "book_chapter"
+  | "patent_reference"
+  | "dataset"
+  | "other";
+
+export type ResearchPublicationVerificationStatus =
+  | "unverified"
+  | "pending_verification"
+  | "verified"
+  | "needs_revision"
+  | "rejected";
+
+export interface ResearchDepartmentOption {
+  id: string;
+  code: string;
+  name: string;
+}
+
+export interface ResearchAcademicOptionsResponse {
+  programs: Array<{ id: string; code: string; name: string; department_id: string }>;
+  terms: Array<{ id: string; code: string; name: string; academic_year_id: string }>;
+}
+
+export interface ResearchParticipantCandidateItem {
+  user_id: string;
+  membership_id: string;
+  full_name: string;
+  email: string;
+  participant_type: "faculty" | "employee" | "student";
+  employee_id: string | null;
+  faculty_profile_id: string | null;
+  student_id: string | null;
+  student_number: string | null;
+  department_id: string | null;
+  designation: string | null;
+}
+
+export interface ResearchProjectItem {
+  id: string;
+  tenant_id: string;
+  project_code: string;
+  title: string;
+  abstract: string;
+  detailed_description: string | null;
+  internal_notes: string | null;
+  research_area: string;
+  research_category: ResearchCategory;
+  department_id: string;
+  department_code: string | null;
+  department_name: string | null;
+  academic_program_id: string | null;
+  academic_program_code: string | null;
+  academic_program_name: string | null;
+  academic_term_id: string | null;
+  academic_term_code: string | null;
+  academic_term_name: string | null;
+  pi_user_id: string;
+  pi_name: string | null;
+  pi_membership_id: string;
+  pi_employee_id: string | null;
+  pi_faculty_profile_id: string | null;
+  start_date: string;
+  planned_end_date: string;
+  actual_completion_date: string | null;
+  status: ResearchProjectStatus;
+  confidentiality_level: ResearchConfidentialityLevel;
+  status_reason: string | null;
+  submitted_at: string | null;
+  approved_at: string | null;
+  activated_at: string | null;
+  suspended_at: string | null;
+  completed_at: string | null;
+  rejected_at: string | null;
+  cancelled_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchTeamMemberItem {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  participant_type: ResearchParticipantType;
+  role_in_project: ResearchTeamRole;
+  user_id: string | null;
+  member_name: string;
+  member_email: string | null;
+  membership_id: string | null;
+  employee_id: string | null;
+  faculty_profile_id: string | null;
+  student_id: string | null;
+  student_number: string | null;
+  external_name: string | null;
+  external_email: string | null;
+  external_affiliation: string | null;
+  external_orcid: string | null;
+  start_date: string;
+  end_date: string | null;
+  is_active: boolean;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchProjectStatusHistoryItem {
+  id: string;
+  from_status: string | null;
+  to_status: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface ResearchProjectDetailResponse {
+  project: ResearchProjectItem;
+  team_members: ResearchTeamMemberItem[];
+  status_history: ResearchProjectStatusHistoryItem[];
+}
+
+export interface ResearchProposalItem {
+  id: string;
+  tenant_id: string;
+  proposal_code: string;
+  project_id: string | null;
+  project_code: string | null;
+  project_title: string | null;
+  department_id: string;
+  department_code: string | null;
+  department_name: string | null;
+  submitted_by_user_id: string;
+  submitted_by_name: string | null;
+  title: string;
+  abstract: string;
+  research_area: string;
+  estimated_budget: string;
+  requested_funding_amount: string;
+  currency: string;
+  version_number: number;
+  submission_date: string | null;
+  submitted_at: string | null;
+  status: ResearchProposalStatus;
+  assigned_reviewer_user_id: string | null;
+  assigned_reviewer_name: string | null;
+  review_decision: ResearchProposalDecision | null;
+  decision_reason: string | null;
+  applicant_feedback: string | null;
+  internal_reviewer_notes: string | null;
+  decided_by_user_id: string | null;
+  decided_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchProposalVersionItem {
+  id: string;
+  version_number: number;
+  title: string;
+  abstract: string;
+  research_area: string;
+  estimated_budget: string;
+  requested_funding_amount: string;
+  currency: string;
+  created_at: string;
+}
+
+export interface ResearchProposalReviewHistoryItem {
+  id: string;
+  version_number: number;
+  event_type: string;
+  from_status: string | null;
+  to_status: string;
+  decision: string | null;
+  decision_reason: string | null;
+  applicant_feedback: string | null;
+  internal_reviewer_notes: string | null;
+  reviewer_user_id: string | null;
+  reviewer_name: string | null;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  created_at: string;
+}
+
+export interface ResearchProposalDetailResponse {
+  proposal: ResearchProposalItem;
+  versions: ResearchProposalVersionItem[];
+  reviews: ResearchProposalReviewHistoryItem[];
+}
+
+export interface ResearchFundingAllocationItem {
+  id: string;
+  tenant_id: string;
+  award_id: string;
+  budget_head: ResearchBudgetHead;
+  description: string | null;
+  fiscal_year: string | null;
+  allocated_amount: string;
+  utilized_amount: string;
+  remaining_amount: string;
+  currency: string;
+  status: ResearchAllocationStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchFundingAwardItem {
+  id: string;
+  tenant_id: string;
+  award_code: string;
+  project_id: string;
+  project_code: string | null;
+  project_title: string | null;
+  proposal_id: string | null;
+  department_id: string;
+  department_code: string | null;
+  department_name: string | null;
+  funding_source: string;
+  funding_type: ResearchFundingType;
+  sponsor_name: string;
+  award_reference_number: string;
+  awarded_amount: string;
+  allocated_total: string;
+  utilized_total: string;
+  unallocated_amount: string;
+  currency: string;
+  start_date: string;
+  end_date: string;
+  status: ResearchFundingStatus;
+  finance_cost_center_code: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchFundingAwardDetailResponse {
+  award: ResearchFundingAwardItem;
+  allocations: ResearchFundingAllocationItem[];
+}
+
+export interface ResearchMilestoneItem {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  project_code: string | null;
+  project_title: string | null;
+  title: string;
+  description: string | null;
+  responsible_member_id: string | null;
+  responsible_member_name: string | null;
+  planned_due_date: string;
+  actual_completion_date: string | null;
+  status: ResearchMilestoneStatus;
+  submission_state: ResearchMilestoneSubmissionState;
+  deliverable_description: string | null;
+  evidence_reference_code: string | null;
+  evidence_summary: string | null;
+  review_feedback: string | null;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchPublicationAuthorItem {
+  id: string;
+  team_member_id: string | null;
+  user_id: string | null;
+  author_name: string;
+  author_order: number;
+  is_corresponding: boolean;
+  affiliation: string | null;
+}
+
+export interface ResearchPublicationItem {
+  id: string;
+  tenant_id: string;
+  output_code: string;
+  project_id: string | null;
+  project_code: string | null;
+  project_title: string | null;
+  department_id: string;
+  department_code: string | null;
+  department_name: string | null;
+  title: string;
+  output_type: ResearchOutputType;
+  publication_date: string | null;
+  publication_year: number | null;
+  doi: string | null;
+  external_identifier: string | null;
+  venue_name: string | null;
+  publisher: string | null;
+  volume_issue_pages: string | null;
+  public_summary: string | null;
+  is_public_metadata: boolean;
+  internal_notes: string | null;
+  verification_status: ResearchPublicationVerificationStatus;
+  verification_notes: string | null;
+  verified_by_user_id: string | null;
+  verified_at: string | null;
+  authors: ResearchPublicationAuthorItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchSummaryResponse {
+  total_projects: number;
+  active_projects: number;
+  pending_review_projects: number;
+  total_proposals: number;
+  pending_review_proposals: number;
+  total_funding_awards: number;
+  total_milestones: number;
+  pending_milestone_reviews: number;
+  total_publications: number;
+  verified_publications: number;
+  funding_totals_by_currency: Array<{
+    currency: string;
+    awarded_total: string;
+    allocated_total: string;
+    utilized_total: string;
+  }>;
+}
+
+export interface ResearchReportsResponse {
+  summary: ResearchSummaryResponse;
+  projects_by_status: Record<string, number>;
+  proposals_by_status: Record<string, number>;
+  publications_by_type: Record<string, number>;
+  publications_by_verification: Record<string, number>;
+  department_breakdown: Array<{
+    department_id: string;
+    department_code: string;
+    department_name: string;
+    project_count: number;
+    active_project_count: number;
+    proposal_count: number;
+    verified_publication_count: number;
+  }>;
+}
+
+export interface ResearchAuditEventItem {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  actor_user_id: string | null;
+  actor_name: string | null;
+  action: string;
+  previous_value_json: Record<string, unknown> | null;
+  new_value_json: Record<string, unknown> | null;
+  reason: string | null;
+  correlation_id: string | null;
+  created_at: string;
+}

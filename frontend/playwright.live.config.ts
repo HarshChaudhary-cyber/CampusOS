@@ -125,5 +125,15 @@ export default defineConfig({
       testMatch: /student-services-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "research-live-desktop",
+      testMatch: /research-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "research-live-mobile",
+      testMatch: /research-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

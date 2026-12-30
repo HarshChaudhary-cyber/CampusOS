@@ -982,6 +982,126 @@ STUDENT_SERVICES_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+RESEARCH_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "research.project.view"),
+        code="research.project.view",
+        scope_category="institutional",
+        description="View research projects within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.project.create"),
+        code="research.project.create",
+        scope_category="institutional",
+        description="Create draft research projects within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.project.update"),
+        code="research.project.update",
+        scope_category="institutional",
+        description="Update non-terminal research project details within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.project.manage"),
+        code="research.project.manage",
+        scope_category="institutional",
+        description=(
+            "Submit, review, approve, activate, suspend, complete, reject, or cancel "
+            "research projects within authorized scope."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.team.view"),
+        code="research.team.view",
+        scope_category="institutional",
+        description="View research project team members within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.team.manage"),
+        code="research.team.manage",
+        scope_category="institutional",
+        description="Assign, update, and deactivate research team members within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.proposal.view"),
+        code="research.proposal.view",
+        scope_category="institutional",
+        description="View research proposals and researcher-visible feedback within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.proposal.submit"),
+        code="research.proposal.submit",
+        scope_category="institutional",
+        description="Create, revise, and submit research proposals within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.proposal.review"),
+        code="research.proposal.review",
+        scope_category="institutional",
+        description="Assign reviewers and record internal/applicant review feedback on proposals.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.proposal.decide"),
+        code="research.proposal.decide",
+        scope_category="institutional",
+        description="Approve or reject reviewed research proposals with decision rationale.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.funding.view"),
+        code="research.funding.view",
+        scope_category="institutional",
+        description="View research funding awards, allocations, and utilization records.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.funding.manage"),
+        code="research.funding.manage",
+        scope_category="institutional",
+        description="Create and manage research funding awards and project allocations.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.milestone.view"),
+        code="research.milestone.view",
+        scope_category="institutional",
+        description="View research project milestones and deliverable status.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.milestone.submit"),
+        code="research.milestone.submit",
+        scope_category="institutional",
+        description="Update milestone progress and submit deliverables on authorized projects.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.milestone.manage"),
+        code="research.milestone.manage",
+        scope_category="institutional",
+        description="Create milestones and review/approve/request revision on deliverables.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.publication.view"),
+        code="research.publication.view",
+        scope_category="institutional",
+        description="View research outputs and publications within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.publication.manage"),
+        code="research.publication.manage",
+        scope_category="institutional",
+        description="Register and update research outputs/publications within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.publication.verify"),
+        code="research.publication.verify",
+        scope_category="institutional",
+        description="Verify or flag institutional research outputs via explicit review state.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "research.report.view"),
+        code="research.report.view",
+        scope_category="institutional",
+        description="View institutional research reporting metrics and audit history.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -997,6 +1117,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *FACILITIES_PERMISSION_CATALOG,
     *PLACEMENT_PERMISSION_CATALOG,
     *STUDENT_SERVICES_PERMISSION_CATALOG,
+    *RESEARCH_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1797,6 +1918,58 @@ STUDENT_SERVICES_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     ),
 }
 
+RESEARCH_ALL_PERMISSIONS: tuple[str, ...] = (
+    "research.project.view",
+    "research.project.create",
+    "research.project.update",
+    "research.project.manage",
+    "research.team.view",
+    "research.team.manage",
+    "research.proposal.view",
+    "research.proposal.submit",
+    "research.proposal.review",
+    "research.proposal.decide",
+    "research.funding.view",
+    "research.funding.manage",
+    "research.milestone.view",
+    "research.milestone.submit",
+    "research.milestone.manage",
+    "research.publication.view",
+    "research.publication.manage",
+    "research.publication.verify",
+    "research.report.view",
+)
+
+RESEARCH_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: RESEARCH_ALL_PERMISSIONS,
+    RoleKey.RESEARCH_COORDINATOR: (
+        "audit.view",
+        *RESEARCH_ALL_PERMISSIONS,
+    ),
+    RoleKey.DEPARTMENT_HEAD: RESEARCH_ALL_PERMISSIONS,
+    RoleKey.FACULTY: (
+        "research.project.view",
+        "research.project.create",
+        "research.project.update",
+        "research.team.view",
+        "research.proposal.view",
+        "research.proposal.submit",
+        "research.funding.view",
+        "research.milestone.view",
+        "research.milestone.submit",
+        "research.publication.view",
+        "research.publication.manage",
+    ),
+    RoleKey.STUDENT: (
+        "research.project.view",
+        "research.team.view",
+        "research.proposal.view",
+        "research.milestone.view",
+        "research.publication.view",
+    ),
+    RoleKey.FINANCE_STAFF: ("research.funding.view",),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1813,6 +1986,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *FACILITIES_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *PLACEMENT_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *STUDENT_SERVICES_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *RESEARCH_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

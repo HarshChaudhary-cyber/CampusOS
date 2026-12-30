@@ -41,6 +41,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
       "facilities",
       "placement",
       "student_services",
+      "research",
     ],
     summaryCards: [
       {
@@ -90,6 +91,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
       "facilities",
       "placement",
       "student_services",
+      "research",
       "communications",
     ],
     summaryCards: [
@@ -141,6 +143,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
       "facilities",
       "placement",
       "student_services",
+      "research",
       "communications",
     ],
     summaryCards: [

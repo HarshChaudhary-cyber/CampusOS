@@ -211,6 +211,26 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
     ],
   },
   {
+    id: "research",
+    title: "Research & Institutional Development",
+    shortTitle: "Research",
+    routeSlug: "research",
+    workspace: "General",
+    category: "Academic Core",
+    description:
+      "Research projects, team memberships, grant proposals and institutional review, funding awards, milestones, publications, and institutional reporting.",
+    implementedInFoundation: true,
+    demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "research.project.view",
+      "research.proposal.view",
+      "research.funding.view",
+      "research.milestone.view",
+      "research.publication.view",
+      "research.report.view",
+    ],
+  },
+  {
     id: "communications",
     title: "Communications & Reports (M12)",
     shortTitle: "Comms",

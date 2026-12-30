@@ -16,6 +16,7 @@ import {
   Building,
   GraduationCap,
   LifeBuoy,
+  FlaskConical,
   Megaphone,
 } from "lucide-react";
 import { DemoPersonaConfig, DesktopWindow, ModuleKey } from "@/types/desktop";
@@ -55,6 +56,8 @@ export function ModuleIcon({
       return <GraduationCap className={className} aria-hidden="true" />;
     case "student_services":
       return <LifeBuoy className={className} aria-hidden="true" />;
+    case "research":
+      return <FlaskConical className={className} aria-hidden="true" />;
     case "communications":
       return <Megaphone className={className} aria-hidden="true" />;
   }

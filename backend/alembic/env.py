@@ -93,6 +93,21 @@ from app.modules.hr.models import (  # noqa: F401 — register faculty & HR meta
     HrAuditEvent,
     HrEmployeeNumberCounter,
 )
+from app.modules.research.models import (  # noqa: F401 — register research metadata
+    ResearchAuditEvent,
+    ResearchCounter,
+    ResearchFundingAllocation,
+    ResearchFundingAward,
+    ResearchMilestone,
+    ResearchProject,
+    ResearchProjectStatusHistory,
+    ResearchProposal,
+    ResearchProposalReview,
+    ResearchProposalVersion,
+    ResearchPublication,
+    ResearchPublicationAuthor,
+    ResearchTeamMember,
+)
 from app.modules.sis.models import (  # noqa: F401 — register SIS metadata
     Student,
     StudentAcademicAssociation,

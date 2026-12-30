@@ -80,7 +80,12 @@ async def seed_e2e_data(
         async with migrator_db.unscoped_session() as mig:
             await mig.execute(
                 text(
-                    "TRUNCATE TABLE student_service_audit_events, student_service_status_history, "
+                    "TRUNCATE TABLE research_audit_events, research_project_status_history, "
+                    "research_publication_authors, research_publications, research_milestones, "
+                    "research_funding_allocations, research_funding_awards, "
+                    "research_proposal_reviews, research_proposal_versions, research_proposals, "
+                    "research_team_members, research_projects, research_counters, "
+                    "student_service_audit_events, student_service_status_history, "
                     "student_service_assignments, student_service_messages, "
                     "student_service_requests, student_service_categories, "
                     "student_service_counters, facility_audit_events, "
@@ -132,6 +137,7 @@ async def seed_e2e_data(
         hr_id = uuid.uuid4()
         maint_id = uuid.uuid4()
         placement_id = uuid.uuid4()
+        research_id = uuid.uuid4()
         support_id = uuid.uuid4()
         exam_ctrl_id = uuid.uuid4()
         fin_officer_id = uuid.uuid4()
@@ -156,6 +162,7 @@ async def seed_e2e_data(
                 (hr_id, "hr@alpha.edu", "HR Officer Alpha"),
                 (maint_id, "maint@alpha.edu", "Maintenance Staff Alpha"),
                 (placement_id, "placement@alpha.edu", "Placement Officer Alpha"),
+                (research_id, "research@alpha.edu", "Dr. Kavita Research Coordinator"),
                 (support_id, "support@alpha.edu", "Student Support Alpha"),
                 (exam_ctrl_id, "exam@alpha.edu", "Exam Controller Alpha"),
                 (fin_officer_id, "finance@alpha.edu", "Finance Officer Alpha"),
@@ -221,6 +228,7 @@ async def seed_e2e_data(
                 (uuid.uuid4(), hr_id, "hr_staff", "INSTITUTION", None),
                 (uuid.uuid4(), maint_id, "maintenance_staff", "INSTITUTION", None),
                 (uuid.uuid4(), placement_id, "placement_staff", "INSTITUTION", None),
+                (uuid.uuid4(), research_id, "research_coordinator", "INSTITUTION", None),
                 (uuid.uuid4(), support_id, "student_support_staff", "INSTITUTION", None),
                 (uuid.uuid4(), exam_ctrl_id, "exam_controller", "INSTITUTION", None),
                 (uuid.uuid4(), fin_officer_id, "finance_staff", "INSTITUTION", None),

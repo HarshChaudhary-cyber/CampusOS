@@ -21,6 +21,7 @@ export type ModuleKey =
   | "facilities"
   | "placement"
   | "student_services"
+  | "research"
   | "communications";
 
 export type WindowSnap = "none" | "left" | "right" | "maximized";

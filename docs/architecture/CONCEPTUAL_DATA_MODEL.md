@@ -137,7 +137,7 @@ Planned in subsequent M3/Phase 2 milestones:
 - **M8 Facilities**: `LibraryItem`, `BookLoan`, `HostelBlock`, `HostelRoom`, `HostelAllotment`, `TransportRoute`, `LabEquipmentBooking`, `MaintenanceTicket`.
 - **M9 Placement**: `Employer`, `JobPosting`, `PlacementApplication`, `PlacementOffer`.
 - **M10 Support**: `SupportTicket`, `GrievanceCase`, `CounselingCase` *(strictly isolated table/ACL)*, `CertificateRequest`.
-- **M11 Research**: `ResearchProject`, `GrantDisbursement`, `Publication`, `PatentIP`, `PhdScholarMilestone`, `AccreditationExportRun`.
+- **M11 Research** *(Implemented foundation `CAMPUSOS-021`)*: `ResearchCounter`, `ResearchProject`, `ResearchTeamMember`, `ResearchProposal`, `ResearchProposalVersion` (append-only), `ResearchProposalReview` (append-only), `ResearchFundingAward`, `ResearchFundingAllocation`, `ResearchMilestone`, `ResearchPublication`, `ResearchPublicationAuthor`, `ResearchProjectStatusHistory` (append-only), `ResearchAuditEvent` (append-only); *(Future M11 expansions)*: `PatentIP`, `PhdScholarMilestone`, `AccreditationExportRun`.
 - **M12 Comms**: `Notice`, `NotificationDelivery`, `WorkflowDefinition`, `WorkflowInstance`, `ExportJob`.
 
 ---
@@ -153,4 +153,7 @@ Planned in subsequent M3/Phase 2 milestones:
 | **`Student.lifecycle_status` (M2)** | `Enrolled → Active ↔ Leave / Suspended → Graduated → Alumni` *(or `Active → Transferred / Withdrawn`)* | `Graduated`, `Alumni`, `Withdrawn` (require Registrar approval + reason to reopen). |
 | **`TimetableVersion` (M3)** | `Draft → Reviewed → Approved → Published → Superseded` | `Published`, `Superseded` (immutable; edits spawn `version_no + 1`). |
 | **`MarksEntry.workflow_state` (M5)** | `Draft → Verified → Moderated → Approved → Published` | `Published` (no direct overwrite; revaluation creates `ResultVersion` `v+1`). |
-| **`PaymentTransaction.status` (M6)** | `Initiated → Pending → Succeeded | Failed → Refunded` | `Succeeded` (idempotent; settles exactly one `FeeLedgerEntry`). |
+| **`PaymentTransaction.status` (M6)** | `Initiated → Pending → Succeeded \| Failed → Refunded` | `Succeeded` (idempotent; settles exactly one `FeeLedgerEntry`). |
+| **`ResearchProject.status` (M11)** | `draft → submitted → under_review → approved → active → completed` (+ `suspended`, `rejected`, `cancelled`) | `completed`, `rejected`, `cancelled` terminal; status changes pair same-tx `xid8` `ResearchProjectStatusHistory` & `ResearchAuditEvent`. |
+| **`ResearchProposal.status` (M11)** | `draft → submitted → under_review → approved \| rejected`; revision `rejected → draft` increments `version_number` | `approved` terminal; every submission snapshots immutable `ResearchProposalVersion` and append-only `ResearchProposalReview`. |
+| **`ResearchPublication.verification_status` (M11)** | `unverified \| pending_verification → verified \| needs_revision \| rejected` | Starts `unverified` or `pending_verification` regardless of DOI; `verified` requires explicit verifier permission and provenance. |

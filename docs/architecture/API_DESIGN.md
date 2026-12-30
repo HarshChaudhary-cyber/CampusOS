@@ -181,6 +181,7 @@ Implemented in `CAMPUSOS-008` and concurrency/lifecycle-hardened in `CAMPUSOS-00
 - `/api/v1/hr/*` (`CAMPUSOS-017` + `017R` Faculty & HR Management foundation implemented)
 - `/api/v1/facilities/*` (`CAMPUSOS-018` + `018R` Campus Facilities Management foundation implemented; library/hostel/transport in future milestones)
 - `/api/v1/placement/*` (`CAMPUSOS-019` Placement & Career Management foundation implemented; see [Placement & Career Architecture](PLACEMENT_AND_CAREER.md))
-- `/api/v1/support/*` (M10), `/api/v1/research/*` (M11)
+- `/api/v1/student-services/*` (`CAMPUSOS-020`..`020U` Student Services & Support foundation implemented; see [Student Services & Support Architecture](STUDENT_SERVICES_AND_SUPPORT.md))
+- `/api/v1/research/*` (`CAMPUSOS-021` Research & Institutional Development foundation implemented covering projects, teams, proposals/versions/reviews, funding awards/allocations, milestones, outputs/publications verification, reports, and audit trail; see [Research & Institutional Development Architecture](RESEARCH_AND_INSTITUTIONAL_DEVELOPMENT.md))
 - `/api/v1/communications/*` (M12: `/notices`, `/notifications`, `/notifications/stream`, `/exports`)
 - `/api/v1/search` (Universal Search across permitted apps & records)
