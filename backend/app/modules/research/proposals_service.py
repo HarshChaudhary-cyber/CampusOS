@@ -22,6 +22,7 @@ from app.modules.research.helpers import (
     allocate_research_code,
     has_staff_research_permission,
     money_str,
+    proposal_audit_snapshot,
     raise_research_conflict,
     resolve_research_access,
 )
@@ -530,11 +531,7 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.created",
-                    new_value={
-                        "proposal_code": prop.proposal_code,
-                        "status": "draft",
-                        "version_number": 1,
-                    },
+                    new_value=proposal_audit_snapshot(prop),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -591,6 +588,7 @@ class ResearchProposalsService:
                     detail="Proposals can only be edited while in draft status.",
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             target_dept = payload.department_id or prop.department_id
             new_est = (
                 payload.estimated_budget
@@ -651,7 +649,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.updated",
-                    new_value={"title": prop.title, "version_number": prop.version_number},
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -708,6 +707,7 @@ class ResearchProposalsService:
                     detail=f"Cannot submit proposal from '{prop.status}' status.",
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             now = datetime.now(UTC)
             prop.status = "submitted"
             prop.submitted_at = now
@@ -748,8 +748,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.submitted",
-                    previous_value={"status": "draft"},
-                    new_value={"status": "submitted", "version_number": prop.version_number},
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -807,6 +807,7 @@ class ResearchProposalsService:
                     detail="Only rejected proposals can be reopened for a new revision.",
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             prev_version = prop.version_number
             prop.version_number = prev_version + 1
             prop.status = "draft"
@@ -838,8 +839,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.revised",
-                    previous_value={"status": "rejected", "version_number": prev_version},
-                    new_value={"status": "draft", "version_number": prop.version_number},
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                     reason=payload.reason,
                 )
                 await db.flush()
@@ -923,6 +924,7 @@ class ResearchProposalsService:
                     detail="Assigned reviewer must hold an active membership in this university.",
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             old_status = prop.status
             new_status = (
                 "under_review"
@@ -957,11 +959,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.reviewer_assigned",
-                    previous_value={"status": old_status},
-                    new_value={
-                        "status": new_status,
-                        "assigned_reviewer_user_id": str(payload.reviewer_user_id),
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1020,6 +1019,7 @@ class ResearchProposalsService:
                     ),
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             old_status = prop.status
             if prop.status == "submitted":
                 prop.status = "under_review"
@@ -1051,8 +1051,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action="research.proposal.review_noted",
-                    previous_value={"status": old_status},
-                    new_value={"status": prop.status},
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1116,6 +1116,7 @@ class ResearchProposalsService:
                     detail="Submitting researcher cannot decide their own proposal.",
                 )
 
+            prev_snapshot = proposal_audit_snapshot(prop)
             old_status = prop.status
             now = datetime.now(UTC)
             prop.status = payload.decision
@@ -1153,11 +1154,8 @@ class ResearchProposalsService:
                     entity_id=prop.id,
                     actor_user_id=identity.user_id,
                     action=f"research.proposal.{payload.decision}",
-                    previous_value={"status": old_status},
-                    new_value={
-                        "status": payload.decision,
-                        "decision_reason": payload.decision_reason,
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=proposal_audit_snapshot(prop),
                     reason=payload.decision_reason,
                 )
                 await db.flush()

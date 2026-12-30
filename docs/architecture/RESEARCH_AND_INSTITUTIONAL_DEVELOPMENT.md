@@ -1,4 +1,4 @@
-# CampusOS — Research & Institutional Development Management Foundation (`CAMPUSOS-021`)
+# CampusOS — Research & Institutional Development Management Foundation (`CAMPUSOS-021` + `021R`)
 
 ## 1. Domain Model & Integration Architecture
 
@@ -45,7 +45,7 @@ Research & Institutional Development provides a tenant-isolated university resea
 
 ---
 
-## 3. PostgreSQL Trigger, Concurrency & Security Controls (`20261228_0034`)
+## 3. PostgreSQL Trigger, Concurrency & Audit Provenance Controls (`20261228_0034` – `20261228_0035`)
 
 1. **Tenant RLS & Least-Privilege Grants**:
    - All 13 `research_*` tables enforce `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` bound to `app.current_tenant_id`.
@@ -53,10 +53,17 @@ Research & Institutional Development provides a tenant-isolated university resea
 2. **Database-Enforced Authorization (`campusos_has_research_permission`)**:
    - Locks active non-expired `institutional_memberships` (`FOR SHARE`) and matching single-role `membership_role_assignments` (`FOR SHARE OF mra`) to ensure permission code, institutional scope (`INSTITUTION`, matching `DEPARTMENT`, or faculty participation scope), and non-revoked status all originate from one active assignment without ever combining a permission from one binding with a scope from another.
    - `p_disallow_faculty := TRUE` prevents `faculty`-keyed role bindings from performing institutional management actions (project approval/activation, team mutation, proposal review/decision, funding award/allocation management, milestone review, or publication verification) even when issued directly via SQL by `campusos_app`.
-3. **Concurrent Budget Cap & Provenance Triggers**:
+3. **Concurrent Budget Cap & Exact Deferred Audit Provenance (`20261228_0035`)**:
    - `campusos_enforce_research_funding_allocation_rules()` takes an exclusive `FOR UPDATE` row lock on the parent `research_funding_awards` row before summing allocations, preventing concurrent requests from over-allocating beyond `awarded_amount`.
    - `BEFORE UPDATE OR DELETE` append-only triggers raise explicit domain exceptions (`RESEARCH_HISTORY_APPEND_ONLY`, `RESEARCH_VERSION_APPEND_ONLY`, `RESEARCH_REVIEW_APPEND_ONLY`, `RESEARCH_AUDIT_APPEND_ONLY`) even for table-owning roles with tenant context.
-   - `DEFERRABLE INITIALLY DEFERRED` constraint triggers verify same-transaction (`created_txid = pg_current_xact_id()`) history, version snapshots, review logs, and audit events before commit.
+   - Deferred (`DEFERRABLE INITIALLY DEFERRED`) triggers verify exact same-transaction (`created_txid = pg_current_xact_id()`) provenance across all 6 entity families using null-aware type-checked full-row `OLD`/`NEW` JSONB snapshot helpers (`campusos_res_match_*_snapshot`) and transaction-local consumed-ID tracking (`set_config('campusos.consumed_res_*', ..., true)`):
+     - **Projects (`research_projects`)**: `research.project.created` (`INSERT` + `research_project_status_history`), `research.project.<status>` (`UPDATE` status change + exact `research_project_status_history`), and `research.project.updated` (all non-status field mutations), verifying actor, `reason IS NOT DISTINCT FROM status_reason`, and full 20-field snapshots.
+     - **Team Members (`research_team_members`)**: `research.team_member.added` (`INSERT`) and `research.team_member.updated` (`UPDATE` including deactivation/reactivation/role/date/note changes) with full 16-field snapshots.
+     - **Proposals (`research_proposals`)**: `research.proposal.created` (`INSERT`), `research.proposal.updated` (draft edit), `research.proposal.submitted` (`draft -> submitted` paired with exact same-tx `research_proposal_versions` and `research_proposal_reviews`), `research.proposal.reviewer_assigned` and `research.proposal.review_noted` (paired `event_type` + `action` + reviewer + notes), `research.proposal.approved` / `research.proposal.rejected` (`decision`, `decision_reason`), and `research.proposal.revised` (`rejected -> draft`, `version_number + 1`, non-blank reason matching `applicant_feedback`), with full 19-field snapshots.
+     - **Funding (`research_funding_awards`, `research_funding_allocations`)**: `research.funding_award.created` / `.updated` (15-field snapshots including currency, amount, status) and `research.funding_allocation.created` / `.updated` (8-field snapshots).
+     - **Milestones (`research_milestones`)**: `research.milestone.created`, `.updated`, `.cancelled`, `.submitted` (`submitted_by_user_id = actor`), `.approved` (`reviewed_by_user_id = actor`, `reason IS NOT DISTINCT FROM review_feedback`), and `.revision_requested` (`reviewed_by_user_id = actor`, `reason IS NOT DISTINCT FROM review_feedback`) with full 14-field snapshots.
+     - **Publications (`research_publications`)**: `research.publication.created`, `.updated`, `.submitted_for_verification`, and `.verified` / `.needs_revision` / `.rejected` (`reason IS NOT DISTINCT FROM verification_notes`) with full 18-field snapshots.
+   - Downgrading `20261228_0035 -> 20261228_0034` restores the exact prior `0034` deferred trigger functions cleanly while preserving all Research tables and data.
 
 ---
 

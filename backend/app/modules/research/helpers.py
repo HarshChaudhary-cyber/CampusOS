@@ -17,7 +17,12 @@ from app.core.security import PermissionScope, RoleKey, UserIdentity
 from app.modules.access.catalog import ROLE_PERMISSION_MATRIX
 from app.modules.research.models import (
     ResearchAuditEvent,
+    ResearchFundingAllocation,
+    ResearchFundingAward,
+    ResearchMilestone,
     ResearchProject,
+    ResearchProposal,
+    ResearchPublication,
     ResearchTeamMember,
 )
 
@@ -364,6 +369,194 @@ async def allocate_research_code(
         )
     ).scalar_one()
     return f"{prefix}-{year_key}-{seq:06d}"
+
+
+def project_audit_snapshot(proj: ResearchProject) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_projects`."""
+    return {
+        "project_code": proj.project_code,
+        "title": proj.title,
+        "abstract": proj.abstract,
+        "detailed_description": proj.detailed_description,
+        "internal_notes": proj.internal_notes,
+        "research_area": proj.research_area,
+        "research_category": proj.research_category,
+        "department_id": str(proj.department_id),
+        "academic_program_id": (
+            str(proj.academic_program_id) if proj.academic_program_id is not None else None
+        ),
+        "academic_term_id": (
+            str(proj.academic_term_id) if proj.academic_term_id is not None else None
+        ),
+        "pi_user_id": str(proj.pi_user_id),
+        "pi_membership_id": str(proj.pi_membership_id),
+        "pi_employee_id": (str(proj.pi_employee_id) if proj.pi_employee_id is not None else None),
+        "pi_faculty_profile_id": (
+            str(proj.pi_faculty_profile_id) if proj.pi_faculty_profile_id is not None else None
+        ),
+        "start_date": proj.start_date.isoformat(),
+        "planned_end_date": proj.planned_end_date.isoformat(),
+        "actual_completion_date": (
+            proj.actual_completion_date.isoformat()
+            if proj.actual_completion_date is not None
+            else None
+        ),
+        "status": proj.status,
+        "confidentiality_level": proj.confidentiality_level,
+        "status_reason": proj.status_reason,
+    }
+
+
+def team_member_audit_snapshot(member: ResearchTeamMember) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_team_members`."""
+    return {
+        "project_id": str(member.project_id),
+        "participant_type": member.participant_type,
+        "role_in_project": member.role_in_project,
+        "user_id": str(member.user_id) if member.user_id is not None else None,
+        "membership_id": (str(member.membership_id) if member.membership_id is not None else None),
+        "employee_id": str(member.employee_id) if member.employee_id is not None else None,
+        "faculty_profile_id": (
+            str(member.faculty_profile_id) if member.faculty_profile_id is not None else None
+        ),
+        "student_id": str(member.student_id) if member.student_id is not None else None,
+        "external_name": member.external_name,
+        "external_email": member.external_email,
+        "external_affiliation": member.external_affiliation,
+        "external_orcid": member.external_orcid,
+        "start_date": member.start_date.isoformat(),
+        "end_date": member.end_date.isoformat() if member.end_date is not None else None,
+        "is_active": member.is_active,
+        "notes": member.notes,
+    }
+
+
+def proposal_audit_snapshot(prop: ResearchProposal) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_proposals`."""
+    return {
+        "proposal_code": prop.proposal_code,
+        "project_id": str(prop.project_id) if prop.project_id is not None else None,
+        "department_id": str(prop.department_id),
+        "submitted_by_user_id": str(prop.submitted_by_user_id),
+        "title": prop.title,
+        "abstract": prop.abstract,
+        "research_area": prop.research_area,
+        "estimated_budget": money_str(prop.estimated_budget),
+        "requested_funding_amount": money_str(prop.requested_funding_amount),
+        "currency": prop.currency,
+        "version_number": prop.version_number,
+        "status": prop.status,
+        "assigned_reviewer_user_id": (
+            str(prop.assigned_reviewer_user_id)
+            if prop.assigned_reviewer_user_id is not None
+            else None
+        ),
+        "assigned_reviewer_membership_id": (
+            str(prop.assigned_reviewer_membership_id)
+            if prop.assigned_reviewer_membership_id is not None
+            else None
+        ),
+        "review_decision": prop.review_decision,
+        "decision_reason": prop.decision_reason,
+        "applicant_feedback": prop.applicant_feedback,
+        "internal_reviewer_notes": prop.internal_reviewer_notes,
+        "decided_by_user_id": (
+            str(prop.decided_by_user_id) if prop.decided_by_user_id is not None else None
+        ),
+    }
+
+
+def award_audit_snapshot(award: ResearchFundingAward) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_funding_awards`."""
+    return {
+        "award_code": award.award_code,
+        "project_id": str(award.project_id),
+        "proposal_id": str(award.proposal_id) if award.proposal_id is not None else None,
+        "department_id": str(award.department_id),
+        "funding_source": award.funding_source,
+        "funding_type": award.funding_type,
+        "sponsor_name": award.sponsor_name,
+        "award_reference_number": award.award_reference_number,
+        "awarded_amount": money_str(award.awarded_amount),
+        "currency": award.currency,
+        "start_date": award.start_date.isoformat(),
+        "end_date": award.end_date.isoformat(),
+        "status": award.status,
+        "finance_cost_center_code": award.finance_cost_center_code,
+        "notes": award.notes,
+    }
+
+
+def allocation_audit_snapshot(alloc: ResearchFundingAllocation) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_funding_allocations`."""
+    return {
+        "award_id": str(alloc.award_id),
+        "budget_head": alloc.budget_head,
+        "description": alloc.description,
+        "fiscal_year": alloc.fiscal_year,
+        "allocated_amount": money_str(alloc.allocated_amount),
+        "utilized_amount": money_str(alloc.utilized_amount),
+        "currency": alloc.currency,
+        "status": alloc.status,
+    }
+
+
+def milestone_audit_snapshot(mile: ResearchMilestone) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_milestones`."""
+    return {
+        "project_id": str(mile.project_id),
+        "title": mile.title,
+        "description": mile.description,
+        "responsible_member_id": (
+            str(mile.responsible_member_id) if mile.responsible_member_id is not None else None
+        ),
+        "planned_due_date": mile.planned_due_date.isoformat(),
+        "actual_completion_date": (
+            mile.actual_completion_date.isoformat()
+            if mile.actual_completion_date is not None
+            else None
+        ),
+        "status": mile.status,
+        "submission_state": mile.submission_state,
+        "deliverable_description": mile.deliverable_description,
+        "evidence_reference_code": mile.evidence_reference_code,
+        "evidence_summary": mile.evidence_summary,
+        "review_feedback": mile.review_feedback,
+        "submitted_by_user_id": (
+            str(mile.submitted_by_user_id) if mile.submitted_by_user_id is not None else None
+        ),
+        "reviewed_by_user_id": (
+            str(mile.reviewed_by_user_id) if mile.reviewed_by_user_id is not None else None
+        ),
+    }
+
+
+def publication_audit_snapshot(pub: ResearchPublication) -> dict[str, Any]:
+    """Canonical full-field JSONB audit snapshot for `research_publications`."""
+    return {
+        "output_code": pub.output_code,
+        "project_id": str(pub.project_id) if pub.project_id is not None else None,
+        "department_id": str(pub.department_id),
+        "title": pub.title,
+        "output_type": pub.output_type,
+        "publication_date": (
+            pub.publication_date.isoformat() if pub.publication_date is not None else None
+        ),
+        "publication_year": pub.publication_year,
+        "doi": pub.doi,
+        "external_identifier": pub.external_identifier,
+        "venue_name": pub.venue_name,
+        "publisher": pub.publisher,
+        "volume_issue_pages": pub.volume_issue_pages,
+        "public_summary": pub.public_summary,
+        "is_public_metadata": pub.is_public_metadata,
+        "internal_notes": pub.internal_notes,
+        "verification_status": pub.verification_status,
+        "verification_notes": pub.verification_notes,
+        "verified_by_user_id": (
+            str(pub.verified_by_user_id) if pub.verified_by_user_id is not None else None
+        ),
+    }
 
 
 def add_research_audit_event(

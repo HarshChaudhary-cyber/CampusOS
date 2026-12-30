@@ -21,9 +21,13 @@ from app.modules.research.helpers import (
     ResearchAccessScope,
     add_research_audit_event,
     allocate_research_code,
+    allocation_audit_snapshot,
+    award_audit_snapshot,
     has_staff_research_permission,
+    milestone_audit_snapshot,
     money_str,
     project_visibility_clauses,
+    publication_audit_snapshot,
     raise_research_conflict,
     resolve_research_access,
 )
@@ -547,12 +551,7 @@ class ResearchOperationsService:
                     entity_id=award.id,
                     actor_user_id=identity.user_id,
                     action="research.funding_award.created",
-                    new_value={
-                        "award_code": award.award_code,
-                        "awarded_amount": money_str(award.awarded_amount),
-                        "currency": award.currency,
-                        "status": award.status,
-                    },
+                    new_value=award_audit_snapshot(award),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -611,6 +610,7 @@ class ResearchOperationsService:
                     detail=f"Terminal award '{award.status}' cannot be updated.",
                 )
 
+            prev_snapshot = award_audit_snapshot(award)
             if payload.status is not None and payload.status != award.status:
                 if payload.status not in _ALLOWED_AWARD_TRANSITIONS.get(award.status, frozenset()):
                     raise CampusOSError(
@@ -671,10 +671,8 @@ class ResearchOperationsService:
                     entity_id=award.id,
                     actor_user_id=identity.user_id,
                     action="research.funding_award.updated",
-                    new_value={
-                        "status": award.status,
-                        "awarded_amount": money_str(award.awarded_amount),
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=award_audit_snapshot(award),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -769,12 +767,7 @@ class ResearchOperationsService:
                     entity_id=alloc.id,
                     actor_user_id=identity.user_id,
                     action="research.funding_allocation.created",
-                    new_value={
-                        "award_id": str(award.id),
-                        "budget_head": alloc.budget_head,
-                        "allocated_amount": money_str(alloc.allocated_amount),
-                        "utilized_amount": money_str(alloc.utilized_amount),
-                    },
+                    new_value=allocation_audit_snapshot(alloc),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -831,6 +824,7 @@ class ResearchOperationsService:
                     reason="Actor lacks research.funding.manage.",
                 )
 
+            prev_snapshot = allocation_audit_snapshot(alloc)
             new_alloc = (
                 payload.allocated_amount
                 if payload.allocated_amount is not None
@@ -865,11 +859,8 @@ class ResearchOperationsService:
                     entity_id=alloc.id,
                     actor_user_id=identity.user_id,
                     action="research.funding_allocation.updated",
-                    new_value={
-                        "allocated_amount": money_str(alloc.allocated_amount),
-                        "utilized_amount": money_str(alloc.utilized_amount),
-                        "status": alloc.status,
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=allocation_audit_snapshot(alloc),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1098,7 +1089,7 @@ class ResearchOperationsService:
                     entity_id=mile.id,
                     actor_user_id=identity.user_id,
                     action="research.milestone.created",
-                    new_value={"project_id": str(proj.id), "title": mile.title},
+                    new_value=milestone_audit_snapshot(mile),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1192,6 +1183,8 @@ class ResearchOperationsService:
                     detail=f"Terminal milestone '{mile.status}' cannot be modified.",
                 )
 
+            prev_snapshot = milestone_audit_snapshot(mile)
+            old_status = mile.status
             if payload.title is not None:
                 mile.title = payload.title
             if payload.description is not None:
@@ -1206,6 +1199,11 @@ class ResearchOperationsService:
                 mile.status = payload.status
             mile.updated_by_user_id = identity.user_id
 
+            milestone_action = (
+                "research.milestone.cancelled"
+                if mile.status == "cancelled" and old_status != "cancelled"
+                else "research.milestone.updated"
+            )
             try:
                 add_research_audit_event(
                     db,
@@ -1213,8 +1211,9 @@ class ResearchOperationsService:
                     entity_type="milestone",
                     entity_id=mile.id,
                     actor_user_id=identity.user_id,
-                    action="research.milestone.updated",
-                    new_value={"status": mile.status, "title": mile.title},
+                    action=milestone_action,
+                    previous_value=prev_snapshot,
+                    new_value=milestone_audit_snapshot(mile),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1301,6 +1300,7 @@ class ResearchOperationsService:
                     detail=f"Cannot submit deliverable for '{mile.status}' milestone.",
                 )
 
+            prev_snapshot = milestone_audit_snapshot(mile)
             mile.deliverable_description = payload.deliverable_description
             mile.evidence_reference_code = payload.evidence_reference_code
             mile.evidence_summary = payload.evidence_summary
@@ -1318,11 +1318,8 @@ class ResearchOperationsService:
                     entity_id=mile.id,
                     actor_user_id=identity.user_id,
                     action="research.milestone.submitted",
-                    new_value={
-                        "status": "submitted",
-                        "submission_state": "submitted",
-                        "evidence_reference_code": mile.evidence_reference_code,
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=milestone_audit_snapshot(mile),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1390,6 +1387,7 @@ class ResearchOperationsService:
                     detail="Milestone deliverable must be in 'submitted' state before review.",
                 )
 
+            prev_snapshot = milestone_audit_snapshot(mile)
             now = datetime.now(UTC)
             mile.review_feedback = payload.review_feedback
             mile.reviewed_at = now
@@ -1412,10 +1410,8 @@ class ResearchOperationsService:
                     entity_id=mile.id,
                     actor_user_id=identity.user_id,
                     action=f"research.milestone.{payload.decision}",
-                    new_value={
-                        "status": mile.status,
-                        "submission_state": mile.submission_state,
-                    },
+                    previous_value=prev_snapshot,
+                    new_value=milestone_audit_snapshot(mile),
                     reason=payload.review_feedback,
                 )
                 await db.flush()
@@ -1769,11 +1765,7 @@ class ResearchOperationsService:
                     entity_id=pub.id,
                     actor_user_id=identity.user_id,
                     action="research.publication.created",
-                    new_value={
-                        "output_code": pub.output_code,
-                        "output_type": pub.output_type,
-                        "verification_status": pub.verification_status,
-                    },
+                    new_value=publication_audit_snapshot(pub),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1825,6 +1817,8 @@ class ResearchOperationsService:
                     reason="Actor lacks permission to edit this publication.",
                 )
 
+            prev_snapshot = publication_audit_snapshot(pub)
+            old_ver_status = pub.verification_status
             if payload.title is not None:
                 pub.title = payload.title
             if payload.publication_date is not None:
@@ -1856,6 +1850,14 @@ class ResearchOperationsService:
                 pub.verification_status = "pending_verification"
             pub.updated_by_user_id = identity.user_id
 
+            pub_action = (
+                "research.publication.submitted_for_verification"
+                if (
+                    pub.verification_status == "pending_verification"
+                    and old_ver_status in ("unverified", "needs_revision")
+                )
+                else "research.publication.updated"
+            )
             try:
                 add_research_audit_event(
                     db,
@@ -1863,8 +1865,9 @@ class ResearchOperationsService:
                     entity_type="publication",
                     entity_id=pub.id,
                     actor_user_id=identity.user_id,
-                    action="research.publication.updated",
-                    new_value={"verification_status": pub.verification_status},
+                    action=pub_action,
+                    previous_value=prev_snapshot,
+                    new_value=publication_audit_snapshot(pub),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1915,7 +1918,7 @@ class ResearchOperationsService:
                     reason="Actor lacks research.publication.verify for department.",
                 )
 
-            prev_status = pub.verification_status
+            prev_snapshot = publication_audit_snapshot(pub)
             pub.verification_status = payload.verification_status
             pub.verification_notes = payload.verification_notes
             if payload.verification_status == "verified":
@@ -1934,8 +1937,8 @@ class ResearchOperationsService:
                     entity_id=pub.id,
                     actor_user_id=identity.user_id,
                     action=f"research.publication.{payload.verification_status}",
-                    previous_value={"verification_status": prev_status},
-                    new_value={"verification_status": pub.verification_status},
+                    previous_value=prev_snapshot,
+                    new_value=publication_audit_snapshot(pub),
                     reason=payload.verification_notes,
                 )
                 await db.flush()

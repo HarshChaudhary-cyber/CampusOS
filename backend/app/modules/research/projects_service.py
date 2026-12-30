@@ -27,9 +27,11 @@ from app.modules.research.helpers import (
     add_research_audit_event,
     allocate_research_code,
     has_staff_research_permission,
+    project_audit_snapshot,
     project_visibility_clauses,
     raise_research_conflict,
     resolve_research_access,
+    team_member_audit_snapshot,
 )
 from app.modules.research.models import (
     ResearchProject,
@@ -830,12 +832,7 @@ class ResearchProjectsService:
                     entity_id=proj.id,
                     actor_user_id=identity.user_id,
                     action="research.project.created",
-                    new_value={
-                        "project_code": proj.project_code,
-                        "status": "draft",
-                        "department_id": str(proj.department_id),
-                        "pi_user_id": str(proj.pi_user_id),
-                    },
+                    new_value=project_audit_snapshot(proj),
                 )
 
                 pi_ptype = (
@@ -864,11 +861,7 @@ class ResearchProjectsService:
                     entity_id=pi_member.id,
                     actor_user_id=identity.user_id,
                     action="research.team_member.added",
-                    new_value={
-                        "project_id": str(proj.id),
-                        "role_in_project": "principal_investigator",
-                        "participant_type": pi_ptype,
-                    },
+                    new_value=team_member_audit_snapshot(pi_member),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1022,11 +1015,7 @@ class ResearchProjectsService:
                     detail=f"Terminal project status '{proj.status}' cannot be modified.",
                 )
 
-            prev = {
-                "title": proj.title,
-                "department_id": str(proj.department_id),
-                "confidentiality_level": proj.confidentiality_level,
-            }
+            prev = project_audit_snapshot(proj)
             new_prog_id = (
                 None
                 if payload.clear_academic_program
@@ -1093,11 +1082,8 @@ class ResearchProjectsService:
                     actor_user_id=identity.user_id,
                     action="research.project.updated",
                     previous_value=prev,
-                    new_value={
-                        "title": proj.title,
-                        "department_id": str(proj.department_id),
-                        "confidentiality_level": proj.confidentiality_level,
-                    },
+                    new_value=project_audit_snapshot(proj),
+                    reason=proj.status_reason,
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1135,6 +1121,7 @@ class ResearchProjectsService:
                     detail="Research project was not found.",
                 )
 
+            prev_snapshot = project_audit_snapshot(proj)
             old_status = proj.status
             new_status = payload.status
             if new_status not in _ALLOWED_PROJECT_TRANSITIONS.get(old_status, frozenset()):
@@ -1217,8 +1204,8 @@ class ResearchProjectsService:
                     entity_id=proj.id,
                     actor_user_id=identity.user_id,
                     action=f"research.project.{new_status}",
-                    previous_value={"status": old_status},
-                    new_value={"status": new_status},
+                    previous_value=prev_snapshot,
+                    new_value=project_audit_snapshot(proj),
                     reason=payload.reason,
                 )
                 await db.flush()
@@ -1431,11 +1418,7 @@ class ResearchProjectsService:
                     entity_id=member.id,
                     actor_user_id=identity.user_id,
                     action="research.team_member.added",
-                    new_value={
-                        "project_id": str(proj.id),
-                        "participant_type": member.participant_type,
-                        "role_in_project": member.role_in_project,
-                    },
+                    new_value=team_member_audit_snapshot(member),
                 )
                 await db.flush()
             except DBAPIError as exc:
@@ -1504,10 +1487,7 @@ class ResearchProjectsService:
                     detail="Research team member was not found on this project.",
                 )
 
-            prev = {
-                "role_in_project": member.role_in_project,
-                "is_active": member.is_active,
-            }
+            prev = team_member_audit_snapshot(member)
             new_start = payload.start_date or member.start_date
             new_end = (
                 None
@@ -1543,10 +1523,7 @@ class ResearchProjectsService:
                     actor_user_id=identity.user_id,
                     action="research.team_member.updated",
                     previous_value=prev,
-                    new_value={
-                        "role_in_project": member.role_in_project,
-                        "is_active": member.is_active,
-                    },
+                    new_value=team_member_audit_snapshot(member),
                 )
                 await db.flush()
             except DBAPIError as exc:
