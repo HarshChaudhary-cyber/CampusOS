@@ -27,6 +27,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { CommsWorkflowsApp } from "@/apps/CommsWorkflowsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
 import { FinanceApp } from "@/apps/FinanceApp";
@@ -348,6 +349,8 @@ export function DesktopShell() {
                 <StudentServicesApp />
               ) : win.moduleId === "research" ? (
                 <ResearchApp />
+              ) : win.moduleId === "communications" ? (
+                <CommsWorkflowsApp />
               ) : (
                 <EmptyState
                   title={modDef?.title ?? win.title}

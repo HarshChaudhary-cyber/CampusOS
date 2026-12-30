@@ -1493,6 +1493,7 @@ export interface ExaminationAuditEventItem {
   created_at: string;
 }
 
+
 // ---------------------------------------------------------------------------
 // Finance & Fees Management Foundation (CAMPUSOS-016)
 // ---------------------------------------------------------------------------
@@ -1766,6 +1767,7 @@ export interface FinanceAuditEventItem {
   created_at: string;
 }
 
+
 // ---------------------------------------------------------------------------
 // Faculty & HR Management Foundation (CAMPUSOS-017)
 // ---------------------------------------------------------------------------
@@ -1924,6 +1926,7 @@ export interface HrAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
 
 export interface MyHrProfileResponse {
   employee: EmployeeDetailItem | null;
@@ -2256,6 +2259,7 @@ export interface FacilityAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
 
 // ------------------------------------------------------------------
 // CAMPUSOS-019 — Placement & Career Management Foundation
@@ -2663,6 +2667,7 @@ export interface PlacementAuditEventItem {
   created_at: string;
 }
 
+
 // ------------------------------------------------------------------
 // CAMPUSOS-020 — Student Services & Support Management Foundation
 // ------------------------------------------------------------------
@@ -2835,6 +2840,7 @@ export interface ServiceAuditEventItem {
   correlation_id: string | null;
   created_at: string;
 }
+
 
 // ---------------------------------------------------------------------------
 // Research & Institutional Development Management (CAMPUSOS-021)
@@ -3266,4 +3272,313 @@ export interface ResearchAuditEventItem {
   reason: string | null;
   correlation_id: string | null;
   created_at: string;
+}
+
+// --- Communication, Workflows & Analytics (CAMPUSOS-022) ---
+
+export type AnnouncementCategory =
+  | "general"
+  | "academic"
+  | "examination"
+  | "finance"
+  | "placement"
+  | "student_services"
+  | "research"
+  | "governance"
+  | "emergency";
+
+export type AnnouncementPriority = "low" | "normal" | "high" | "urgent";
+export type AnnouncementAudienceScope = "institution" | "department" | "role" | "program";
+export type AnnouncementStatus =
+  | "draft"
+  | "pending_approval"
+  | "approved"
+  | "scheduled"
+  | "published"
+  | "archived"
+  | "rejected";
+export type AudienceTargetType = "all_institution" | "department" | "role" | "program";
+
+export type NotificationCategory =
+  | "announcement"
+  | "workflow_task"
+  | "academic"
+  | "examination"
+  | "finance"
+  | "placement"
+  | "student_service"
+  | "research"
+  | "security"
+  | "system";
+export type NotificationStatus = "unread" | "read";
+export type NotificationDigestMode = "immediate" | "daily_summary" | "in_app_only";
+
+export type WorkflowDomain =
+  | "admissions"
+  | "examinations"
+  | "finance"
+  | "research"
+  | "announcement"
+  | "general";
+export type WorkflowDefinitionStatus = "draft" | "active" | "deprecated";
+export type WorkflowAssignmentType = "role" | "department_role" | "specific_user";
+export type WorkflowEntityType =
+  | "comms_announcement"
+  | "admission_application"
+  | "examination"
+  | "fee_payment"
+  | "research_proposal"
+  | "institutional_request";
+export type WorkflowInstanceStatus =
+  | "in_progress"
+  | "returned_for_correction"
+  | "approved"
+  | "rejected"
+  | "cancelled";
+export type WorkflowTaskStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "returned"
+  | "cancelled"
+  | "escalated";
+
+export interface AnnouncementAttachmentRef {
+  ref_code: string;
+  label: string;
+  mime_type: string;
+  size_bytes?: number | null;
+}
+
+export interface AnnouncementAudienceItem {
+  id: string;
+  target_type: AudienceTargetType;
+  department_id: string | null;
+  role_key: string | null;
+  program_id: string | null;
+  created_at: string;
+}
+
+export interface AnnouncementItem {
+  id: string;
+  tenant_id: string;
+  announcement_code: string;
+  title: string;
+  summary: string | null;
+  body: string;
+  internal_notes: string | null;
+  reviewer_comments: string | null;
+  category: AnnouncementCategory;
+  priority: AnnouncementPriority;
+  audience_scope: AnnouncementAudienceScope;
+  department_id: string | null;
+  academic_year_id: string | null;
+  academic_term_id: string | null;
+  program_id: string | null;
+  status: AnnouncementStatus;
+  requires_approval: boolean;
+  requires_acknowledgement: boolean;
+  is_mandatory: boolean;
+  attachment_refs: AnnouncementAttachmentRef[];
+  publish_at: string | null;
+  starts_at: string | null;
+  expires_at: string | null;
+  submitted_by_user_id: string | null;
+  approved_by_user_id: string | null;
+  approved_at: string | null;
+  published_by_user_id: string | null;
+  published_at: string | null;
+  archived_at: string | null;
+  workflow_instance_id: string | null;
+  audiences: AnnouncementAudienceItem[];
+  my_read_at: string | null;
+  my_acknowledged_at: string | null;
+  read_count: number;
+  acknowledged_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  tenant_id: string;
+  recipient_user_id: string;
+  category: NotificationCategory;
+  priority: AnnouncementPriority;
+  is_mandatory: boolean;
+  title: string;
+  body: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  action_url: string | null;
+  dedupe_key: string;
+  status: NotificationStatus;
+  read_at: string | null;
+  source_event_type: string;
+  created_at: string;
+}
+
+export interface NotificationListResponse extends PaginatedResponse<NotificationItem> {
+  unread_count: number;
+}
+
+export interface NotificationPreferenceResponse {
+  id: string | null;
+  tenant_id: string;
+  user_id: string;
+  announcements_enabled: boolean;
+  workflow_tasks_enabled: boolean;
+  academics_exams_enabled: boolean;
+  finance_enabled: boolean;
+  placement_services_enabled: boolean;
+  digest_mode: NotificationDigestMode;
+  updated_at: string | null;
+}
+
+export interface WorkflowStepItem {
+  id: string;
+  definition_id: string;
+  step_order: number;
+  step_key: string;
+  name: string;
+  assignment_type: WorkflowAssignmentType;
+  assigned_role_key: string | null;
+  assigned_department_id: string | null;
+  assigned_user_id: string | null;
+  required_domain_permission: string | null;
+  min_approvals: number;
+  allow_return_for_correction: boolean;
+  escalation_hours: number | null;
+  escalate_to_role_key: string | null;
+}
+
+export interface WorkflowDefinitionItem {
+  id: string;
+  tenant_id: string;
+  definition_key: string;
+  version_number: number;
+  name: string;
+  description: string | null;
+  target_domain: WorkflowDomain;
+  status: WorkflowDefinitionStatus;
+  require_maker_checker: boolean;
+  sla_hours: number;
+  steps: WorkflowStepItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowTaskItem {
+  id: string;
+  tenant_id: string;
+  instance_id: string;
+  step_id: string;
+  step_order: number;
+  assignment_type: WorkflowAssignmentType;
+  assigned_role_key: string | null;
+  assigned_department_id: string | null;
+  assigned_user_id: string | null;
+  required_domain_permission: string | null;
+  status: WorkflowTaskStatus;
+  due_at: string | null;
+  escalated_at: string | null;
+  escalated_to_role_key: string | null;
+  escalation_reason: string | null;
+  acted_by_user_id: string | null;
+  acted_at: string | null;
+  decision_comment: string | null;
+  decision_reason: string | null;
+  instance_code: string | null;
+  instance_title: string | null;
+  target_domain: WorkflowDomain | null;
+  entity_type: WorkflowEntityType | null;
+  entity_id: string | null;
+  department_id: string | null;
+  requester_user_id: string | null;
+  created_at: string;
+}
+
+export interface WorkflowHistoryItem {
+  id: string;
+  instance_id: string;
+  task_id: string | null;
+  event_type: string;
+  from_status: string | null;
+  to_status: string;
+  step_order: number;
+  actor_user_id: string;
+  comment: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface WorkflowInstanceItem {
+  id: string;
+  tenant_id: string;
+  instance_code: string;
+  definition_id: string;
+  definition_version: number;
+  target_domain: WorkflowDomain;
+  entity_type: WorkflowEntityType;
+  entity_id: string;
+  department_id: string | null;
+  title: string;
+  summary: string | null;
+  status: WorkflowInstanceStatus;
+  current_step_order: number;
+  requester_user_id: string;
+  completed_at: string | null;
+  cancelled_reason: string | null;
+  tasks: WorkflowTaskItem[];
+  history: WorkflowHistoryItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommsWorkflowAuditEventItem {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  actor_user_id: string;
+  reason: string | null;
+  previous_snapshot: Record<string, unknown> | null;
+  new_snapshot: Record<string, unknown> | null;
+  correlation_id: string;
+  created_at: string;
+}
+
+export interface MetricDefinitionItem {
+  key: string;
+  category: string;
+  label: string;
+  formula: string;
+  unit: string;
+}
+
+export interface AnalyticsCategorySection {
+  category: string;
+  title: string;
+  available: boolean;
+  scope: "institution" | "department" | "self" | "unavailable";
+  unavailable_reason: string | null;
+  metrics: Record<string, number | string | null>;
+}
+
+export interface AnalyticsDashboardResponse {
+  scope_mode: "institution" | "department" | "self";
+  department_id: string | null;
+  window_days: number;
+  generated_at: string;
+  deferred_metrics: string[];
+  metric_definitions: MetricDefinitionItem[];
+  sections: AnalyticsCategorySection[];
+}
+
+export interface CwfContextOptionsResponse {
+  departments: Array<{ id: string; code: string; name: string }>;
+  programs: Array<{ id: string; code: string; name: string; department_id: string }>;
+  academic_years: Array<{ id: string; code: string; name: string }>;
+  academic_terms: Array<{ id: string; code: string; name: string }>;
+  roles: string[];
 }

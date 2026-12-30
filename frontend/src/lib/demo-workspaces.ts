@@ -42,6 +42,7 @@ export const DEMO_PERSONAS: Record<DemoPersonaId, DemoPersonaConfig> = {
       "placement",
       "student_services",
       "research",
+      "communications",
     ],
     summaryCards: [
       {

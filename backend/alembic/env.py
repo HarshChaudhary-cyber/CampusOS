@@ -50,6 +50,20 @@ from app.modules.auth.models import (  # noqa: F401 — register auth metadata
     UserCredential,
     UserSession,
 )
+from app.modules.comms_workflows.models import (  # noqa: F401 — register comms & workflows metadata
+    CommsAnnouncement,
+    CommsAnnouncementAudience,
+    CommsAnnouncementRead,
+    CommsNotification,
+    CommsNotificationPreference,
+    CommsWorkflowAuditEvent,
+    CommsWorkflowCounter,
+    WorkflowDefinition,
+    WorkflowHistory,
+    WorkflowInstance,
+    WorkflowStep,
+    WorkflowTask,
+)
 from app.modules.examinations.models import (  # noqa: F401 — register examination metadata
     Examination,
     ExaminationAssessmentComponent,

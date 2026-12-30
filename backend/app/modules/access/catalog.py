@@ -1102,6 +1102,98 @@ RESEARCH_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     ),
 )
 
+COMMS_WORKFLOW_ANALYTICS_PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.announcement.view"),
+        code="comms.announcement.view",
+        scope_category="institutional",
+        description=(
+            "View published institutional announcements targeted to actor audience "
+            "and authorized drafts."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.announcement.manage"),
+        code="comms.announcement.manage",
+        scope_category="institutional",
+        description="Create, edit, and submit announcements within authorized scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.announcement.publish"),
+        code="comms.announcement.publish",
+        scope_category="institutional",
+        description=(
+            "Approve, schedule, publish, and archive announcements within authorized scope."
+        ),
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.announcement.audience.manage"),
+        code="comms.announcement.audience.manage",
+        scope_category="institutional",
+        description="Configure department, role, and program announcement targeting rules.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.notification.self"),
+        code="comms.notification.self",
+        scope_category="institutional",
+        description="View own notification inbox, update read state, and manage own preferences.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "comms.notification.send"),
+        code="comms.notification.send",
+        scope_category="institutional",
+        description="Dispatch or reconcile internal institutional notifications within scope.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "workflow.definition.view"),
+        code="workflow.definition.view",
+        scope_category="institutional",
+        description="Inspect versioned institutional workflow definitions and approval steps.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "workflow.definition.manage"),
+        code="workflow.definition.manage",
+        scope_category="institutional",
+        description="Create, version, activate, and deprecate institutional workflow definitions.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "workflow.task.view"),
+        code="workflow.task.view",
+        scope_category="institutional",
+        description="View assigned workflow tasks, instances, and approval history.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "workflow.task.act"),
+        code="workflow.task.act",
+        scope_category="institutional",
+        description="Approve, reject, return, resubmit, or cancel assigned workflow tasks.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "workflow.report.view"),
+        code="workflow.report.view",
+        scope_category="institutional",
+        description="View workflow backlog, turnaround, and escalation metrics.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "analytics.self.view"),
+        code="analytics.self.view",
+        scope_category="institutional",
+        description="View self-scoped personal academic and operational metrics.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "analytics.department.view"),
+        code="analytics.department.view",
+        scope_category="institutional",
+        description="View department-scoped operational analytics across authorized modules.",
+    ),
+    PermissionDef(
+        id=_stable_uuid("perm", "analytics.institution.view"),
+        code="analytics.institution.view",
+        scope_category="institutional",
+        description="View institution-wide operational analytics subject to module sensitivity.",
+    ),
+)
+
 PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *BASE_PERMISSION_CATALOG,
     *ACADEMIC_PERMISSION_CATALOG,
@@ -1118,6 +1210,7 @@ PERMISSION_CATALOG: tuple[PermissionDef, ...] = (
     *PLACEMENT_PERMISSION_CATALOG,
     *STUDENT_SERVICES_PERMISSION_CATALOG,
     *RESEARCH_PERMISSION_CATALOG,
+    *COMMS_WORKFLOW_ANALYTICS_PERMISSION_CATALOG,
 )
 
 ROLE_CATALOG: tuple[RoleDef, ...] = (
@@ -1970,6 +2063,145 @@ RESEARCH_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     RoleKey.FINANCE_STAFF: ("research.funding.view",),
 }
 
+COMMS_WORKFLOW_ANALYTICS_ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
+    RoleKey.UNIVERSITY_ADMIN: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.announcement.publish",
+        "comms.announcement.audience.manage",
+        "comms.notification.self",
+        "comms.notification.send",
+        "workflow.definition.view",
+        "workflow.definition.manage",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.department.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.REGISTRAR: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.announcement.publish",
+        "comms.announcement.audience.manage",
+        "comms.notification.self",
+        "comms.notification.send",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.department.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.DEPARTMENT_HEAD: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.announcement.publish",
+        "comms.announcement.audience.manage",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.department.view",
+    ),
+    RoleKey.FACULTY: (
+        "comms.announcement.view",
+        "comms.notification.self",
+        "workflow.task.view",
+        "workflow.task.act",
+        "analytics.self.view",
+    ),
+    RoleKey.EXAM_CONTROLLER: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.department.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.FINANCE_STAFF: (
+        "comms.announcement.view",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.HR_STAFF: (
+        "comms.announcement.view",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.PLACEMENT_STAFF: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "analytics.institution.view",
+    ),
+    RoleKey.STUDENT_SUPPORT_STAFF: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "analytics.institution.view",
+    ),
+    RoleKey.RESEARCH_COORDINATOR: (
+        "comms.announcement.view",
+        "comms.announcement.manage",
+        "comms.notification.self",
+        "workflow.definition.view",
+        "workflow.task.view",
+        "workflow.task.act",
+        "workflow.report.view",
+        "analytics.institution.view",
+    ),
+    RoleKey.MAINTENANCE_STAFF: (
+        "comms.announcement.view",
+        "comms.notification.self",
+        "workflow.task.view",
+        "analytics.self.view",
+    ),
+    RoleKey.STUDENT: (
+        "comms.announcement.view",
+        "comms.notification.self",
+        "analytics.self.view",
+    ),
+    RoleKey.PARENT_GUARDIAN: (
+        "comms.announcement.view",
+        "comms.notification.self",
+    ),
+    RoleKey.LIBRARIAN: (
+        "comms.announcement.view",
+        "comms.notification.self",
+    ),
+    RoleKey.HOSTEL_WARDEN: (
+        "comms.announcement.view",
+        "comms.notification.self",
+    ),
+    RoleKey.TRANSPORT_ADMIN: (
+        "comms.announcement.view",
+        "comms.notification.self",
+    ),
+    RoleKey.LAB_MANAGER: (
+        "comms.announcement.view",
+        "comms.notification.self",
+    ),
+}
+
 ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
     rk: (
         *BASE_ROLE_PERMISSION_MATRIX[rk],
@@ -1987,6 +2219,7 @@ ROLE_PERMISSION_MATRIX: dict[RoleKey, tuple[str, ...]] = {
         *PLACEMENT_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *STUDENT_SERVICES_ROLE_PERMISSION_MATRIX.get(rk, ()),
         *RESEARCH_ROLE_PERMISSION_MATRIX.get(rk, ()),
+        *COMMS_WORKFLOW_ANALYTICS_ROLE_PERMISSION_MATRIX.get(rk, ()),
     )
     for rk in BASE_ROLE_PERMISSION_MATRIX
 }

@@ -232,14 +232,24 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
   },
   {
     id: "communications",
-    title: "Communications & Reports (M12)",
-    shortTitle: "Comms",
+    title: "Communication, Workflows & Analytics",
+    shortTitle: "Comms & Analytics",
     routeSlug: "communications",
     workspace: "Reports",
     category: "Operations & Finance",
-    description: "Planned scoped notices, outbox notifications, and authorized exports.",
-    implementedInFoundation: false,
+    description:
+      "Institutional announcements, notification inbox & preferences, maker-checker approval workflows, and role-authorized analytics.",
+    implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "comms.announcement.view",
+      "comms.notification.self",
+      "workflow.definition.view",
+      "workflow.task.view",
+      "analytics.self.view",
+      "analytics.department.view",
+      "analytics.institution.view",
+    ],
   },
 ];
 

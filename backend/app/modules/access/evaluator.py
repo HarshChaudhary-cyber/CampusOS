@@ -80,6 +80,9 @@ def resolve_institutional_scope_filter(
                 "facilities.building.view",
                 "facilities.maintenance.create",
                 "placement.employer.view",
+                "comms.announcement.view",
+                "comms.notification.self",
+                "analytics.self.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -94,6 +97,10 @@ def resolve_institutional_scope_filter(
                 "placement.opportunity.view",
                 "placement.drive.view",
                 "student_service.category.view",
+                "comms.announcement.view",
+                "comms.notification.self",
+                "analytics.self.view",
+                "workflow.task.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             if binding.scope_id is not None:
@@ -113,6 +120,9 @@ def resolve_institutional_scope_filter(
                 "student_service.self.view",
                 "student_service.self.create",
                 "student_service.self.update",
+                "comms.announcement.view",
+                "comms.notification.self",
+                "analytics.self.view",
             ):
                 return InstitutionalScopeFilter(has_access=True, institution_wide=True)
             continue
@@ -188,6 +198,9 @@ def evaluate_institutional_authorization(
                 "facilities.building.view",
                 "facilities.maintenance.create",
                 "placement.employer.view",
+                "comms.announcement.view",
+                "comms.notification.self",
+                "analytics.self.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,
@@ -229,6 +242,10 @@ def evaluate_institutional_authorization(
                 "placement.opportunity.view",
                 "placement.drive.view",
                 "student_service.category.view",
+                "comms.announcement.view",
+                "comms.notification.self",
+                "analytics.self.view",
+                "workflow.task.view",
             ):
                 return AuthorizationDecision(
                     allowed=True,

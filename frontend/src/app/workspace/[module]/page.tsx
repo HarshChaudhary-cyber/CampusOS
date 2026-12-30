@@ -9,6 +9,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { CommsWorkflowsApp } from "@/apps/CommsWorkflowsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
 import { FinanceApp } from "@/apps/FinanceApp";
@@ -80,6 +81,8 @@ export default async function ModuleRoutePage({
               <StudentServicesApp />
             ) : mod.id === "research" ? (
               <ResearchApp />
+            ) : mod.id === "communications" ? (
+              <CommsWorkflowsApp />
             ) : (
               <EmptyState
                 title="Module Route Reserved (Foundation Milestone)"

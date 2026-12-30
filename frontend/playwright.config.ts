@@ -54,6 +54,11 @@ export default defineConfig({
       testMatch: /research-mocked\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
     },
+    {
+      name: "comms-workflows-mocked",
+      testMatch: /comms-workflows-mocked\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
   ],
   webServer: {
     command: "npm run start -- --port 3000",

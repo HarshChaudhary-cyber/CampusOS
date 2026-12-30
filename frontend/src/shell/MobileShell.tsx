@@ -17,6 +17,7 @@ import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
 import { AcademicsApp } from "@/apps/AcademicsApp";
 import { AdmissionsApp } from "@/apps/AdmissionsApp";
+import { CommsWorkflowsApp } from "@/apps/CommsWorkflowsApp";
 import { AttendanceApp } from "@/apps/AttendanceApp";
 import { ExaminationsApp } from "@/apps/ExaminationsApp";
 import { FinanceApp } from "@/apps/FinanceApp";
@@ -261,6 +262,13 @@ export function MobileShell({
               {selectedModDef?.title ?? "Research & Institutional Development"}
             </h1>
             <ResearchApp />
+          </div>
+        ) : activeModule === "communications" ? (
+          <div className="space-y-3">
+            <h1 className="text-sm font-bold">
+              {selectedModDef?.title ?? "Communication, Workflows & Analytics"}
+            </h1>
+            <CommsWorkflowsApp />
           </div>
         ) : activeModule && selectedModDef ? (
           <EmptyState
