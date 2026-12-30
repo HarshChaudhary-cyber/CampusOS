@@ -695,8 +695,7 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
             assert purge_proc.pub_exec is False
             assert purge_proc.mig_exec is True
             assert purge_proc.proconfig and any(
-                cfg == "search_path=pg_catalog, campusos_internal, public"
-                for cfg in purge_proc.proconfig
+                cfg == "search_path=pg_catalog, public" for cfg in purge_proc.proconfig
             )
 
             ret_privs = (
@@ -716,8 +715,159 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
             ).one()
             assert all(flag is False for flag in ret_privs), ret_privs
 
-        # Downgrade 0037 -> 0036 removes retention objects cleanly without removing 0036 ledger;
-        # then upgrade 0036 -> 0037 restores them.
+            # Verify 0038 retention-lease guard functions, statement triggers, strict RLS
+            # policies, and role attributes (`NOBYPASSRLS`, zero unintended memberships)
+            stack_proc = (
+                await s.execute(
+                    text(
+                        "SELECT p.prosecdef, p.proconfig, "
+                        "pg_get_userbyid(p.proowner) AS owner_name, "
+                        "has_function_privilege('campusos_app', p.oid, 'EXECUTE') AS app_exec, "
+                        "has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec, "
+                        "has_function_privilege('campusos_migrator', p.oid, 'EXECUTE') AS mig_exec "
+                        "FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname = 'is_active_purge_execution'"
+                    )
+                )
+            ).one()
+            assert stack_proc.prosecdef is False
+            assert stack_proc.owner_name == "campusos_migrator"
+            assert stack_proc.app_exec is False
+            assert stack_proc.pub_exec is False
+            assert stack_proc.mig_exec is True
+            assert stack_proc.proconfig and any(
+                cfg == "search_path=pg_catalog, public" for cfg in stack_proc.proconfig
+            )
+
+            guard_proc = (
+                await s.execute(
+                    text(
+                        "SELECT p.prosecdef, "
+                        "pg_get_userbyid(p.proowner) AS owner_name, "
+                        "has_function_privilege('campusos_app', p.oid, 'EXECUTE') AS app_exec, "
+                        "has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec "
+                        "FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname = 'guard_retention_leases'"
+                    )
+                )
+            ).one()
+            assert guard_proc.prosecdef is False
+            assert guard_proc.owner_name == "campusos_migrator"
+            assert guard_proc.app_exec is False
+            assert guard_proc.pub_exec is False
+
+            lease_policies = {
+                row[0]
+                for row in (
+                    await s.execute(
+                        text(
+                            "SELECT policyname FROM pg_policies "
+                            "WHERE schemaname = 'campusos_internal' "
+                            "  AND tablename = 'retention_leases'"
+                        )
+                    )
+                ).all()
+            }
+            assert lease_policies == {
+                "research_retention_lease_select",
+                "research_retention_lease_insert_purge_only",
+                "research_retention_lease_update_deny",
+                "research_retention_lease_delete_purge_only",
+            }
+
+            triggers_0038 = {
+                row[0]
+                for row in (
+                    await s.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger t "
+                            "JOIN pg_class c ON c.oid = t.tgrelid "
+                            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                            "WHERE n.nspname = 'campusos_internal' "
+                            "  AND NOT t.tgisinternal"
+                        )
+                    )
+                ).all()
+            }
+            assert {
+                "trg_guard_research_retention_leases_stmt",
+                "trg_guard_research_retention_leases_row",
+                "trg_prevent_research_consumption_mutation",
+                "trg_prevent_research_consumption_mutation_stmt",
+            }.issubset(triggers_0038)
+
+            role_audit = (
+                await s.execute(
+                    text(
+                        "SELECT rolname, rolsuper, rolcreaterole, rolbypassrls "
+                        "FROM pg_roles "
+                        "WHERE rolname IN ('campusos_app', 'campusos_migrator') "
+                        "ORDER BY rolname"
+                    )
+                )
+            ).all()
+            assert [
+                (r.rolname, r.rolsuper, r.rolcreaterole, r.rolbypassrls) for r in role_audit
+            ] == [
+                ("campusos_app", False, False, False),
+                ("campusos_migrator", False, False, False),
+            ]
+            app_memberships = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_auth_members m "
+                        "JOIN pg_roles r ON r.oid = m.member "
+                        "WHERE r.rolname = 'campusos_app'"
+                    )
+                )
+            ).scalar_one()
+            assert app_memberships == 0
+
+        # Downgrade 0038 -> 0037 restores 0037 lease policy & removes 0038 guards cleanly;
+        # then upgrade 0037 -> 0038 restores them while preserving consumption rows.
+        _run_alembic(migration_url, "downgrade", "20261230_0037")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname IN ('is_active_purge_execution', 'guard_retention_leases')"
+                    )
+                )
+            ).scalar_one() == 0
+            assert {
+                row[0]
+                for row in (
+                    await s.execute(
+                        text(
+                            "SELECT policyname FROM pg_policies "
+                            "WHERE schemaname = 'campusos_internal' "
+                            "  AND tablename = 'retention_leases'"
+                        )
+                    )
+                ).all()
+            } == {"research_retention_lease_migrator_only"}
+        _run_alembic(migration_url, "upgrade", "20261230_0038")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname IN ('is_active_purge_execution', 'guard_retention_leases')"
+                    )
+                )
+            ).scalar_one() == 2
+
+        # Downgrade 0038 -> 0036 removes retention objects cleanly without removing 0036 ledger;
+        # then upgrade 0036 -> head restores them.
         _run_alembic(migration_url, "downgrade", "20261228_0036")
         async with mig_db.unscoped_session() as s:
             assert (
@@ -748,7 +898,7 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                     )
                 )
             ).scalar_one() == 0
-        _run_alembic(migration_url, "upgrade", "20261230_0037")
+        _run_alembic(migration_url, "upgrade", "head")
         async with mig_db.unscoped_session() as s:
             assert (
                 await s.execute(
@@ -4454,3 +4604,177 @@ async def test_research_0037_retention_and_restricted_maintenance_direct_sql() -
                     "nv": json.dumps({**proj_v1, "title": "Post-Cleanup Valid"}),
                 },
             )
+
+
+@pytest.mark.asyncio
+async def test_research_0038_tamper_resistant_lease_authorization_direct_sql() -> None:
+    """
+    Adversarial PostgreSQL verification for `CAMPUSOS-021U`:
+    - `campusos_migrator` cannot directly INSERT, UPDATE, or DELETE forged retention leases
+      (including future cutoff_at, permissive safe_xmin, or DO $$ EXECUTE PG_CONTEXT spoofing).
+    - Forged-lease INSERT fails BEFORE any direct ledger DELETE, and direct ledger DELETE /
+      UPDATE as `campusos_migrator` (with or without GUC tampering) raises
+      `RESEARCH_CONSUMPTION_APPEND_ONLY`.
+    - Approved `campusos_internal.purge_expired_research_consumed_events` removes expired rows
+      cleanly, preserves recent rows, clears its lease, and rejects subsequent direct DELETE
+      in the same transaction.
+    - `campusos_app` & `PUBLIC` remain completely isolated across functions and tables.
+    """
+    async with _research_env() as (_, app_db, mig_db, _):
+        w = await _seed_research_world(mig_db, app_db)
+        ctx_a = TenantContext(tenant_id=w["tenant_a"], tenant_slug="alpha-res", source="test")
+
+        exp_id = uuid.uuid4()
+        rec_id = uuid.uuid4()
+        async with mig_db.tenant_session(ctx_a) as ms:
+            await ms.execute(
+                text(
+                    "INSERT INTO campusos_internal.research_consumed_events "
+                    "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                    "VALUES (pg_current_xact_id(), 'audit_event', :eid, :tid, "
+                    "now() - INTERVAL '40 days')"
+                ),
+                {"eid": exp_id, "tid": w["tenant_a"]},
+            )
+            await ms.execute(
+                text(
+                    "INSERT INTO campusos_internal.research_consumed_events "
+                    "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                    "VALUES (pg_current_xact_id(), 'audit_event', :eid, :tid, "
+                    "now() - INTERVAL '5 days')"
+                ),
+                {"eid": rec_id, "tid": w["tenant_a"]},
+            )
+
+        # A. Direct forged-lease attack as campusos_migrator MUST fail before ledger DELETE
+        async with mig_db.tenant_session(ctx_a) as ms:
+            sp_forge = await ms.begin_nested()
+            with pytest.raises(DBAPIError) as e_forge:
+                await ms.execute(
+                    text(
+                        "INSERT INTO campusos_internal.retention_leases "
+                        "(pid, txid, authorized_role, cutoff_at, safe_xmin) "
+                        "VALUES (pg_backend_pid(), pg_current_xact_id(), 'campusos_migrator', "
+                        "now() + INTERVAL '10 years', '999999999999'::xid8)"
+                    )
+                )
+            _assert_pg_error(e_forge.value, "P0001", "RESEARCH_RETENTION_LEASE_FORBIDDEN")
+            await sp_forge.rollback()
+
+            # Dynamic EXECUTE comment spoofing PG_CONTEXT lines also fails cleanly
+            sp_spoof = await ms.begin_nested()
+            with pytest.raises(DBAPIError) as e_spoof:
+                await ms.execute(
+                    text(
+                        "DO $$ BEGIN EXECUTE $q$INSERT /*\n"
+                        "PL/pgSQL function campusos_internal."
+                        "purge_expired_research_consumed_events(interval,integer) "
+                        "line 1 at SQL statement\n"
+                        "*/ INTO campusos_internal.retention_leases "
+                        "(pid, txid, authorized_role, cutoff_at, safe_xmin) "
+                        "VALUES (pg_backend_pid(), pg_current_xact_id(), 'campusos_migrator', "
+                        "now() - INTERVAL '30 days', pg_snapshot_xmin(pg_current_snapshot()))$q$; "
+                        "END $$;"
+                    )
+                )
+            _assert_pg_error(e_spoof.value, "P0001", "RESEARCH_RETENTION_LEASE_FORBIDDEN")
+            await sp_spoof.rollback()
+
+            # Forged-lease failure did not permit subsequent direct ledger DELETE
+            sp_after = await ms.begin_nested()
+            with pytest.raises(DBAPIError) as e_del_after_forge:
+                await ms.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+            _assert_pg_error(e_del_after_forge.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+            await sp_after.rollback()
+
+        # Direct UPDATE and DELETE against retention_leases as campusos_migrator fail
+        with pytest.raises(DBAPIError) as e_upd_lease:
+            async with mig_db.unscoped_session() as ms:
+                await ms.execute(
+                    text(
+                        "UPDATE campusos_internal.retention_leases "
+                        "SET cutoff_at = now() + INTERVAL '10 years'"
+                    )
+                )
+        _assert_pg_error(e_upd_lease.value, "P0001", "RESEARCH_RETENTION_LEASE_FORBIDDEN")
+
+        with pytest.raises(DBAPIError) as e_del_lease:
+            async with mig_db.unscoped_session() as ms:
+                await ms.execute(text("DELETE FROM campusos_internal.retention_leases"))
+        _assert_pg_error(e_del_lease.value, "P0001", "RESEARCH_RETENTION_LEASE_FORBIDDEN")
+
+        # B. Direct ledger mutation as campusos_migrator with GUC tampering stays blocked
+        with pytest.raises(DBAPIError) as e_guc_mig:
+            async with mig_db.tenant_session(ctx_a) as ms:
+                await ms.execute(text("SET LOCAL app.retention_bypass = 'true'"))
+                await ms.execute(text("SET LOCAL campusos.allow_cleanup = 'true'"))
+                await ms.execute(text("SET LOCAL campusos.retention_lease = 'active'"))
+                await ms.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+        _assert_pg_error(e_guc_mig.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+
+        # C. Approved cleanup succeeds, clears lease, preserves recent, blocks post-call DELETE
+        async with mig_db.tenant_session(ctx_a) as ms:
+            assert (
+                await ms.execute(text("SELECT campusos_internal.is_active_purge_execution()"))
+            ).scalar_one() is False
+
+            deleted_cnt = (
+                await ms.execute(
+                    text(
+                        "SELECT campusos_internal.purge_expired_research_consumed_events("
+                        "INTERVAL '30 days', 1000)"
+                    )
+                )
+            ).scalar_one()
+            assert deleted_cnt == 1
+
+            # Lease cleared immediately on return & subsequent direct DELETE fails in same tx
+            assert (
+                await ms.execute(text("SELECT count(*) FROM campusos_internal.retention_leases"))
+            ).scalar_one() == 0
+
+            sp_post = await ms.begin_nested()
+            with pytest.raises(DBAPIError) as e_post:
+                await ms.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+            _assert_pg_error(e_post.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+            await sp_post.rollback()
+
+            # Expired removed, recent preserved
+            assert (
+                await ms.execute(
+                    text(
+                        "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                        "WHERE event_id = :eid"
+                    ),
+                    {"eid": exp_id},
+                )
+            ).scalar_one() == 0
+            assert (
+                await ms.execute(
+                    text(
+                        "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                        "WHERE event_id = :eid"
+                    ),
+                    {"eid": rec_id},
+                )
+            ).scalar_one() == 1
+
+        # D. campusos_app & PUBLIC cannot invoke 0038 helpers or touch retention_leases
+        #    even with custom GUCs
+        for sql_stmt in (
+            "SELECT campusos_internal.is_active_purge_execution()",
+            "SELECT campusos_internal.purge_expired_research_consumed_events()",
+            "SELECT count(*) FROM campusos_internal.retention_leases",
+            "INSERT INTO campusos_internal.retention_leases "
+            "(pid, txid, authorized_role, cutoff_at, safe_xmin) "
+            "VALUES (pg_backend_pid(), pg_current_xact_id(), 'campusos_app', "
+            "now() - INTERVAL '30 days', pg_current_xact_id())",
+            "UPDATE campusos_internal.retention_leases SET authorized_role = 'campusos_app'",
+            "DELETE FROM campusos_internal.retention_leases",
+        ):
+            with pytest.raises(DBAPIError) as e_app:
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(text("SET LOCAL app.retention_bypass = 'true'"))
+                    await sa.execute(text("SET LOCAL campusos.allow_cleanup = 'true'"))
+                    await sa.execute(text(sql_stmt))
+            _assert_pg_error(e_app.value, "42501", "permission denied")
