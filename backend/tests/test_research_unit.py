@@ -354,3 +354,50 @@ def test_raise_research_conflict_mapping() -> None:
         raise_research_conflict(exc_perm, fallback_detail="fallback")
     assert ei2.value.status_code == 403
     assert ei2.value.code == "AUTHORIZATION_DENIED"
+
+
+def test_maintenance_cli_retention_bounds_and_role_safety() -> None:
+    import asyncio
+
+    from app.cli.maintenance import (
+        DEFAULT_BATCH_SIZE,
+        DEFAULT_RETENTION_DAYS,
+        purge_research_consumption,
+        validate_purge_args,
+    )
+    from app.core.config import Settings
+
+    assert DEFAULT_RETENTION_DAYS == 30
+    assert DEFAULT_BATCH_SIZE == 1000
+    validate_purge_args(retention_days=30, batch_size=1000, max_batches=10)
+
+    with pytest.raises(ValueError, match="retention_days"):
+        validate_purge_args(retention_days=0, batch_size=1000, max_batches=10)
+    with pytest.raises(ValueError, match="batch_size"):
+        validate_purge_args(retention_days=30, batch_size=0, max_batches=10)
+    with pytest.raises(ValueError, match="batch_size"):
+        validate_purge_args(retention_days=30, batch_size=50001, max_batches=10)
+    with pytest.raises(ValueError, match="max_batches"):
+        validate_purge_args(retention_days=30, batch_size=100, max_batches=0)
+
+    with pytest.raises(ValueError, match="distinct database roles"):
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL="postgresql+asyncpg://campusos_app:pw@127.0.0.1:5432/campusos_test",
+            TEST_MIGRATION_DATABASE_URL=(
+                "postgresql+asyncpg://campusos_app:pw@127.0.0.1:5432/campusos_test"
+            ),
+        )
+
+    # Directly verify maintenance refuses app role even if migration_url points to campusos_app
+    bypass_cfg = Settings.model_construct(
+        APP_ENV="test",
+        DATABASE_URL=None,
+        MIGRATION_DATABASE_URL=None,
+        TEST_DATABASE_URL=None,
+        TEST_MIGRATION_DATABASE_URL=(
+            "postgresql+asyncpg://campusos_app:pw@127.0.0.1:5432/campusos_test"
+        ),
+    )
+    with pytest.raises(ValueError, match="campusos_app"):
+        asyncio.run(purge_research_consumption(settings=bypass_cfg))

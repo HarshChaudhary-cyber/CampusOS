@@ -1,4 +1,4 @@
-# CampusOS — Research & Institutional Development Management Foundation (`CAMPUSOS-021` + `021R` + `021S`)
+# CampusOS — Research & Institutional Development Management Foundation (`CAMPUSOS-021` + `021R` + `021S` + `021T`)
 
 ## 1. Domain Model & Integration Architecture
 
@@ -45,7 +45,7 @@ Research & Institutional Development provides a tenant-isolated university resea
 
 ---
 
-## 3. PostgreSQL Trigger, Concurrency & Audit Provenance Controls (`20261228_0034` – `20261228_0036`)
+## 3. PostgreSQL Trigger, Concurrency & Audit Provenance Controls (`20261228_0034` – `20261230_0037`)
 
 1. **Tenant RLS & Least-Privilege Grants**:
    - All 13 `research_*` tables enforce `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` bound to `app.current_tenant_id`.
@@ -65,7 +65,12 @@ Research & Institutional Development provides a tenant-isolated university resea
      - **Funding (`research_funding_awards`, `research_funding_allocations`)**: `research.funding_award.created` / `.updated` (15-field snapshots including currency, amount, status) and `research.funding_allocation.created` / `.updated` (8-field snapshots).
      - **Milestones (`research_milestones`)**: `research.milestone.created`, `.updated`, `.cancelled`, `.submitted` (`submitted_by_user_id = actor`), `.approved` (`reviewed_by_user_id = actor`, `reason IS NOT DISTINCT FROM review_feedback`), and `.revision_requested` (`reviewed_by_user_id = actor`, `reason IS NOT DISTINCT FROM review_feedback`) with full 14-field snapshots.
      - **Publications (`research_publications`)**: `research.publication.created`, `.updated`, `.submitted_for_verification`, and `.verified` / `.needs_revision` / `.rejected` (`reason IS NOT DISTINCT FROM verification_notes`) with full 18-field snapshots.
-   - Downgrading `20261228_0036 -> 20261228_0035` drops `campusos_internal` cleanly and restores the `0035` GUC-tracked triggers; downgrading `20261228_0035 -> 20261228_0034` restores the exact prior `0034` deferred trigger functions while preserving all Research tables and data.
+   - **`20261230_0037` Restricted Retention & Manual Batched Cleanup**:
+     - **Default Retention Policy**: Consumption ledger rows in `campusos_internal.research_consumed_events` are retained for **30 days** by default (configurable via `INTERVAL '30 days'` / `--retention-days 30`, with a database-enforced minimum floor of **1 day** rejecting shorter/negative intervals via `RESEARCH_RETENTION_INVALID`).
+     - **Cleanup Mechanism & Authorization Boundary**: Index `ix_res_cons_consumed_at_txid` on `(consumed_at, txid)` enables bounded batch purges (`LIMIT p_batch_size`, bounded `1..50000`, default `1000`, locked via `FOR UPDATE OF e SKIP LOCKED`). Function `campusos_internal.purge_expired_research_consumed_events(INTERVAL, INTEGER)` is `SECURITY INVOKER` (never `SECURITY DEFINER`), owned by `campusos_migrator` (`NOBYPASSRLS`), revoked from `PUBLIC` and `campusos_app`, granted `EXECUTE` only to `campusos_migrator`, verifies both `pg_catalog.current_user` and `pg_catalog.session_user` directly against PostgreSQL role metadata (`campusos_migrator` or `rolsuper`), rejects `current_user IS DISTINCT FROM session_user`, and ignores all custom GUCs.
+     - **Preserved Append-Only & Active-Transaction Safety**: Ordinary direct `UPDATE` and `DELETE` remain unconditionally blocked (`RESEARCH_CONSUMPTION_APPEND_ONLY`) even for `campusos_migrator` unless executing inside `purge_expired_research_consumed_events` under a short-lived transaction-scoped row in `campusos_internal.retention_leases` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges). Both the `DELETE` predicate and `prevent_consumption_mutation()` require `txid <> pg_current_xact_id()`, `txid < pg_snapshot_xmin(pg_current_snapshot())`, `pg_xact_status(txid) IS DISTINCT FROM 'in progress'`, and `consumed_at < now() - INTERVAL '1 day'`, ensuring active or in-flight transactions are never affected or blocked.
+     - **Operational Invocation & Recovery (Manual / External Scheduler Only)**: Cleanup is **not automated inside PostgreSQL or FastAPI**; operators (or an external scheduler/CronJob using `MIGRATION_DATABASE_URL`) invoke `python -m app.cli.maintenance purge-research-consumption --retention-days 30 --batch-size 1000 --max-batches 50` cleanly in per-batch committed transactions.
+   - Downgrading `20261230_0037 -> 20261228_0036` preserves all rows in `campusos_internal.research_consumed_events` while removing retention objects cleanly and restoring unconditional `0036` append-only checks; downgrading `20261228_0036 -> 20261228_0035` drops `campusos_internal` cleanly and restores the `0035` GUC-tracked triggers; downgrading `20261228_0035 -> 20261228_0034` restores the exact prior `0034` deferred trigger functions while preserving all Research tables and data.
 
 ---
 

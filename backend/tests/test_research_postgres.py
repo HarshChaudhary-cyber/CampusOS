@@ -102,6 +102,18 @@ async def _truncate_all(mig_db: DatabaseManager) -> None:
                 "tenants CASCADE;"
             )
         )
+        await s.execute(
+            text(
+                "DO $$ BEGIN "
+                "IF to_regclass('campusos_internal.research_consumed_events') IS NOT NULL THEN "
+                "TRUNCATE TABLE campusos_internal.research_consumed_events; "
+                "END IF; "
+                "IF to_regclass('campusos_internal.retention_leases') IS NOT NULL THEN "
+                "TRUNCATE TABLE campusos_internal.retention_leases; "
+                "END IF; "
+                "END $$;"
+            )
+        )
 
 
 @asynccontextmanager
@@ -634,7 +646,122 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 assert row.app_exec is False, row
                 assert row.pub_exec is False, row
 
-        # Downgrade 0036 -> 0035 removes campusos_internal & restores GUC helpers; upgrade -> 0036
+            # Verify 0037 retention index, retention_leases, and purge function security
+            ret_idx = (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_indexes "
+                        "WHERE schemaname = 'campusos_internal' "
+                        "  AND tablename = 'research_consumed_events' "
+                        "  AND indexname = 'ix_res_cons_consumed_at_txid')"
+                    )
+                )
+            ).scalar_one()
+            assert ret_idx is True
+
+            lease_tbl = (
+                await s.execute(
+                    text(
+                        "SELECT c.relrowsecurity, c.relforcerowsecurity "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND c.relname = 'retention_leases'"
+                    )
+                )
+            ).one()
+            assert lease_tbl.relrowsecurity is True
+            assert lease_tbl.relforcerowsecurity is True
+
+            purge_proc = (
+                await s.execute(
+                    text(
+                        "SELECT p.prosecdef, p.proconfig, "
+                        "pg_get_userbyid(p.proowner) AS owner_name, "
+                        "has_function_privilege('campusos_app', p.oid, 'EXECUTE') AS app_exec, "
+                        "has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec, "
+                        "has_function_privilege('campusos_migrator', p.oid, 'EXECUTE') "
+                        "AS mig_exec "
+                        "FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname = 'purge_expired_research_consumed_events'"
+                    )
+                )
+            ).one()
+            assert purge_proc.prosecdef is False
+            assert purge_proc.owner_name == "campusos_migrator"
+            assert purge_proc.app_exec is False
+            assert purge_proc.pub_exec is False
+            assert purge_proc.mig_exec is True
+            assert purge_proc.proconfig and any(
+                cfg == "search_path=pg_catalog, campusos_internal, public"
+                for cfg in purge_proc.proconfig
+            )
+
+            ret_privs = (
+                await s.execute(
+                    text(
+                        "SELECT "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.retention_leases', 'SELECT'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.retention_leases', 'INSERT'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.retention_leases', 'DELETE'), "
+                        "has_table_privilege('public', "
+                        "'campusos_internal.retention_leases', 'SELECT')"
+                    )
+                )
+            ).one()
+            assert all(flag is False for flag in ret_privs), ret_privs
+
+        # Downgrade 0037 -> 0036 removes retention objects cleanly without removing 0036 ledger;
+        # then upgrade 0036 -> 0037 restores them.
+        _run_alembic(migration_url, "downgrade", "20261228_0036")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_tables "
+                        "WHERE schemaname = 'campusos_internal' "
+                        "  AND tablename = 'research_consumed_events')"
+                    )
+                )
+            ).scalar_one() is True
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_tables "
+                        "WHERE schemaname = 'campusos_internal' "
+                        "  AND tablename = 'retention_leases')"
+                    )
+                )
+            ).scalar_one() is False
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname = 'purge_expired_research_consumed_events'"
+                    )
+                )
+            ).scalar_one() == 0
+        _run_alembic(migration_url, "upgrade", "20261230_0037")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND p.proname = 'purge_expired_research_consumed_events'"
+                    )
+                )
+            ).scalar_one() == 1
+
+        # Downgrade 0037 -> 0035 removes campusos_internal & restores GUC helpers; upgrade -> head
         _run_alembic(migration_url, "downgrade", "20261228_0035")
         async with mig_db.unscoped_session() as s:
             assert (
@@ -657,7 +784,7 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert guc_fn_restored == 2
-        _run_alembic(migration_url, "upgrade", "20261228_0036")
+        _run_alembic(migration_url, "upgrade", "head")
         async with mig_db.unscoped_session() as s:
             assert (
                 await s.execute(
@@ -679,7 +806,7 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one() == 0
 
-        # Downgrade 0036 -> 0034 and confirm 0034 helpers/triggers restored, then upgrade -> head
+        # Downgrade 0037 -> 0034 and confirm 0034 helpers/triggers restored, then upgrade -> head
         _run_alembic(migration_url, "downgrade", "20261228_0034")
         async with mig_db.unscoped_session() as s:
             helper_cnt = (
@@ -722,7 +849,7 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one() is True
 
-        # Downgrade 0036 -> 0033 and confirm clean object removal, then upgrade back -> head
+        # Downgrade 0037 -> 0033 and confirm clean object removal, then upgrade back -> head
         _run_alembic(migration_url, "downgrade", "20261228_0033")
         async with mig_db.unscoped_session() as s:
             leftover = (
@@ -3864,3 +3991,466 @@ async def test_research_0036_tamper_resistant_consumption_direct_sql() -> None:
                 await s1.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
             _assert_pg_error(e_conc.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
             await s2.rollback()
+
+
+@pytest.mark.asyncio
+async def test_research_0037_retention_and_restricted_maintenance_direct_sql() -> None:
+    """
+    Adversarial PostgreSQL verification for `CAMPUSOS-021T`:
+    - `campusos_app` & `PUBLIC` cannot execute purge function or touch `retention_leases`
+      or `research_consumed_events`, even when tampering with custom GUCs.
+    - Ordinary direct UPDATE / DELETE remains blocked (`RESEARCH_CONSUMPTION_APPEND_ONLY`)
+      even for `campusos_migrator` on expired rows.
+    - Invalid retention (< 1 day) and invalid batch_size fail with `RESEARCH_RETENTION_INVALID`.
+    - Batched cleanup removes strictly expired rows (> retention), respects batch limits,
+      preserves recent rows (< retention), is safe to repeat, never touches or blocks active
+      transactions (`txid >= pg_snapshot_xmin`), and preserves all 0036 event-reuse,
+      savepoint rollback, and deferred trigger protections afterward.
+    """
+    from app.cli.maintenance import purge_research_consumption
+
+    async with _research_env() as (_, app_db, mig_db, mig_url):
+        w = await _seed_research_world(mig_db, app_db)
+        ctx_a = TenantContext(tenant_id=w["tenant_a"], tenant_slug="alpha-res", source="test")
+        ctx_b = TenantContext(tenant_id=w["tenant_b"], tenant_slug="beta-res", source="test")
+
+        # 1. campusos_app cannot invoke purge or access retention_leases / research_consumed_events
+        for sql_stmt in (
+            "SELECT campusos_internal.purge_expired_research_consumed_events()",
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '30 days', 100)",
+            "SELECT count(*) FROM campusos_internal.retention_leases",
+            "INSERT INTO campusos_internal.retention_leases "
+            "(pid, txid, authorized_role, cutoff_at, safe_xmin) "
+            "VALUES (pg_backend_pid(), pg_current_xact_id(), 'campusos_app', "
+            "now() - INTERVAL '30 days', pg_current_xact_id())",
+            "DELETE FROM campusos_internal.research_consumed_events",
+            "UPDATE campusos_internal.research_consumed_events SET event_kind = 'audit_event'",
+            "TRUNCATE campusos_internal.research_consumed_events",
+        ):
+            with pytest.raises(DBAPIError) as e_app:
+                async with app_db.tenant_session(ctx_a) as sa:
+                    # GUC tampering cannot escalate into internal cleanup or bypass privileges
+                    await sa.execute(text("SET LOCAL app.retention_bypass = 'true'"))
+                    await sa.execute(text("SET LOCAL campusos.allow_cleanup = 'true'"))
+                    await sa.execute(text(sql_stmt))
+            _assert_pg_error(e_app.value, "42501", "permission denied")
+
+        # 2. Seed 5 expired rows (> 30 days) across tenants + 2 recent rows (<= 29 days)
+        expired_ids: list[uuid.UUID] = []
+        recent_ids: list[uuid.UUID] = []
+        async with mig_db.tenant_session(ctx_a) as ms:
+            for idx in range(4):
+                eid = uuid.uuid4()
+                expired_ids.append(eid)
+                await ms.execute(
+                    text(
+                        "INSERT INTO campusos_internal.research_consumed_events "
+                        "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                        "VALUES (pg_current_xact_id(), 'audit_event', :eid, :tid, "
+                        "now() - make_interval(days => :age))"
+                    ),
+                    {"eid": eid, "tid": w["tenant_a"], "age": 31 + idx},
+                )
+            for age_days in (29, 0):
+                rid = uuid.uuid4()
+                recent_ids.append(rid)
+                await ms.execute(
+                    text(
+                        "INSERT INTO campusos_internal.research_consumed_events "
+                        "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                        "VALUES (pg_current_xact_id(), 'project_history', :eid, :tid, "
+                        "now() - make_interval(days => :age))"
+                    ),
+                    {"eid": rid, "tid": w["tenant_a"], "age": age_days},
+                )
+
+        # Also seed 1 expired row in Tenant B (different txid)
+        beta_exp_id = uuid.uuid4()
+        expired_ids.append(beta_exp_id)
+        async with mig_db.tenant_session(ctx_b) as ms_b:
+            await ms_b.execute(
+                text(
+                    "INSERT INTO campusos_internal.research_consumed_events "
+                    "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                    "VALUES (pg_current_xact_id(), 'proposal_version', :eid, :tid, "
+                    "now() - INTERVAL '45 days')"
+                ),
+                {"eid": beta_exp_id, "tid": w["tenant_b"]},
+            )
+
+        # 3. Direct UPDATE / DELETE as campusos_migrator (even on expired rows) stays blocked!
+        with pytest.raises(DBAPIError) as e_dir_del:
+            async with mig_db.tenant_session(ctx_a) as ms:
+                await ms.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+        _assert_pg_error(e_dir_del.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+
+        with pytest.raises(DBAPIError) as e_dir_upd:
+            async with mig_db.tenant_session(ctx_a) as ms:
+                await ms.execute(
+                    text(
+                        "UPDATE campusos_internal.research_consumed_events "
+                        "SET consumed_at = now() - INTERVAL '60 days'"
+                    )
+                )
+        _assert_pg_error(e_dir_upd.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+
+        # 4. Invalid retention / batch_size parameters rejected explicitly
+        for bad_sql in (
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '0 days', 100)",
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '-5 days', 100)",
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '23 hours', 100)",
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '30 days', 0)",
+            "SELECT campusos_internal.purge_expired_research_consumed_events("
+            "INTERVAL '30 days', 50001)",
+        ):
+            with pytest.raises(DBAPIError) as e_bad:
+                async with mig_db.unscoped_session() as ms:
+                    await ms.execute(text(bad_sql))
+            _assert_pg_error(e_bad.value, "P0001", "RESEARCH_RETENTION_INVALID")
+
+        # 5. Active-transaction protection:
+        #    Tx_holder opens BEFORE Tx_late commits a backdated (>30d) row; while Tx_holder
+        #    stays open, pg_snapshot_xmin <= Tx_holder.txid < Tx_late.txid so Tx_late must
+        #    NOT be deleted until Tx_holder closes!
+        late_exp_id = uuid.uuid4()
+        async with app_db.tenant_session(ctx_a) as s_holder:
+            # Force Tx_holder to obtain a real in-progress xid8 in ProcArray
+            await s_holder.execute(text("SELECT pg_current_xact_id()"))
+            async with mig_db.tenant_session(ctx_a) as ms_late:
+                await ms_late.execute(
+                    text(
+                        "INSERT INTO campusos_internal.research_consumed_events "
+                        "(txid, event_kind, event_id, tenant_id, consumed_at) "
+                        "VALUES (pg_current_xact_id(), 'proposal_review', :eid, :tid, "
+                        "now() - INTERVAL '40 days')"
+                    ),
+                    {"eid": late_exp_id, "tid": w["tenant_a"]},
+                )
+
+            # While s_holder is STILL open, run batched cleanup (batch_size=2 on 5 older rows):
+            # - Deletes 2, then 2, then 1 (total 5) of the pre-holder expired rows
+            # - Skips late_exp_id (txid >= snapshot xmin)
+            # - Never blocks on s_holder or touches recent rows!
+            async with mig_db.unscoped_session() as ms:
+                d1 = (
+                    await ms.execute(
+                        text(
+                            "SELECT campusos_internal.purge_expired_research_consumed_events("
+                            "INTERVAL '30 days', 2)"
+                        )
+                    )
+                ).scalar_one()
+                assert d1 == 2
+                # Unscoped session still sees 0 rows after purge clears retention_leases
+                assert (
+                    await ms.execute(
+                        text("SELECT count(*) FROM campusos_internal.research_consumed_events")
+                    )
+                ).scalar_one() == 0
+
+            async with mig_db.tenant_session(ctx_a) as ms:
+                d2 = (
+                    await ms.execute(
+                        text(
+                            "SELECT campusos_internal.purge_expired_research_consumed_events("
+                            "INTERVAL '30 days', 2)"
+                        )
+                    )
+                ).scalar_one()
+                assert d2 == 2
+                # Even inside the same tx after purge returns, lease is cleared so direct
+                # DELETE must still fail cleanly (savepoint preserves d2 commit)!
+                sp_del = await ms.begin_nested()
+                with pytest.raises(DBAPIError) as e_post_call:
+                    await ms.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+                _assert_pg_error(e_post_call.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+                await sp_del.rollback()
+
+            async with mig_db.unscoped_session() as ms:
+                d3 = (
+                    await ms.execute(
+                        text(
+                            "SELECT campusos_internal.purge_expired_research_consumed_events("
+                            "INTERVAL '30 days', 2)"
+                        )
+                    )
+                ).scalar_one()
+                assert d3 == 1
+
+            async with mig_db.unscoped_session() as ms:
+                d4 = (
+                    await ms.execute(
+                        text(
+                            "SELECT campusos_internal.purge_expired_research_consumed_events("
+                            "INTERVAL '30 days', 2)"
+                        )
+                    )
+                ).scalar_one()
+                assert d4 == 0
+
+            # late_exp_id MUST still exist because s_holder is still active
+            async with mig_db.tenant_session(ctx_a) as ms:
+                late_present = (
+                    await ms.execute(
+                        text(
+                            "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                            "WHERE event_id = :eid"
+                        ),
+                        {"eid": late_exp_id},
+                    )
+                ).scalar_one()
+                assert late_present == 1
+
+            await s_holder.rollback()
+
+        # Once s_holder finishes, maintenance CLI cleanly purges late_exp_id and leaves recent rows
+        rt_url, _ = _require_live_postgres_settings()
+        cfg = Settings(
+            APP_ENV="test",
+            DATABASE_URL=rt_url,
+            TEST_DATABASE_URL=rt_url,
+            MIGRATION_DATABASE_URL=mig_url,
+            TEST_MIGRATION_DATABASE_URL=mig_url,
+        )
+        cli_summary = await purge_research_consumption(
+            retention_days=30, batch_size=10, max_batches=5, settings=cfg
+        )
+        assert cli_summary.total_deleted == 1
+        assert cli_summary.exhausted is True
+
+        # Repeated run is safe and deletes 0 rows
+        cli_repeat = await purge_research_consumption(
+            retention_days=30, batch_size=10, max_batches=5, settings=cfg
+        )
+        assert cli_repeat.total_deleted == 0
+        assert cli_repeat.exhausted is True
+
+        # Verify all 2 recent rows survived untouched & expired rows are gone
+        async with mig_db.tenant_session(ctx_a) as ms:
+            rem_exp = (
+                await ms.execute(
+                    text(
+                        "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                        "WHERE event_id = ANY(:ids)"
+                    ),
+                    {"ids": expired_ids + [late_exp_id]},
+                )
+            ).scalar_one()
+            assert rem_exp == 0
+            rem_rec = (
+                await ms.execute(
+                    text(
+                        "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                        "WHERE event_id = ANY(:ids)"
+                    ),
+                    {"ids": recent_ids},
+                )
+            ).scalar_one()
+            assert rem_rec == 2
+
+        async with mig_db.tenant_session(ctx_b) as ms_b:
+            rem_b = (
+                await ms_b.execute(
+                    text(
+                        "SELECT count(*) FROM campusos_internal.research_consumed_events "
+                        "WHERE event_id = :eid"
+                    ),
+                    {"eid": beta_exp_id},
+                )
+            ).scalar_one()
+            assert rem_b == 0
+
+        # 6. Verify 0036 event-reuse, savepoint rollback, and deferred trigger integrity
+        #    remain intact after retention cleanup!
+        proj_id = uuid.uuid4()
+        proj_v1 = {
+            "project_code": "RES-2026-021999",
+            "title": "Post-Retention Project",
+            "abstract": "Verify consumption integrity after retention purge.",
+            "detailed_description": None,
+            "internal_notes": None,
+            "research_area": "Databases",
+            "research_category": "applied_research",
+            "department_id": str(w["dept_cs"]),
+            "academic_program_id": None,
+            "academic_term_id": None,
+            "pi_user_id": str(w["fac_cs_id"]),
+            "pi_membership_id": str(w["fac_cs_mem"]),
+            "pi_employee_id": str(w["fac_emp_id"]),
+            "pi_faculty_profile_id": str(w["fac_fp_id"]),
+            "start_date": "2026-01-01",
+            "planned_end_date": "2027-01-01",
+            "actual_completion_date": None,
+            "status": "draft",
+            "confidentiality_level": "internal",
+            "status_reason": None,
+        }
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO research_projects "
+                    "(id, tenant_id, project_code, title, abstract, research_area, "
+                    "research_category, department_id, pi_user_id, pi_membership_id, "
+                    "pi_employee_id, pi_faculty_profile_id, start_date, planned_end_date, "
+                    "status, confidentiality_level, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :code, :title, :abs, :area, 'applied_research', "
+                    ":dept, :pi, :pimem, :piemp, :pifp, '2026-01-01', '2027-01-01', "
+                    "'draft', 'internal', :act, :act)"
+                ),
+                {
+                    "id": proj_id,
+                    "ta": w["tenant_a"],
+                    "code": proj_v1["project_code"],
+                    "title": proj_v1["title"],
+                    "abs": proj_v1["abstract"],
+                    "area": proj_v1["research_area"],
+                    "dept": w["dept_cs"],
+                    "pi": w["fac_cs_id"],
+                    "pimem": w["fac_cs_mem"],
+                    "piemp": w["fac_emp_id"],
+                    "pifp": w["fac_fp_id"],
+                    "act": w["coord_id"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO research_project_status_history "
+                    "(id, tenant_id, project_id, from_status, to_status, actor_user_id) "
+                    "VALUES (:hid, :ta, :pid, NULL, 'draft', :act)"
+                ),
+                {"hid": uuid.uuid4(), "ta": w["tenant_a"], "pid": proj_id, "act": w["coord_id"]},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO research_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "new_value_json) "
+                    "VALUES (:eid, :ta, 'project', :pid, :act, 'research.project.created', "
+                    "CAST(:nv AS jsonb))"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": w["tenant_a"],
+                    "pid": proj_id,
+                    "act": w["coord_id"],
+                    "nv": json.dumps(proj_v1),
+                },
+            )
+
+        # Savepoint + event reuse check post-cleanup
+        with pytest.raises(DBAPIError) as e_reuse_post:
+            async with app_db.tenant_session(ctx_a) as sa:
+                sp = await sa.begin_nested()
+                await sa.execute(
+                    text(
+                        "UPDATE research_projects SET title = 'SP Rolled Back', "
+                        "updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO research_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json) "
+                        "VALUES (:eid, :ta, 'project', :pid, :act, 'research.project.updated', "
+                        "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                    ),
+                    {
+                        "eid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "pid": proj_id,
+                        "act": w["coord_id"],
+                        "pv": json.dumps(proj_v1),
+                        "nv": json.dumps({**proj_v1, "title": "SP Rolled Back"}),
+                    },
+                )
+                await sa.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+                await sp.rollback()
+
+                for _ in range(2):
+                    await sa.execute(
+                        text(
+                            "UPDATE research_projects SET title = 'Reuse Post Purge', "
+                            "updated_by_user_id = :act WHERE id = :pid"
+                        ),
+                        {"act": w["coord_id"], "pid": proj_id},
+                    )
+                await sa.execute(
+                    text(
+                        "INSERT INTO research_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                        "previous_value_json, new_value_json) "
+                        "VALUES (:eid, :ta, 'project', :pid, :act, 'research.project.updated', "
+                        "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                    ),
+                    {
+                        "eid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "pid": proj_id,
+                        "act": w["coord_id"],
+                        "pv": json.dumps(proj_v1),
+                        "nv": json.dumps({**proj_v1, "title": "Reuse Post Purge"}),
+                    },
+                )
+        _assert_pg_error(e_reuse_post.value, "P0001", "RESEARCH_PROJECT_AUDIT_REQUIRED")
+
+        # Valid savepoint rollback recovery + commit succeeds cleanly post-cleanup
+        async with app_db.tenant_session(ctx_a) as sa:
+            sp2 = await sa.begin_nested()
+            await sa.execute(
+                text(
+                    "UPDATE research_projects SET title = 'Temp SP Rollback', "
+                    "updated_by_user_id = :act WHERE id = :pid"
+                ),
+                {"act": w["coord_id"], "pid": proj_id},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO research_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json) "
+                    "VALUES (:eid, :ta, 'project', :pid, :act, 'research.project.updated', "
+                    "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": w["tenant_a"],
+                    "pid": proj_id,
+                    "act": w["coord_id"],
+                    "pv": json.dumps(proj_v1),
+                    "nv": json.dumps({**proj_v1, "title": "Temp SP Rollback"}),
+                },
+            )
+            await sa.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            await sp2.rollback()
+
+            await sa.execute(
+                text(
+                    "UPDATE research_projects SET title = 'Post-Cleanup Valid', "
+                    "updated_by_user_id = :act WHERE id = :pid"
+                ),
+                {"act": w["coord_id"], "pid": proj_id},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO research_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json) "
+                    "VALUES (:eid, :ta, 'project', :pid, :act, 'research.project.updated', "
+                    "CAST(:pv AS jsonb), CAST(:nv AS jsonb))"
+                ),
+                {
+                    "eid": uuid.uuid4(),
+                    "ta": w["tenant_a"],
+                    "pid": proj_id,
+                    "act": w["coord_id"],
+                    "pv": json.dumps(proj_v1),
+                    "nv": json.dumps({**proj_v1, "title": "Post-Cleanup Valid"}),
+                },
+            )
