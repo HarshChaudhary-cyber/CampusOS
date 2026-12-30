@@ -530,7 +530,156 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 else:
                     assert upd is True, f"{tbl} should grant UPDATE"
 
-        # Downgrade 0035 -> 0034 and confirm 0034 helpers/triggers restored, then upgrade -> 0035
+        # Verify 0036 private schema, table, triggers & zero privileges for PUBLIC / campusos_app
+        async with mig_db.unscoped_session() as s:
+            schema_exists = (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace "
+                        "WHERE nspname = 'campusos_internal')"
+                    )
+                )
+            ).scalar_one()
+            assert schema_exists is True
+
+            cons_tbl = (
+                await s.execute(
+                    text(
+                        "SELECT c.relrowsecurity, c.relforcerowsecurity "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "  AND c.relname = 'research_consumed_events'"
+                    )
+                )
+            ).one()
+            assert cons_tbl.relrowsecurity is True
+            assert cons_tbl.relforcerowsecurity is True
+
+            mig_bypass = (
+                await s.execute(
+                    text("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'campusos_migrator'")
+                )
+            ).scalar_one()
+            assert mig_bypass is False
+
+            priv_checks = (
+                await s.execute(
+                    text(
+                        "SELECT "
+                        "has_schema_privilege('campusos_app', 'campusos_internal', 'USAGE'), "
+                        "has_schema_privilege('campusos_app', 'campusos_internal', 'CREATE'), "
+                        "has_schema_privilege('public', 'campusos_internal', 'USAGE'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.research_consumed_events', 'SELECT'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.research_consumed_events', 'INSERT'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.research_consumed_events', 'UPDATE'), "
+                        "has_table_privilege('campusos_app', "
+                        "'campusos_internal.research_consumed_events', 'DELETE'), "
+                        "has_table_privilege('public', "
+                        "'campusos_internal.research_consumed_events', 'SELECT'), "
+                        "has_table_privilege('public', "
+                        "'campusos_internal.research_consumed_events', 'INSERT'), "
+                        "has_function_privilege('campusos_app', "
+                        "'campusos_internal.claim_research_event(text, uuid, uuid)', 'EXECUTE'), "
+                        "has_function_privilege('public', "
+                        "'campusos_internal.claim_research_event(text, uuid, uuid)', 'EXECUTE')"
+                    )
+                )
+            ).one()
+            assert all(flag is False for flag in priv_checks), priv_checks
+
+            guc_fn_cnt = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'public' "
+                        "  AND p.proname IN "
+                        "  ('campusos_res_mark_consumed', 'campusos_res_is_consumed')"
+                    )
+                )
+            ).scalar_one()
+            assert guc_fn_cnt == 0
+
+            secdef_rows = (
+                await s.execute(
+                    text(
+                        "SELECT p.proname, p.prosecdef, p.proconfig, "
+                        "has_function_privilege('campusos_app', p.oid, 'EXECUTE') AS app_exec, "
+                        "has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec "
+                        "FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'public' "
+                        "  AND p.proname IN ("
+                        "    'campusos_verify_research_project_audit_and_history', "
+                        "    'campusos_verify_res_team_audit', "
+                        "    'campusos_verify_research_proposal_audit_and_history', "
+                        "    'campusos_verify_res_fund_audit', "
+                        "    'campusos_verify_res_alloc_audit', "
+                        "    'campusos_verify_res_mile_audit', "
+                        "    'campusos_verify_res_pub_audit'"
+                        "  )"
+                    )
+                )
+            ).all()
+            assert len(secdef_rows) == 7
+            for row in secdef_rows:
+                assert row.prosecdef is True, row
+                assert row.proconfig and any(
+                    cfg == "search_path=pg_catalog, public" for cfg in row.proconfig
+                ), row
+                assert row.app_exec is False, row
+                assert row.pub_exec is False, row
+
+        # Downgrade 0036 -> 0035 removes campusos_internal & restores GUC helpers; upgrade -> 0036
+        _run_alembic(migration_url, "downgrade", "20261228_0035")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace "
+                        "WHERE nspname = 'campusos_internal')"
+                    )
+                )
+            ).scalar_one() is False
+            guc_fn_restored = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'public' "
+                        "  AND p.proname IN "
+                        "  ('campusos_res_mark_consumed', 'campusos_res_is_consumed')"
+                    )
+                )
+            ).scalar_one()
+            assert guc_fn_restored == 2
+        _run_alembic(migration_url, "upgrade", "20261228_0036")
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace "
+                        "WHERE nspname = 'campusos_internal')"
+                    )
+                )
+            ).scalar_one() is True
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc p "
+                        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'public' "
+                        "  AND p.proname IN "
+                        "  ('campusos_res_mark_consumed', 'campusos_res_is_consumed')"
+                    )
+                )
+            ).scalar_one() == 0
+
+        # Downgrade 0036 -> 0034 and confirm 0034 helpers/triggers restored, then upgrade -> head
         _run_alembic(migration_url, "downgrade", "20261228_0034")
         async with mig_db.unscoped_session() as s:
             helper_cnt = (
@@ -543,6 +692,14 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert helper_cnt == 0
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_namespace "
+                        "WHERE nspname = 'campusos_internal')"
+                    )
+                )
+            ).scalar_one() is False
         _run_alembic(migration_url, "upgrade", "head")
         async with mig_db.unscoped_session() as s:
             helper_cnt_up = (
@@ -555,8 +712,17 @@ async def test_research_rls_grants_and_migration_roundtrip() -> None:
                 )
             ).scalar_one()
             assert helper_cnt_up >= 10
+            assert (
+                await s.execute(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_tables "
+                        "WHERE schemaname = 'campusos_internal' "
+                        "  AND tablename = 'research_consumed_events')"
+                    )
+                )
+            ).scalar_one() is True
 
-        # Downgrade 0035 -> 0033 and confirm clean object removal, then upgrade back -> head
+        # Downgrade 0036 -> 0033 and confirm clean object removal, then upgrade back -> head
         _run_alembic(migration_url, "downgrade", "20261228_0033")
         async with mig_db.unscoped_session() as s:
             leftover = (
@@ -2448,3 +2614,1253 @@ async def test_research_0035_exact_audit_provenance_direct_sql() -> None:
             assert (
                 await sb.execute(text("SELECT count(*) FROM research_projects"))
             ).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_research_0036_tamper_resistant_consumption_direct_sql() -> None:
+    """
+    Adversarial direct-SQL (`campusos_app`) verification for `CAMPUSOS-021S`:
+    - Custom GUC tampering (`SET LOCAL` / `set_config` clearing, bogus UUIDs, appending,
+      restoring prior values) cannot allow audit/history/version/review event reuse.
+    - Event reuse is rejected across all 6 Research entity families plus
+      `research_project_status_history`, `research_proposal_versions`, and
+      `research_proposal_reviews`.
+    - `campusos_app` is denied direct access to `campusos_internal.research_consumed_events`,
+      `campusos_internal.claim_research_event`, and `SECURITY DEFINER` trigger functions,
+      and legacy GUC helper functions no longer exist.
+    - Transaction rollback, savepoint rollback (`SAVEPOINT` + `SET CONSTRAINTS ALL IMMEDIATE`),
+      multi-transaction distinct events, and concurrent cross-tx isolation behave accurately.
+    """
+    async with _research_env() as (_, app_db, mig_db, _):
+        w = await _seed_research_world(mig_db, app_db)
+        ctx_a = TenantContext(tenant_id=w["tenant_a"], tenant_slug="alpha-res", source="test")
+
+        async def _insert_audit(
+            s,
+            *,
+            entity_type: str,
+            entity_id: uuid.UUID,
+            actor: uuid.UUID,
+            action: str,
+            prev: dict | None = None,
+            new: dict | None = None,
+            reason: str | None = None,
+        ) -> uuid.UUID:
+            eid = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO research_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, actor_user_id, action, "
+                    "previous_value_json, new_value_json, reason) "
+                    "VALUES (:eid, :tid, :et, :enid, :act, :ac, "
+                    "CAST(:pv AS jsonb), CAST(:nv AS jsonb), :rs)"
+                ),
+                {
+                    "eid": eid,
+                    "tid": w["tenant_a"],
+                    "et": entity_type,
+                    "enid": entity_id,
+                    "act": actor,
+                    "ac": action,
+                    "pv": None if prev is None else json.dumps(prev),
+                    "nv": None if new is None else json.dumps(new),
+                    "rs": reason,
+                },
+            )
+            return eid
+
+        # Seed baseline valid objects for all 6 entity families
+        proj_id = uuid.uuid4()
+        proj_v1 = {
+            "project_code": "RES-2026-021001",
+            "title": "Consumption Hardened Lab",
+            "abstract": "Tamper-resistant audit consumption abstract.",
+            "detailed_description": "Phase 1",
+            "internal_notes": None,
+            "research_area": "Distributed Systems",
+            "research_category": "applied_research",
+            "department_id": str(w["dept_cs"]),
+            "academic_program_id": None,
+            "academic_term_id": None,
+            "pi_user_id": str(w["fac_cs_id"]),
+            "pi_membership_id": str(w["fac_cs_mem"]),
+            "pi_employee_id": str(w["fac_emp_id"]),
+            "pi_faculty_profile_id": str(w["fac_fp_id"]),
+            "start_date": "2026-01-01",
+            "planned_end_date": "2027-01-01",
+            "actual_completion_date": None,
+            "status": "draft",
+            "confidentiality_level": "internal",
+            "status_reason": None,
+        }
+        tm_id = uuid.uuid4()
+        tm_v1 = {
+            "project_id": str(proj_id),
+            "participant_type": "student",
+            "role_in_project": "student_researcher",
+            "user_id": str(w["stu_id"]),
+            "membership_id": str(w["stu_mem"]),
+            "employee_id": None,
+            "faculty_profile_id": None,
+            "student_id": str(w["stu_rec_id"]),
+            "external_name": None,
+            "external_email": None,
+            "external_affiliation": None,
+            "external_orcid": None,
+            "start_date": "2026-02-01",
+            "end_date": None,
+            "is_active": True,
+            "notes": None,
+        }
+        prop_id = uuid.uuid4()
+        prop_v1 = {
+            "proposal_code": "RPR-2026-021001",
+            "project_id": str(proj_id),
+            "department_id": str(w["dept_cs"]),
+            "submitted_by_user_id": str(w["fac_cs_id"]),
+            "title": "Tamper-Resistant Proposal",
+            "abstract": "Proposal abstract for 021S verification.",
+            "research_area": "Distributed Systems",
+            "estimated_budget": "200000.00",
+            "requested_funding_amount": "150000.00",
+            "currency": "INR",
+            "version_number": 1,
+            "status": "draft",
+            "assigned_reviewer_user_id": None,
+            "assigned_reviewer_membership_id": None,
+            "review_decision": None,
+            "decision_reason": None,
+            "applicant_feedback": None,
+            "internal_reviewer_notes": None,
+            "decided_by_user_id": None,
+        }
+        award_id = uuid.uuid4()
+        aw_v1 = {
+            "award_code": "RFA-2026-021001",
+            "project_id": str(proj_id),
+            "proposal_id": str(prop_id),
+            "department_id": str(w["dept_cs"]),
+            "funding_source": "DST Security Grant",
+            "funding_type": "government_grant",
+            "sponsor_name": "DST India",
+            "award_reference_number": "DST-021S-001",
+            "awarded_amount": "150000.00",
+            "currency": "INR",
+            "start_date": "2026-03-01",
+            "end_date": "2027-02-28",
+            "status": "active",
+            "finance_cost_center_code": "CC-021S",
+            "notes": None,
+        }
+        alloc_id = uuid.uuid4()
+        al_v1 = {
+            "award_id": str(award_id),
+            "budget_head": "equipment",
+            "description": "Compute node",
+            "fiscal_year": "2026-27",
+            "allocated_amount": "100000.00",
+            "utilized_amount": "0.00",
+            "currency": "INR",
+            "status": "active",
+        }
+        mile_id = uuid.uuid4()
+        m_v1 = {
+            "project_id": str(proj_id),
+            "title": "021S Milestone",
+            "description": None,
+            "responsible_member_id": None,
+            "planned_due_date": "2026-09-01",
+            "actual_completion_date": None,
+            "status": "pending",
+            "submission_state": "not_submitted",
+            "deliverable_description": None,
+            "evidence_reference_code": None,
+            "evidence_summary": None,
+            "review_feedback": None,
+            "submitted_by_user_id": None,
+            "reviewed_by_user_id": None,
+        }
+        pub_id = uuid.uuid4()
+        pub_v1 = {
+            "output_code": "ROP-2026-021001",
+            "project_id": str(proj_id),
+            "department_id": str(w["dept_cs"]),
+            "title": "021S Provenance Paper",
+            "output_type": "journal_article",
+            "publication_date": "2026-08-01",
+            "publication_year": 2026,
+            "doi": "10.1000/021s.2026.1",
+            "external_identifier": None,
+            "venue_name": "Systems Security",
+            "publisher": "ACM",
+            "volume_issue_pages": None,
+            "public_summary": None,
+            "is_public_metadata": True,
+            "internal_notes": None,
+            "verification_status": "unverified",
+            "verification_notes": None,
+            "verified_by_user_id": None,
+        }
+
+        async with app_db.tenant_session(ctx_a) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO research_projects "
+                    "(id, tenant_id, project_code, title, abstract, detailed_description, "
+                    "research_area, research_category, department_id, pi_user_id, "
+                    "pi_membership_id, pi_employee_id, pi_faculty_profile_id, start_date, "
+                    "planned_end_date, status, confidentiality_level, "
+                    "created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :code, :title, :abs, :desc, :area, 'applied_research', "
+                    ":dept, :pi, :pimem, :piemp, :pifp, '2026-01-01', '2027-01-01', "
+                    "'draft', 'internal', :act, :act)"
+                ),
+                {
+                    "id": proj_id,
+                    "ta": w["tenant_a"],
+                    "code": proj_v1["project_code"],
+                    "title": proj_v1["title"],
+                    "abs": proj_v1["abstract"],
+                    "desc": proj_v1["detailed_description"],
+                    "area": proj_v1["research_area"],
+                    "dept": w["dept_cs"],
+                    "pi": w["fac_cs_id"],
+                    "pimem": w["fac_cs_mem"],
+                    "piemp": w["fac_emp_id"],
+                    "pifp": w["fac_fp_id"],
+                    "act": w["coord_id"],
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO research_project_status_history "
+                    "(id, tenant_id, project_id, from_status, to_status, actor_user_id) "
+                    "VALUES (:hid, :ta, :pid, NULL, 'draft', :act)"
+                ),
+                {"hid": uuid.uuid4(), "ta": w["tenant_a"], "pid": proj_id, "act": w["coord_id"]},
+            )
+            await _insert_audit(
+                s,
+                entity_type="project",
+                entity_id=proj_id,
+                actor=w["coord_id"],
+                action="research.project.created",
+                new=proj_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_team_members "
+                    "(id, tenant_id, project_id, participant_type, role_in_project, "
+                    "user_id, membership_id, student_id, start_date, is_active, "
+                    "created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :pid, 'student', 'student_researcher', "
+                    ":su, :sm, :sr, '2026-02-01', true, :act, :act)"
+                ),
+                {
+                    "id": tm_id,
+                    "ta": w["tenant_a"],
+                    "pid": proj_id,
+                    "su": w["stu_id"],
+                    "sm": w["stu_mem"],
+                    "sr": w["stu_rec_id"],
+                    "act": w["coord_id"],
+                },
+            )
+            await _insert_audit(
+                s,
+                entity_type="team_member",
+                entity_id=tm_id,
+                actor=w["coord_id"],
+                action="research.team_member.added",
+                new=tm_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_proposals "
+                    "(id, tenant_id, proposal_code, project_id, department_id, "
+                    "submitted_by_user_id, submitted_by_membership_id, title, abstract, "
+                    "research_area, estimated_budget, requested_funding_amount, currency, "
+                    "version_number, status, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :code, :pid, :dept, :sub, :submem, :title, :abs, "
+                    ":area, 200000.00, 150000.00, 'INR', 1, 'draft', :sub, :sub)"
+                ),
+                {
+                    "id": prop_id,
+                    "ta": w["tenant_a"],
+                    "code": prop_v1["proposal_code"],
+                    "pid": proj_id,
+                    "dept": w["dept_cs"],
+                    "sub": w["fac_cs_id"],
+                    "submem": w["fac_cs_mem"],
+                    "title": prop_v1["title"],
+                    "abs": prop_v1["abstract"],
+                    "area": prop_v1["research_area"],
+                },
+            )
+            await _insert_audit(
+                s,
+                entity_type="proposal",
+                entity_id=prop_id,
+                actor=w["fac_cs_id"],
+                action="research.proposal.created",
+                new=prop_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_funding_awards "
+                    "(id, tenant_id, award_code, project_id, proposal_id, department_id, "
+                    "funding_source, funding_type, sponsor_name, award_reference_number, "
+                    "normalized_award_ref, awarded_amount, currency, start_date, end_date, "
+                    "status, finance_cost_center_code, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :code, :pid, :prid, :dept, :src, 'government_grant', "
+                    "'DST India', 'DST-021S-001', 'DST-021S-001', 150000.00, 'INR', "
+                    "'2026-03-01', '2027-02-28', 'active', 'CC-021S', :act, :act)"
+                ),
+                {
+                    "id": award_id,
+                    "ta": w["tenant_a"],
+                    "code": aw_v1["award_code"],
+                    "pid": proj_id,
+                    "prid": prop_id,
+                    "dept": w["dept_cs"],
+                    "src": aw_v1["funding_source"],
+                    "act": w["coord_id"],
+                },
+            )
+            await _insert_audit(
+                s,
+                entity_type="funding_award",
+                entity_id=award_id,
+                actor=w["coord_id"],
+                action="research.funding_award.created",
+                new=aw_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_funding_allocations "
+                    "(id, tenant_id, award_id, budget_head, description, fiscal_year, "
+                    "allocated_amount, utilized_amount, currency, status, "
+                    "created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :aid, 'equipment', 'Compute node', '2026-27', "
+                    "100000.00, 0.00, 'INR', 'active', :act, :act)"
+                ),
+                {"id": alloc_id, "ta": w["tenant_a"], "aid": award_id, "act": w["coord_id"]},
+            )
+            await _insert_audit(
+                s,
+                entity_type="funding_allocation",
+                entity_id=alloc_id,
+                actor=w["coord_id"],
+                action="research.funding_allocation.created",
+                new=al_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_milestones "
+                    "(id, tenant_id, project_id, title, planned_due_date, status, "
+                    "submission_state, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :pid, '021S Milestone', '2026-09-01', "
+                    "'pending', 'not_submitted', :act, :act)"
+                ),
+                {"id": mile_id, "ta": w["tenant_a"], "pid": proj_id, "act": w["coord_id"]},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.created",
+                new=m_v1,
+            )
+
+            await s.execute(
+                text(
+                    "INSERT INTO research_publications "
+                    "(id, tenant_id, output_code, project_id, department_id, title, "
+                    "output_type, publication_date, publication_year, doi, normalized_doi, "
+                    "venue_name, publisher, is_public_metadata, verification_status, "
+                    "created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, :code, :pid, :dept, :title, 'journal_article', "
+                    "'2026-08-01', 2026, '10.1000/021s.2026.1', '10.1000/021s.2026.1', "
+                    "'Systems Security', 'ACM', true, 'unverified', :fac, :fac)"
+                ),
+                {
+                    "id": pub_id,
+                    "ta": w["tenant_a"],
+                    "code": pub_v1["output_code"],
+                    "pid": proj_id,
+                    "dept": w["dept_cs"],
+                    "title": pub_v1["title"],
+                    "fac": w["fac_cs_id"],
+                },
+            )
+            await _insert_audit(
+                s,
+                entity_type="publication",
+                entity_id=pub_id,
+                actor=w["fac_cs_id"],
+                action="research.publication.created",
+                new=pub_v1,
+            )
+
+        # ------------------------------------------------------------------
+        # 5A. GUC tampering attempts as campusos_app cannot reset consumption
+        # ------------------------------------------------------------------
+        bogus_uuid = str(uuid.uuid4())
+        proj_upd_snap = {**proj_v1, "title": "GUC Tamper Attempt"}
+        with pytest.raises(DBAPIError) as e_guc:
+            async with app_db.tenant_session(ctx_a) as s:
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET title = 'GUC Tamper Attempt', "
+                        "updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+                first_eid = await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action="research.project.updated",
+                    prev=proj_v1,
+                    new=proj_upd_snap,
+                )
+                # Force deferred trigger to run & consume `first_eid` before tampering GUCs
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+                # Tamper all four legacy GUC variables via both SET LOCAL and set_config()
+                for guc in (
+                    "campusos.consumed_res_audit_ids",
+                    "campusos.consumed_res_proj_hist_ids",
+                    "campusos.consumed_res_prop_ver_ids",
+                    "campusos.consumed_res_prop_rev_ids",
+                ):
+                    await s.execute(text(f"SET LOCAL {guc} = ''"))
+                    await s.execute(
+                        text("SELECT set_config(:guc, :val, true)"),
+                        {"guc": guc, "val": bogus_uuid},
+                    )
+                    await s.execute(
+                        text("SELECT set_config(:guc, :val, true)"),
+                        {"guc": guc, "val": f"{bogus_uuid},{first_eid}"},
+                    )
+                    await s.execute(
+                        text("SELECT set_config(:guc, '', true)"),
+                        {"guc": guc},
+                    )
+                # Second identical mutation trying to reuse `first_eid`
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET title = 'GUC Tamper Attempt', "
+                        "updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+        _assert_pg_error(e_guc.value, "P0001", "RESEARCH_PROJECT_AUDIT_REQUIRED")
+
+        # Transaction rollback verified: title remains unchanged
+        async with app_db.tenant_session(ctx_a) as s:
+            title_now = (
+                await s.execute(
+                    text("SELECT title FROM research_projects WHERE id = :pid"),
+                    {"pid": proj_id},
+                )
+            ).scalar_one()
+            assert title_now == "Consumption Hardened Lab"
+
+        # ------------------------------------------------------------------
+        # 5B. Event reuse rejected across ALL 6 entity families + history/ver/review
+        # ------------------------------------------------------------------
+        # 1a. Project audit reuse (2 updates, 1 audit)
+        with pytest.raises(DBAPIError) as e_p_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_projects SET detailed_description = 'Phase X', "
+                            "updated_by_user_id = :act WHERE id = :pid"
+                        ),
+                        {"act": w["coord_id"], "pid": proj_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action="research.project.updated",
+                    prev=proj_v1,
+                    new={**proj_v1, "detailed_description": "Phase X"},
+                )
+        _assert_pg_error(e_p_reuse.value, "P0001", "RESEARCH_PROJECT_AUDIT_REQUIRED")
+
+        # 1b. Project status history reuse: transition draft->submitted->approved->active cleanly,
+        # then attempt active->suspended, suspended->active, active->suspended with ONLY ONE
+        # active->suspended history row (relying on prior consumption prevention).
+        proj_sub = {**proj_v1, "status": "submitted"}
+        proj_app = {**proj_sub, "status": "approved"}
+        proj_act = {**proj_app, "status": "active"}
+        async with app_db.tenant_session(ctx_a) as s:
+            for prev_st, next_st, p_snap, n_snap in (
+                ("draft", "submitted", proj_v1, proj_sub),
+                ("submitted", "approved", proj_sub, proj_app),
+                ("approved", "active", proj_app, proj_act),
+            ):
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET status = :nst, "
+                        "updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"nst": next_st, "act": w["coord_id"], "pid": proj_id},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_project_status_history "
+                        "(id, tenant_id, project_id, from_status, to_status, actor_user_id) "
+                        "VALUES (:hid, :ta, :pid, :pst, :nst, :act)"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "pid": proj_id,
+                        "pst": prev_st,
+                        "nst": next_st,
+                        "act": w["coord_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action=f"research.project.{next_st}",
+                    prev=p_snap,
+                    new=n_snap,
+                )
+
+        proj_susp = {**proj_act, "status": "suspended", "status_reason": "Audit check"}
+        proj_reac = {**proj_susp, "status": "active", "status_reason": "Resumed"}
+        with pytest.raises(DBAPIError) as e_hist_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                # 1st active -> suspended WITH history + audit
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET status = 'suspended', "
+                        "status_reason = 'Audit check', updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_project_status_history "
+                        "(id, tenant_id, project_id, from_status, to_status, "
+                        "actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :pid, 'active', 'suspended', :act, 'Audit check')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "pid": proj_id,
+                        "act": w["coord_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action="research.project.suspended",
+                    prev=proj_act,
+                    new=proj_susp,
+                    reason="Audit check",
+                )
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+                # suspended -> active WITH history + audit
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET status = 'active', "
+                        "status_reason = 'Resumed', updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_project_status_history "
+                        "(id, tenant_id, project_id, from_status, to_status, "
+                        "actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :pid, 'suspended', 'active', :act, 'Resumed')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "pid": proj_id,
+                        "act": w["coord_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action="research.project.active",
+                    prev=proj_susp,
+                    new=proj_reac,
+                    reason="Resumed",
+                )
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+                # 2nd active -> suspended WITH audit ONLY (trying to reuse 1st history row!)
+                await s.execute(
+                    text(
+                        "UPDATE research_projects SET status = 'suspended', "
+                        "status_reason = 'Audit check', updated_by_user_id = :act WHERE id = :pid"
+                    ),
+                    {"act": w["coord_id"], "pid": proj_id},
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="project",
+                    entity_id=proj_id,
+                    actor=w["coord_id"],
+                    action="research.project.suspended",
+                    prev=proj_reac,
+                    new=proj_susp,
+                    reason="Audit check",
+                )
+        _assert_pg_error(e_hist_reuse.value, "P0001", "RESEARCH_PROJECT_HISTORY_REQUIRED")
+
+        # 2. Team member audit reuse (2 updates, 1 audit)
+        with pytest.raises(DBAPIError) as e_tm_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_team_members SET notes = 'Reuse test', "
+                            "updated_by_user_id = :act WHERE id = :id"
+                        ),
+                        {"act": w["coord_id"], "id": tm_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="team_member",
+                    entity_id=tm_id,
+                    actor=w["coord_id"],
+                    action="research.team_member.updated",
+                    prev=tm_v1,
+                    new={**tm_v1, "notes": "Reuse test"},
+                )
+        _assert_pg_error(e_tm_reuse.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+
+        # 3a. Proposal audit reuse (2 draft updates, 1 audit)
+        with pytest.raises(DBAPIError) as e_pr_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_proposals SET research_area = 'AI Systems', "
+                            "updated_by_user_id = :sub WHERE id = :id"
+                        ),
+                        {"sub": w["fac_cs_id"], "id": prop_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_id,
+                    actor=w["fac_cs_id"],
+                    action="research.proposal.updated",
+                    prev=prop_v1,
+                    new={**prop_v1, "research_area": "AI Systems"},
+                )
+        _assert_pg_error(e_pr_reuse.value, "P0001", "RESEARCH_PROPOSAL_AUDIT_REQUIRED")
+
+        # 3b & 3c. Proposal version consumption & proposal review reuse
+        prop_sub = {**prop_v1, "status": "submitted"}
+        prop_ur = {
+            **prop_sub,
+            "status": "under_review",
+            "assigned_reviewer_user_id": str(w["coord_id"]),
+            "assigned_reviewer_membership_id": str(w["coord_mem"]),
+        }
+        prop_ur_hod = {
+            **prop_ur,
+            "assigned_reviewer_user_id": str(w["fac_peer_id"]),
+            "assigned_reviewer_membership_id": str(w["fac_peer_mem"]),
+        }
+
+        # Submit prop_id cleanly (consumes proposal_version, proposal_review, audit_event)
+        ver_1_id = uuid.uuid4()
+        rev_sub_id = uuid.uuid4()
+        async with app_db.tenant_session(ctx_a) as s:
+            await s.execute(
+                text(
+                    "UPDATE research_proposals SET status = 'submitted', "
+                    "submitted_at = now(), submission_date = CURRENT_DATE, "
+                    "updated_by_user_id = :sub WHERE id = :id"
+                ),
+                {"sub": w["fac_cs_id"], "id": prop_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO research_proposal_versions "
+                    "(id, tenant_id, proposal_id, version_number, title, abstract, "
+                    "research_area, estimated_budget, requested_funding_amount, currency, "
+                    "submitted_by_user_id, created_by_user_id) "
+                    "VALUES (:vid, :ta, :id, 1, :title, :abs, :area, 200000.00, "
+                    "150000.00, 'INR', :sub, :sub)"
+                ),
+                {
+                    "vid": ver_1_id,
+                    "ta": w["tenant_a"],
+                    "id": prop_id,
+                    "title": prop_v1["title"],
+                    "abs": prop_v1["abstract"],
+                    "area": prop_v1["research_area"],
+                    "sub": w["fac_cs_id"],
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO research_proposal_reviews "
+                    "(id, tenant_id, proposal_id, version_number, event_type, "
+                    "from_status, to_status, actor_user_id) "
+                    "VALUES (:rid, :ta, :id, 1, 'submitted', 'draft', 'submitted', :sub)"
+                ),
+                {"rid": rev_sub_id, "ta": w["tenant_a"], "id": prop_id, "sub": w["fac_cs_id"]},
+            )
+            await _insert_audit(
+                s,
+                entity_type="proposal",
+                entity_id=prop_id,
+                actor=w["fac_cs_id"],
+                action="research.proposal.submitted",
+                prev=prop_v1,
+                new=prop_sub,
+            )
+
+        # Verify via mig_db that proposal_version and proposal_review were claimed privately
+        async with mig_db.tenant_session(ctx_a) as ms:
+            claimed_kinds = {
+                row[0]: row[1]
+                for row in (
+                    await ms.execute(
+                        text(
+                            "SELECT event_kind, event_id "
+                            "FROM campusos_internal.research_consumed_events "
+                            "WHERE event_id IN (:vid, :rid)"
+                        ),
+                        {"vid": ver_1_id, "rid": rev_sub_id},
+                    )
+                ).all()
+            }
+            assert claimed_kinds.get("proposal_version") == ver_1_id
+            assert claimed_kinds.get("proposal_review") == rev_sub_id
+
+        # Move prop_id submitted -> under_review cleanly
+        async with app_db.tenant_session(ctx_a) as s:
+            await s.execute(
+                text(
+                    "UPDATE research_proposals SET status = 'under_review', "
+                    "assigned_reviewer_user_id = :rev, assigned_reviewer_membership_id = :rmem, "
+                    "updated_by_user_id = :rev WHERE id = :id"
+                ),
+                {"rev": w["coord_id"], "rmem": w["coord_mem"], "id": prop_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO research_proposal_reviews "
+                    "(id, tenant_id, proposal_id, version_number, event_type, "
+                    "from_status, to_status, reviewer_user_id, actor_user_id) "
+                    "VALUES (:rid, :ta, :id, 1, 'reviewer_assigned', 'submitted', "
+                    "'under_review', :rev, :rev)"
+                ),
+                {"rid": uuid.uuid4(), "ta": w["tenant_a"], "id": prop_id, "rev": w["coord_id"]},
+            )
+            await _insert_audit(
+                s,
+                entity_type="proposal",
+                entity_id=prop_id,
+                actor=w["coord_id"],
+                action="research.proposal.reviewer_assigned",
+                prev=prop_sub,
+                new=prop_ur,
+            )
+
+        # Proposal review reuse attack on same proposal + version_number:
+        # reassign coord -> hod (with review+audit), hod -> coord (with review+audit),
+        # then coord -> hod again (with audit ONLY, omitting 2nd review row)
+        with pytest.raises(DBAPIError) as e_rev_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                await s.execute(
+                    text(
+                        "UPDATE research_proposals SET assigned_reviewer_user_id = :hod, "
+                        "assigned_reviewer_membership_id = :hmem, updated_by_user_id = :act "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "hod": w["fac_peer_id"],
+                        "hmem": w["fac_peer_mem"],
+                        "act": w["coord_id"],
+                        "id": prop_id,
+                    },
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_proposal_reviews "
+                        "(id, tenant_id, proposal_id, version_number, event_type, "
+                        "from_status, to_status, reviewer_user_id, actor_user_id) "
+                        "VALUES (:rid, :ta, :id, 1, 'reviewer_assigned', 'under_review', "
+                        "'under_review', :hod, :act)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "id": prop_id,
+                        "hod": w["fac_peer_id"],
+                        "act": w["coord_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_id,
+                    actor=w["coord_id"],
+                    action="research.proposal.reviewer_assigned",
+                    prev=prop_ur,
+                    new=prop_ur_hod,
+                )
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+                await s.execute(
+                    text(
+                        "UPDATE research_proposals SET assigned_reviewer_user_id = :act, "
+                        "assigned_reviewer_membership_id = :amem, updated_by_user_id = :act "
+                        "WHERE id = :id"
+                    ),
+                    {"act": w["coord_id"], "amem": w["coord_mem"], "id": prop_id},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_proposal_reviews "
+                        "(id, tenant_id, proposal_id, version_number, event_type, "
+                        "from_status, to_status, reviewer_user_id, actor_user_id) "
+                        "VALUES (:rid, :ta, :id, 1, 'reviewer_assigned', 'under_review', "
+                        "'under_review', :act, :act)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "id": prop_id,
+                        "act": w["coord_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_id,
+                    actor=w["coord_id"],
+                    action="research.proposal.reviewer_assigned",
+                    prev=prop_ur_hod,
+                    new=prop_ur,
+                )
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+                # Reuse attempt: coord -> hod with audit ONLY
+                await s.execute(
+                    text(
+                        "UPDATE research_proposals SET assigned_reviewer_user_id = :hod, "
+                        "assigned_reviewer_membership_id = :hmem, updated_by_user_id = :act "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "hod": w["fac_peer_id"],
+                        "hmem": w["fac_peer_mem"],
+                        "act": w["coord_id"],
+                        "id": prop_id,
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_id,
+                    actor=w["coord_id"],
+                    action="research.proposal.reviewer_assigned",
+                    prev=prop_ur,
+                    new=prop_ur_hod,
+                )
+        _assert_pg_error(e_rev_reuse.value, "P0001", "RESEARCH_PROPOSAL_REVIEW_LOG_REQUIRED")
+
+        # Also verify missing proposal_version when another proposal submits in same tx
+        prop_2_id = uuid.uuid4()
+        prop_2_v1 = {
+            **prop_v1,
+            "proposal_code": "RPR-2026-021002",
+            "title": "Second Proposal Missing Version",
+        }
+        prop_2_sub = {**prop_2_v1, "status": "submitted"}
+        with pytest.raises(DBAPIError) as e_ver_miss:
+            async with app_db.tenant_session(ctx_a) as s:
+                await s.execute(
+                    text(
+                        "INSERT INTO research_proposals "
+                        "(id, tenant_id, proposal_code, project_id, department_id, "
+                        "submitted_by_user_id, submitted_by_membership_id, title, abstract, "
+                        "research_area, estimated_budget, requested_funding_amount, currency, "
+                        "version_number, status, created_by_user_id, updated_by_user_id) "
+                        "VALUES (:id, :ta, :code, :pid, :dept, :sub, :submem, :title, :abs, "
+                        ":area, 200000.00, 150000.00, 'INR', 1, 'draft', :sub, :sub)"
+                    ),
+                    {
+                        "id": prop_2_id,
+                        "ta": w["tenant_a"],
+                        "code": prop_2_v1["proposal_code"],
+                        "pid": proj_id,
+                        "dept": w["dept_cs"],
+                        "sub": w["fac_cs_id"],
+                        "submem": w["fac_cs_mem"],
+                        "title": prop_2_v1["title"],
+                        "abs": prop_2_v1["abstract"],
+                        "area": prop_2_v1["research_area"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_2_id,
+                    actor=w["fac_cs_id"],
+                    action="research.proposal.created",
+                    new=prop_2_v1,
+                )
+                await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+                await s.execute(
+                    text(
+                        "UPDATE research_proposals SET status = 'submitted', "
+                        "submitted_at = now(), submission_date = CURRENT_DATE, "
+                        "updated_by_user_id = :sub WHERE id = :id"
+                    ),
+                    {"sub": w["fac_cs_id"], "id": prop_2_id},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO research_proposal_reviews "
+                        "(id, tenant_id, proposal_id, version_number, event_type, "
+                        "from_status, to_status, actor_user_id) "
+                        "VALUES (:rid, :ta, :id, 1, 'submitted', 'draft', 'submitted', :sub)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": w["tenant_a"],
+                        "id": prop_2_id,
+                        "sub": w["fac_cs_id"],
+                    },
+                )
+                await _insert_audit(
+                    s,
+                    entity_type="proposal",
+                    entity_id=prop_2_id,
+                    actor=w["fac_cs_id"],
+                    action="research.proposal.submitted",
+                    prev=prop_2_v1,
+                    new=prop_2_sub,
+                )
+        _assert_pg_error(e_ver_miss.value, "P0001", "RESEARCH_PROPOSAL_VERSION_REQUIRED")
+
+        # 4. Funding award audit reuse
+        with pytest.raises(DBAPIError) as e_aw_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_funding_awards SET notes = 'Reuse aw', "
+                            "updated_by_user_id = :act WHERE id = :id"
+                        ),
+                        {"act": w["coord_id"], "id": award_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="funding_award",
+                    entity_id=award_id,
+                    actor=w["coord_id"],
+                    action="research.funding_award.updated",
+                    prev=aw_v1,
+                    new={**aw_v1, "notes": "Reuse aw"},
+                )
+        _assert_pg_error(e_aw_reuse.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+
+        # 5. Funding allocation audit reuse
+        with pytest.raises(DBAPIError) as e_al_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_funding_allocations SET utilized_amount = 1000.00, "
+                            "updated_by_user_id = :act WHERE id = :id"
+                        ),
+                        {"act": w["coord_id"], "id": alloc_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="funding_allocation",
+                    entity_id=alloc_id,
+                    actor=w["coord_id"],
+                    action="research.funding_allocation.updated",
+                    prev=al_v1,
+                    new={**al_v1, "utilized_amount": "1000.00"},
+                )
+        _assert_pg_error(e_al_reuse.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+
+        # 6. Milestone audit reuse
+        with pytest.raises(DBAPIError) as e_m_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_milestones SET description = 'Reuse m', "
+                            "updated_by_user_id = :act WHERE id = :id"
+                        ),
+                        {"act": w["coord_id"], "id": mile_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="milestone",
+                    entity_id=mile_id,
+                    actor=w["coord_id"],
+                    action="research.milestone.updated",
+                    prev=m_v1,
+                    new={**m_v1, "description": "Reuse m"},
+                )
+        _assert_pg_error(e_m_reuse.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+
+        # 7. Publication audit reuse
+        with pytest.raises(DBAPIError) as e_pub_reuse:
+            async with app_db.tenant_session(ctx_a) as s:
+                for _ in range(2):
+                    await s.execute(
+                        text(
+                            "UPDATE research_publications SET internal_notes = 'Reuse pub', "
+                            "updated_by_user_id = :act WHERE id = :id"
+                        ),
+                        {"act": w["coord_id"], "id": pub_id},
+                    )
+                await _insert_audit(
+                    s,
+                    entity_type="publication",
+                    entity_id=pub_id,
+                    actor=w["coord_id"],
+                    action="research.publication.updated",
+                    prev=pub_v1,
+                    new={**pub_v1, "internal_notes": "Reuse pub"},
+                )
+        _assert_pg_error(e_pub_reuse.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+
+        # ------------------------------------------------------------------
+        # 5C. Internal consumption schema/table/functions cannot be abused
+        # ------------------------------------------------------------------
+        for sql_stmt, exp_state, exp_code in (
+            (
+                "SELECT count(*) FROM campusos_internal.research_consumed_events",
+                "42501",
+                "permission denied",
+            ),
+            (
+                "INSERT INTO campusos_internal.research_consumed_events "
+                "(event_kind, event_id, tenant_id) "
+                f"VALUES ('audit_event', '{uuid.uuid4()}', '{w['tenant_a']}')",
+                "42501",
+                "permission denied",
+            ),
+            (
+                "DELETE FROM campusos_internal.research_consumed_events",
+                "42501",
+                "permission denied",
+            ),
+            (
+                "UPDATE campusos_internal.research_consumed_events SET event_kind = 'audit_event'",
+                "42501",
+                "permission denied",
+            ),
+            ("TRUNCATE campusos_internal.research_consumed_events", "42501", "permission denied"),
+            (
+                f"SELECT campusos_internal.claim_research_event("
+                f"'audit_event'::text, '{uuid.uuid4()}'::uuid, '{w['tenant_a']}'::uuid)",
+                "42501",
+                "permission denied",
+            ),
+        ):
+            with pytest.raises(DBAPIError) as e_priv:
+                async with app_db.tenant_session(ctx_a) as s:
+                    await s.execute(text(sql_stmt))
+            _assert_pg_error(e_priv.value, exp_state, exp_code)
+
+        # Trigger-returning functions & dropped GUC helpers via simple-query protocol
+        # (`asyncpg` prepare rejects pseudo-type `trigger` return before SQLSTATE check)
+        for raw_sql, exp_state, exp_code in (
+            (
+                "SELECT public.campusos_verify_research_project_audit_and_history()",
+                "42501",
+                "permission denied",
+            ),
+            (
+                "SELECT public.campusos_res_mark_consumed("
+                "'campusos.consumed_res_audit_ids'::text, gen_random_uuid())",
+                "42883",
+                "does not exist",
+            ),
+            (
+                "SELECT public.campusos_res_is_consumed("
+                "'campusos.consumed_res_audit_ids'::text, gen_random_uuid())",
+                "42883",
+                "does not exist",
+            ),
+        ):
+            async with app_db.tenant_session(ctx_a) as s:
+                raw_conn = await (await s.connection()).get_raw_connection()
+                with pytest.raises(Exception) as e_raw:
+                    await raw_conn.driver_connection.execute(raw_sql)
+                assert getattr(e_raw.value, "sqlstate", None) == exp_state
+                assert exp_code in str(e_raw.value)
+
+        # Under unscoped_session, FORCE RLS + NOBYPASSRLS hides rows even from owner
+        async with mig_db.unscoped_session() as s:
+            assert (
+                await s.execute(
+                    text("SELECT count(*) FROM campusos_internal.research_consumed_events")
+                )
+            ).scalar_one() == 0
+
+        # Under tenant_session, even UPDATE/DELETE by owner (campusos_migrator) hits append-only
+        with pytest.raises(DBAPIError) as e_mig_mut:
+            async with mig_db.tenant_session(ctx_a) as s:
+                await s.execute(text("DELETE FROM campusos_internal.research_consumed_events"))
+        _assert_pg_error(e_mig_mut.value, "P0001", "RESEARCH_CONSUMPTION_APPEND_ONLY")
+
+        # ------------------------------------------------------------------
+        # 5D. Multi-mutation tx, rollback, savepoints & concurrent cross-tx
+        # ------------------------------------------------------------------
+        # Two updates in one tx with TWO distinct audits succeed
+        m_v2 = {**m_v1, "description": "Distinct 1"}
+        m_v3 = {**m_v2, "description": "Distinct 2"}
+        async with app_db.tenant_session(ctx_a) as s:
+            await s.execute(
+                text(
+                    "UPDATE research_milestones SET description = 'Distinct 1', "
+                    "updated_by_user_id = :act WHERE id = :id"
+                ),
+                {"act": w["coord_id"], "id": mile_id},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v1,
+                new=m_v2,
+            )
+            await s.execute(
+                text(
+                    "UPDATE research_milestones SET description = 'Distinct 2', "
+                    "updated_by_user_id = :act WHERE id = :id"
+                ),
+                {"act": w["coord_id"], "id": mile_id},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v2,
+                new=m_v3,
+            )
+
+        # Savepoint rollback releases claimed consumption + allows clean retry in same tx
+        m_v4 = {**m_v3, "description": "After Savepoint Retry"}
+        async with app_db.tenant_session(ctx_a) as s:
+            sp = await s.begin_nested()
+            await s.execute(
+                text(
+                    "UPDATE research_milestones SET description = 'After Savepoint Retry', "
+                    "updated_by_user_id = :act WHERE id = :id"
+                ),
+                {"act": w["coord_id"], "id": mile_id},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v3,
+                new=m_v4,
+            )
+            # Trigger fires and inserts into research_consumed_events inside savepoint
+            await s.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            # Rollback savepoint: both mutation, audit, AND consumption claim roll back cleanly
+            await sp.rollback()
+
+            # Retry with fresh mutation + audit in the same outer transaction commits cleanly
+            await s.execute(
+                text(
+                    "UPDATE research_milestones SET description = 'After Savepoint Retry', "
+                    "updated_by_user_id = :act WHERE id = :id"
+                ),
+                {"act": w["coord_id"], "id": mile_id},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v3,
+                new=m_v4,
+            )
+
+        # Two separate transactions using distinct events succeed
+        m_v5 = {**m_v4, "description": "Separate Tx Next"}
+        async with app_db.tenant_session(ctx_a) as s:
+            await s.execute(
+                text(
+                    "UPDATE research_milestones SET description = 'Separate Tx Next', "
+                    "updated_by_user_id = :act WHERE id = :id"
+                ),
+                {"act": w["coord_id"], "id": mile_id},
+            )
+            await _insert_audit(
+                s,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v4,
+                new=m_v5,
+            )
+
+        # Concurrent transactions: Tx2 inserts audit row and holds open; Tx1 commits a
+        # separate mutation and cannot see or reuse Tx2's uncommitted event (`created_txid`)
+        async with app_db.tenant_session(ctx_a) as s1, app_db.tenant_session(ctx_a) as s2:
+            await _insert_audit(
+                s2,
+                entity_type="milestone",
+                entity_id=mile_id,
+                actor=w["coord_id"],
+                action="research.milestone.updated",
+                prev=m_v5,
+                new={**m_v5, "description": "Concurrent Tamper"},
+            )
+            with pytest.raises(DBAPIError) as e_conc:
+                await s1.execute(
+                    text(
+                        "UPDATE research_milestones SET description = 'Concurrent Tamper', "
+                        "updated_by_user_id = :act WHERE id = :id"
+                    ),
+                    {"act": w["coord_id"], "id": mile_id},
+                )
+                await s1.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            _assert_pg_error(e_conc.value, "P0001", "RESEARCH_AUDIT_REQUIRED")
+            await s2.rollback()
