@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import CampusOSError
@@ -13,9 +13,13 @@ from app.core.tenancy import TenantContext
 from app.database.session import DatabaseManager
 from app.modules.academics.models import Program
 from app.modules.access.dependencies import record_authz_denial
-from app.modules.admissions.models import AdmissionCycle, Application
+from app.modules.admissions.models import AdmissionCycle, AdmissionCycleProgram, Application
 from app.modules.attendance.models import AttendanceRecord, AttendanceSession
-from app.modules.comms_workflows.helpers import has_cwf_permission, resolve_cwf_scope
+from app.modules.comms_workflows.helpers import (
+    actor_department_ids,
+    has_cwf_permission,
+    resolve_cwf_scope,
+)
 from app.modules.comms_workflows.models import (
     CommsAnnouncement,
     CommsAnnouncementRead,
@@ -30,7 +34,7 @@ from app.modules.comms_workflows.schemas import (
 )
 from app.modules.examinations.models import Examination, ExaminationResult
 from app.modules.facilities.models import FacilityMaintenanceRequest, FacilityRoom
-from app.modules.finance.models import FeeInvoice, FeePayment
+from app.modules.finance.models import FeeInvoice, FeePayment, FeePaymentAllocation
 from app.modules.hr.models import Employee, FacultyProfile
 from app.modules.placement.models import (
     PlacementApplication,
@@ -149,16 +153,27 @@ class AnalyticsService:
     def __init__(self, db_manager: DatabaseManager) -> None:
         self._db_manager = db_manager
 
-    def _has_domain_report_perm(
-        self, identity: UserIdentity, perm: str, dept_ids: tuple[UUID, ...]
-    ) -> bool:
+    def _authorized_depts_for_domain_perm(
+        self, identity: UserIdentity, perm: str, requested_depts: tuple[UUID, ...]
+    ) -> tuple[bool, tuple[UUID, ...]]:
+        """
+        Resolve SQL-enforceable department scope for a specific domain report permission.
+
+        Returns `(allowed, filter_dept_ids)`:
+        - If the actor holds `perm` at INSTITUTION scope, returns `(True, requested_depts)`.
+        - Otherwise, intersects `requested_depts` (if any) with the actor's DEPARTMENT bindings
+          for `perm` so no unauthorized department is ever queried or aggregated.
+        """
         if has_cwf_permission(identity, perm, None, allow_institution=True):
-            return True
-        if dept_ids:
-            return any(
-                has_cwf_permission(identity, perm, did, allow_institution=False) for did in dept_ids
-            )
-        return False
+            return (True, requested_depts)
+
+        _, _, perm_depts = resolve_cwf_scope(identity, perm)
+        if not perm_depts:
+            return (False, ())
+        if requested_depts:
+            scoped = tuple(sorted((set(requested_depts) & set(perm_depts)), key=str))
+            return (bool(scoped), scoped)
+        return (True, tuple(sorted(perm_depts, key=str)))
 
     async def get_dashboard(
         self,
@@ -176,14 +191,14 @@ class AnalyticsService:
         has_self = "analytics.self.view" in identity.permissions
 
         if has_inst and inst_wide:
-            scope_mode = "institution"
             filter_depts: tuple[UUID, ...] = (
                 (requested_department_id,) if requested_department_id else ()
             )
+            scope_mode = "department" if filter_depts else "institution"
         elif has_dept and (dept_inst or dept_ids):
             if dept_inst:
-                scope_mode = "department" if requested_department_id else "institution"
                 filter_depts = (requested_department_id,) if requested_department_id else ()
+                scope_mode = "department" if filter_depts else "institution"
             else:
                 if requested_department_id and requested_department_id not in dept_ids:
                     await record_authz_denial(
@@ -389,14 +404,17 @@ class AnalyticsService:
         dept_ids: tuple[UUID, ...],
         since_dt: datetime,
     ) -> list[AnalyticsCategorySection]:
+        _ = scope_mode
         sections: list[AnalyticsCategorySection] = []
-        eff_scope = "department" if dept_ids else "institution"
 
         # 1. Admissions Pipeline
-        if not (
-            self._has_domain_report_perm(identity, "admissions.application.view", dept_ids)
-            or self._has_domain_report_perm(identity, "admissions.cycle.view", dept_ids)
-        ):
+        adm_app_ok, adm_app_depts = self._authorized_depts_for_domain_perm(
+            identity, "admissions.application.view", dept_ids
+        )
+        adm_cyc_ok, adm_cyc_depts = self._authorized_depts_for_domain_perm(
+            identity, "admissions.cycle.view", dept_ids
+        )
+        if not (adm_app_ok or adm_cyc_ok):
             sections.append(
                 AnalyticsCategorySection(
                     category="admissions",
@@ -407,6 +425,17 @@ class AnalyticsService:
                 )
             )
         else:
+            eff_adm_depts = (
+                adm_app_depts
+                if adm_app_ok and adm_app_depts
+                else adm_cyc_depts
+                if adm_cyc_ok and adm_cyc_depts
+                else ()
+            )
+            if not eff_adm_depts and dept_ids:
+                eff_adm_depts = dept_ids
+            adm_scope = "department" if eff_adm_depts else "institution"
+
             adm_q = (
                 select(
                     func.count(Application.id),
@@ -432,25 +461,39 @@ class AnalyticsService:
                 )
                 .where(Application.tenant_id == tenant_id, Application.created_at >= since_dt)
             )
-            if dept_ids:
-                adm_q = adm_q.where(Program.department_id.in_(dept_ids))
-            adm_row = (await db.execute(adm_q)).one()
-            open_cycles = int(
-                (
-                    await db.execute(
-                        select(func.count(AdmissionCycle.id)).where(
-                            AdmissionCycle.tenant_id == tenant_id,
-                            AdmissionCycle.status == "open",
+            cycles_q = select(func.count(func.distinct(AdmissionCycle.id))).where(
+                AdmissionCycle.tenant_id == tenant_id,
+                AdmissionCycle.status == "open",
+            )
+            if eff_adm_depts:
+                adm_q = adm_q.where(Program.department_id.in_(eff_adm_depts))
+                cycles_q = cycles_q.where(
+                    exists(
+                        select(1)
+                        .select_from(AdmissionCycleProgram)
+                        .join(
+                            Program,
+                            and_(
+                                Program.tenant_id == AdmissionCycleProgram.tenant_id,
+                                Program.id == AdmissionCycleProgram.program_id,
+                            ),
+                        )
+                        .where(
+                            AdmissionCycleProgram.tenant_id == AdmissionCycle.tenant_id,
+                            AdmissionCycleProgram.cycle_id == AdmissionCycle.id,
+                            AdmissionCycleProgram.is_active.is_(True),
+                            Program.department_id.in_(eff_adm_depts),
                         )
                     )
-                ).scalar_one()
-            )
+                )
+            adm_row = (await db.execute(adm_q)).one()
+            open_cycles = int((await db.execute(cycles_q)).scalar_one())
             sections.append(
                 AnalyticsCategorySection(
                     category="admissions",
                     title="Admissions Pipeline",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope=adm_scope,  # type: ignore[arg-type]
                     metrics={
                         "open_cycles": open_cycles,
                         "total_applications": int(adm_row[0] or 0),
@@ -463,7 +506,10 @@ class AnalyticsService:
             )
 
         # 2. Student Enrollment & Progression
-        if not self._has_domain_report_perm(identity, "sis.student.view", dept_ids):
+        sis_ok, sis_depts = self._authorized_depts_for_domain_perm(
+            identity, "sis.student.view", dept_ids
+        )
+        if not sis_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="sis",
@@ -490,15 +536,15 @@ class AnalyticsService:
                 )
                 .where(Student.tenant_id == tenant_id)
             )
-            if dept_ids:
-                sis_q = sis_q.where(StudentAcademicAssociation.department_id.in_(dept_ids))
+            if sis_depts:
+                sis_q = sis_q.where(StudentAcademicAssociation.department_id.in_(sis_depts))
             sis_row = (await db.execute(sis_q)).one()
             sections.append(
                 AnalyticsCategorySection(
                     category="sis",
                     title="Student Enrollment & Progression",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if sis_depts else "institution",
                     metrics={
                         "enrolled_students": int(sis_row[0] or 0),
                         "active_students": int(sis_row[1] or 0),
@@ -508,7 +554,10 @@ class AnalyticsService:
             )
 
         # 3. Attendance Summaries
-        if not self._has_domain_report_perm(identity, "attendance.report.view", dept_ids):
+        att_ok, att_depts = self._authorized_depts_for_domain_perm(
+            identity, "attendance.report.view", dept_ids
+        )
+        if not att_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="attendance",
@@ -545,9 +594,9 @@ class AnalyticsService:
                 AttendanceSession.tenant_id == tenant_id,
                 AttendanceSession.created_at >= since_dt,
             )
-            if dept_ids:
-                att_q = att_q.where(AttendanceSession.department_id.in_(dept_ids))
-                sess_q = sess_q.where(AttendanceSession.department_id.in_(dept_ids))
+            if att_depts:
+                att_q = att_q.where(AttendanceSession.department_id.in_(att_depts))
+                sess_q = sess_q.where(AttendanceSession.department_id.in_(att_depts))
             att_row = (await db.execute(att_q)).one()
             sess_cnt = int((await db.execute(sess_q)).scalar_one())
             total_rec = int(att_row[0] or 0)
@@ -557,7 +606,7 @@ class AnalyticsService:
                     category="attendance",
                     title="Attendance Summaries",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if att_depts else "institution",
                     metrics={
                         "sessions_in_window": sess_cnt,
                         "marked_records": total_rec,
@@ -569,7 +618,10 @@ class AnalyticsService:
             )
 
         # 4. Examination & Results Summaries
-        if not self._has_domain_report_perm(identity, "exams.reports.view", dept_ids):
+        exam_ok, exam_depts = self._authorized_depts_for_domain_perm(
+            identity, "exams.reports.view", dept_ids
+        )
+        if not exam_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="examinations",
@@ -600,8 +652,8 @@ class AnalyticsService:
                     ExaminationResult.created_at >= since_dt,
                 )
             )
-            if dept_ids:
-                exam_q = exam_q.where(Examination.department_id.in_(dept_ids))
+            if exam_depts:
+                exam_q = exam_q.where(Examination.department_id.in_(exam_depts))
             ex_row = (await db.execute(exam_q)).one()
             pub_res = int(ex_row[0] or 0)
             pass_res = int(ex_row[1] or 0)
@@ -610,7 +662,7 @@ class AnalyticsService:
                     category="examinations",
                     title="Examination & Results",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if exam_depts else "institution",
                     metrics={
                         "published_results": pub_res,
                         "passed_results": pass_res,
@@ -622,7 +674,10 @@ class AnalyticsService:
             )
 
         # 5. Finance & Fees (strictly protected by finance.report.view!)
-        if self._has_domain_report_perm(identity, "finance.report.view", dept_ids):
+        fin_ok, fin_depts = self._authorized_depts_for_domain_perm(
+            identity, "finance.report.view", dept_ids
+        )
+        if fin_ok:
             inv_q = (
                 select(
                     func.count(FeeInvoice.id),
@@ -642,31 +697,131 @@ class AnalyticsService:
                     FeeInvoice.created_at >= since_dt,
                 )
             )
-            pay_q = select(
-                func.count(FeePayment.id),
-                func.coalesce(func.sum(FeePayment.amount), 0),
-            ).where(
-                FeePayment.tenant_id == tenant_id,
-                FeePayment.status == "verified",
-                FeePayment.created_at >= since_dt,
-            )
-            if dept_ids:
-                inv_q = inv_q.where(Program.department_id.in_(dept_ids))
-            inv_row = (await db.execute(inv_q)).one()
-            pay_row = (await db.execute(pay_q)).one()
+            if fin_depts:
+                inv_q = inv_q.where(Program.department_id.in_(fin_depts))
+                alloc_match = exists(
+                    select(1)
+                    .select_from(FeePaymentAllocation)
+                    .join(
+                        FeeInvoice,
+                        and_(
+                            FeeInvoice.tenant_id == FeePaymentAllocation.tenant_id,
+                            FeeInvoice.id == FeePaymentAllocation.invoice_id,
+                        ),
+                    )
+                    .join(
+                        Program,
+                        and_(
+                            Program.tenant_id == FeeInvoice.tenant_id,
+                            Program.id == FeeInvoice.program_id,
+                        ),
+                    )
+                    .where(
+                        FeePaymentAllocation.tenant_id == FeePayment.tenant_id,
+                        FeePaymentAllocation.payment_id == FeePayment.id,
+                        FeePaymentAllocation.status == "active",
+                        Program.department_id.in_(fin_depts),
+                    )
+                )
+                any_alloc = exists(
+                    select(1).where(
+                        FeePaymentAllocation.tenant_id == FeePayment.tenant_id,
+                        FeePaymentAllocation.payment_id == FeePayment.id,
+                        FeePaymentAllocation.status == "active",
+                    )
+                )
+                target_match = exists(
+                    select(1)
+                    .select_from(FeeInvoice)
+                    .join(
+                        Program,
+                        and_(
+                            Program.tenant_id == FeeInvoice.tenant_id,
+                            Program.id == FeeInvoice.program_id,
+                        ),
+                    )
+                    .where(
+                        FeeInvoice.tenant_id == FeePayment.tenant_id,
+                        FeeInvoice.id == FeePayment.target_invoice_id,
+                        Program.department_id.in_(fin_depts),
+                    )
+                )
+                pay_count_q = select(func.count(func.distinct(FeePayment.id))).where(
+                    FeePayment.tenant_id == tenant_id,
+                    FeePayment.status == "verified",
+                    FeePayment.created_at >= since_dt,
+                    or_(alloc_match, and_(~any_alloc, target_match)),
+                )
+                alloc_sum_q = (
+                    select(func.coalesce(func.sum(FeePaymentAllocation.amount), 0))
+                    .select_from(FeePaymentAllocation)
+                    .join(
+                        FeePayment,
+                        and_(
+                            FeePayment.tenant_id == FeePaymentAllocation.tenant_id,
+                            FeePayment.id == FeePaymentAllocation.payment_id,
+                        ),
+                    )
+                    .join(
+                        FeeInvoice,
+                        and_(
+                            FeeInvoice.tenant_id == FeePaymentAllocation.tenant_id,
+                            FeeInvoice.id == FeePaymentAllocation.invoice_id,
+                        ),
+                    )
+                    .join(
+                        Program,
+                        and_(
+                            Program.tenant_id == FeeInvoice.tenant_id,
+                            Program.id == FeeInvoice.program_id,
+                        ),
+                    )
+                    .where(
+                        FeePaymentAllocation.tenant_id == tenant_id,
+                        FeePaymentAllocation.status == "active",
+                        FeePayment.status == "verified",
+                        FeePayment.created_at >= since_dt,
+                        Program.department_id.in_(fin_depts),
+                    )
+                )
+                inv_row = (await db.execute(inv_q)).one()
+                verified_cnt = int((await db.execute(pay_count_q)).scalar_one())
+                alloc_collected = float((await db.execute(alloc_sum_q)).scalar_one() or 0)
+                fin_metrics: dict[str, int | float | str | None] = {
+                    "active_invoices": int(inv_row[0] or 0),
+                    "billed_total": float(inv_row[1] or 0),
+                    "outstanding_total": float(inv_row[2] or 0),
+                    "verified_payments": verified_cnt,
+                    "allocated_collected_total": alloc_collected,
+                    # Whole-payment total omitted (None) under department scope because
+                    # unallocated advance payments cannot be attributed to one department.
+                    "collected_total": None,
+                }
+            else:
+                pay_q = select(
+                    func.count(FeePayment.id),
+                    func.coalesce(func.sum(FeePayment.amount), 0),
+                ).where(
+                    FeePayment.tenant_id == tenant_id,
+                    FeePayment.status == "verified",
+                    FeePayment.created_at >= since_dt,
+                )
+                inv_row = (await db.execute(inv_q)).one()
+                pay_row = (await db.execute(pay_q)).one()
+                fin_metrics = {
+                    "active_invoices": int(inv_row[0] or 0),
+                    "billed_total": float(inv_row[1] or 0),
+                    "outstanding_total": float(inv_row[2] or 0),
+                    "verified_payments": int(pay_row[0] or 0),
+                    "collected_total": float(pay_row[1] or 0),
+                }
             sections.append(
                 AnalyticsCategorySection(
                     category="finance",
                     title="Fee Collection & Balances",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
-                    metrics={
-                        "active_invoices": int(inv_row[0] or 0),
-                        "billed_total": float(inv_row[1] or 0),
-                        "outstanding_total": float(inv_row[2] or 0),
-                        "verified_payments": int(pay_row[0] or 0),
-                        "collected_total": float(pay_row[1] or 0) if not dept_ids else None,
-                    },
+                    scope="department" if fin_depts else "institution",
+                    metrics=fin_metrics,
                 )
             )
         else:
@@ -681,7 +836,10 @@ class AnalyticsService:
             )
 
         # 6. Faculty & HR (strictly protected by hr.report.view!)
-        if self._has_domain_report_perm(identity, "hr.report.view", dept_ids):
+        hr_ok, hr_depts = self._authorized_depts_for_domain_perm(
+            identity, "hr.report.view", dept_ids
+        )
+        if hr_ok:
             emp_q = select(func.count(Employee.id)).where(
                 Employee.tenant_id == tenant_id,
                 Employee.employment_status == "active",
@@ -690,15 +848,15 @@ class AnalyticsService:
                 FacultyProfile.tenant_id == tenant_id,
                 FacultyProfile.is_eligible_for_teaching.is_(True),
             )
-            if dept_ids:
-                emp_q = emp_q.where(Employee.department_id.in_(dept_ids))
-                fac_q = fac_q.where(FacultyProfile.department_id.in_(dept_ids))
+            if hr_depts:
+                emp_q = emp_q.where(Employee.department_id.in_(hr_depts))
+                fac_q = fac_q.where(FacultyProfile.department_id.in_(hr_depts))
             sections.append(
                 AnalyticsCategorySection(
                     category="hr",
                     title="Faculty & HR Summaries",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if hr_depts else "institution",
                     metrics={
                         "active_employees": int((await db.execute(emp_q)).scalar_one()),
                         "teaching_eligible_faculty": int((await db.execute(fac_q)).scalar_one()),
@@ -717,7 +875,10 @@ class AnalyticsService:
             )
 
         # 7. Facilities & Maintenance
-        if not self._has_domain_report_perm(identity, "facilities.report.view", dept_ids):
+        fac_ok, fac_depts = self._authorized_depts_for_domain_perm(
+            identity, "facilities.report.view", dept_ids
+        )
+        if not fac_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="facilities",
@@ -762,9 +923,9 @@ class AnalyticsService:
                     ),
                 )
             )
-            if dept_ids:
-                room_q = room_q.where(FacilityRoom.department_id.in_(dept_ids))
-                mnt_q = mnt_q.where(FacilityRoom.department_id.in_(dept_ids))
+            if fac_depts:
+                room_q = room_q.where(FacilityRoom.department_id.in_(fac_depts))
+                mnt_q = mnt_q.where(FacilityRoom.department_id.in_(fac_depts))
             r_row = (await db.execute(room_q)).one()
             m_row = (await db.execute(mnt_q)).one()
             sections.append(
@@ -772,7 +933,7 @@ class AnalyticsService:
                     category="facilities",
                     title="Facility Maintenance & Rooms",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if fac_depts else "institution",
                     metrics={
                         "total_rooms": int(r_row[0] or 0),
                         "operational_rooms": int(r_row[1] or 0),
@@ -783,7 +944,10 @@ class AnalyticsService:
             )
 
         # 8. Placement Outcomes
-        if not self._has_domain_report_perm(identity, "placement.report.view", dept_ids):
+        plc_ok, plc_depts = self._authorized_depts_for_domain_perm(
+            identity, "placement.report.view", dept_ids
+        )
+        if not plc_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="placement",
@@ -806,21 +970,18 @@ class AnalyticsService:
                 PlacementOutcome.tenant_id == tenant_id,
                 PlacementOutcome.verification_status == "verified_placed",
             )
-            if dept_ids:
-                opp_q = opp_q.where(
-                    or_(
-                        PlacementOpportunity.department_id.is_(None),
-                        PlacementOpportunity.department_id.in_(dept_ids),
-                    )
-                )
-                papp_q = papp_q.where(PlacementApplication.department_id.in_(dept_ids))
-                pout_q = pout_q.where(PlacementOutcome.department_id.in_(dept_ids))
+            if plc_depts:
+                # Strictly department-owned opportunities only; campus-wide opportunities
+                # (department_id IS NULL) are excluded to avoid institution-wide aggregation.
+                opp_q = opp_q.where(PlacementOpportunity.department_id.in_(plc_depts))
+                papp_q = papp_q.where(PlacementApplication.department_id.in_(plc_depts))
+                pout_q = pout_q.where(PlacementOutcome.department_id.in_(plc_depts))
             sections.append(
                 AnalyticsCategorySection(
                     category="placement",
                     title="Placement Outcomes",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if plc_depts else "institution",
                     metrics={
                         "open_opportunities": int((await db.execute(opp_q)).scalar_one()),
                         "applications_in_window": int((await db.execute(papp_q)).scalar_one()),
@@ -830,7 +991,10 @@ class AnalyticsService:
             )
 
         # 9. Student Services
-        if not self._has_domain_report_perm(identity, "student_service.report.view", dept_ids):
+        ss_ok, ss_depts = self._authorized_depts_for_domain_perm(
+            identity, "student_service.report.view", dept_ids
+        )
+        if not ss_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="student_services",
@@ -867,15 +1031,15 @@ class AnalyticsService:
                 StudentServiceRequest.tenant_id == tenant_id,
                 StudentServiceRequest.created_at >= since_dt,
             )
-            if dept_ids:
-                ss_q = ss_q.where(StudentServiceRequest.department_id.in_(dept_ids))
+            if ss_depts:
+                ss_q = ss_q.where(StudentServiceRequest.department_id.in_(ss_depts))
             ss_row = (await db.execute(ss_q)).one()
             sections.append(
                 AnalyticsCategorySection(
                     category="student_services",
                     title="Student Service Requests",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if ss_depts else "institution",
                     metrics={
                         "requests_in_window": int(ss_row[0] or 0),
                         "open_requests": int(ss_row[1] or 0),
@@ -885,7 +1049,10 @@ class AnalyticsService:
             )
 
         # 10. Research & Institutional Development
-        if not self._has_domain_report_perm(identity, "research.report.view", dept_ids):
+        res_ok, res_depts = self._authorized_depts_for_domain_perm(
+            identity, "research.report.view", dept_ids
+        )
+        if not res_ok:
             sections.append(
                 AnalyticsCategorySection(
                     category="research",
@@ -913,17 +1080,17 @@ class AnalyticsService:
                 ResearchPublication.tenant_id == tenant_id,
                 ResearchPublication.verification_status == "verified",
             )
-            if dept_ids:
-                rp_q = rp_q.where(ResearchProject.department_id.in_(dept_ids))
-                ra_q = ra_q.where(ResearchFundingAward.department_id.in_(dept_ids))
-                rpub_q = rpub_q.where(ResearchPublication.department_id.in_(dept_ids))
+            if res_depts:
+                rp_q = rp_q.where(ResearchProject.department_id.in_(res_depts))
+                ra_q = ra_q.where(ResearchFundingAward.department_id.in_(res_depts))
+                rpub_q = rpub_q.where(ResearchPublication.department_id.in_(res_depts))
             rp_row = (await db.execute(rp_q)).one()
             sections.append(
                 AnalyticsCategorySection(
                     category="research",
                     title="Research Projects & Funding",
                     available=True,
-                    scope=eff_scope,  # type: ignore[arg-type]
+                    scope="department" if res_depts else "institution",
                     metrics={
                         "total_projects": int(rp_row[0] or 0),
                         "active_projects": int(rp_row[1] or 0),
@@ -934,6 +1101,11 @@ class AnalyticsService:
             )
 
         # 11. Announcement Engagement
+        ann_depts = dept_ids if dept_ids else ()
+        if not ann_depts and not has_cwf_permission(
+            identity, "analytics.institution.view", None, allow_institution=True
+        ):
+            ann_depts = actor_department_ids(identity)
         ann_q = select(func.count(CommsAnnouncement.id)).where(
             CommsAnnouncement.tenant_id == tenant_id,
             CommsAnnouncement.status == "published",
@@ -957,26 +1129,33 @@ class AnalyticsService:
             )
             .where(CommsAnnouncementRead.tenant_id == tenant_id)
         )
-        if dept_ids:
-            ann_q = ann_q.where(
-                or_(
-                    CommsAnnouncement.audience_scope == "institution",
-                    CommsAnnouncement.department_id.in_(dept_ids),
-                )
+        if ann_depts:
+            # Exclude institution-wide notices so department metrics never report
+            # institution-wide reads or notices under a 'department' scope label.
+            dept_ann_filter = or_(
+                CommsAnnouncement.department_id.in_(ann_depts),
+                and_(
+                    CommsAnnouncement.audience_scope == "program",
+                    exists(
+                        select(1)
+                        .select_from(Program)
+                        .where(
+                            Program.tenant_id == CommsAnnouncement.tenant_id,
+                            Program.id == CommsAnnouncement.program_id,
+                            Program.department_id.in_(ann_depts),
+                        )
+                    ),
+                ),
             )
-            ack_q = ack_q.where(
-                or_(
-                    CommsAnnouncement.audience_scope == "institution",
-                    CommsAnnouncement.department_id.in_(dept_ids),
-                )
-            )
+            ann_q = ann_q.where(dept_ann_filter)
+            ack_q = ack_q.where(dept_ann_filter)
         ack_row = (await db.execute(ack_q)).one()
         sections.append(
             AnalyticsCategorySection(
                 category="announcements",
                 title="Announcement Engagement",
                 available=True,
-                scope=eff_scope,  # type: ignore[arg-type]
+                scope="department" if ann_depts else "institution",
                 metrics={
                     "published_count": int((await db.execute(ann_q)).scalar_one()),
                     "total_reads": int(ack_row[0] or 0),
@@ -986,6 +1165,11 @@ class AnalyticsService:
         )
 
         # 12. Workflow Backlog & Turnaround
+        wf_depts = dept_ids if dept_ids else ()
+        if not wf_depts and not has_cwf_permission(
+            identity, "analytics.institution.view", None, allow_institution=True
+        ):
+            wf_depts = actor_department_ids(identity)
         wf_pending_q = (
             select(func.count(WorkflowTask.id))
             .join(
@@ -1027,17 +1211,17 @@ class AnalyticsService:
             WorkflowInstance.completed_at.is_not(None),
             WorkflowInstance.created_at >= since_dt,
         )
-        if dept_ids:
-            wf_pending_q = wf_pending_q.where(WorkflowInstance.department_id.in_(dept_ids))
-            wf_esc_q = wf_esc_q.where(WorkflowInstance.department_id.in_(dept_ids))
-            wf_turn_q = wf_turn_q.where(WorkflowInstance.department_id.in_(dept_ids))
+        if wf_depts:
+            wf_pending_q = wf_pending_q.where(WorkflowInstance.department_id.in_(wf_depts))
+            wf_esc_q = wf_esc_q.where(WorkflowInstance.department_id.in_(wf_depts))
+            wf_turn_q = wf_turn_q.where(WorkflowInstance.department_id.in_(wf_depts))
         avg_hrs = (await db.execute(wf_turn_q)).scalar_one()
         sections.append(
             AnalyticsCategorySection(
                 category="workflows",
                 title="Workflow Backlog & Turnaround",
                 available=True,
-                scope=eff_scope,  # type: ignore[arg-type]
+                scope="department" if wf_depts else "institution",
                 metrics={
                     "pending_tasks": int((await db.execute(wf_pending_q)).scalar_one()),
                     "escalated_tasks": int((await db.execute(wf_esc_q)).scalar_one()),

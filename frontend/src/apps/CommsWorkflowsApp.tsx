@@ -31,6 +31,7 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   publishAnnouncement,
+  reconcileWorkflowDomainAction,
   resubmitWorkflowInstance,
   submitAnnouncement,
   updateNotificationPreferences,
@@ -409,6 +410,11 @@ export function CommsWorkflowsApp() {
             await runAction(async () => {
               await cancelWorkflowInstance(id, reason);
             }, "Workflow instance cancelled.");
+          }}
+          onReconcileDomainAction={async (id, action) => {
+            await runAction(async () => {
+              await reconcileWorkflowDomainAction(id, { action });
+            }, `Workflow domain action '${action}' reconciled.`);
           }}
         />
       )}

@@ -1,6 +1,7 @@
 """Live PostgreSQL & API security suite for CAMPUSOS-022 (Communication, Workflows & Analytics)."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -403,6 +404,8 @@ async def _seed_world(mig_db: DatabaseManager, app_db: DatabaseManager) -> dict[
         "dept_b": dept_b,
         "prog_cs": prog_cs,
         "prog_me": prog_me,
+        "cyc_id": cyc_id,
+        "ay_id": ay_id,
         "stu_cs_id": stu_cs_id,
         "stu_me_id": stu_me_id,
         "admin": admin_id,
@@ -419,7 +422,11 @@ async def _seed_world(mig_db: DatabaseManager, app_db: DatabaseManager) -> dict[
         "mem_admin": mem_ids["admin"],
         "mem_reg": mem_ids["reg"],
         "mem_hod_cs": mem_ids["hod_cs"],
+        "mem_hod_me": mem_ids["hod_me"],
+        "mem_fin": mem_ids["fin"],
+        "mem_res": mem_ids["res"],
         "mem_stu_cs": mem_ids["stu_cs"],
+        "mem_stu_me": mem_ids["stu_me"],
     }
 
 
@@ -513,6 +520,48 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
         step_id = uuid.uuid4()
         inst_id = uuid.uuid4()
         task_id = uuid.uuid4()
+        entity_req_id = uuid.uuid4()
+        inst_snap = json.dumps(
+            {
+                "instance_code": "WFI-2026-999001",
+                "definition_id": str(def_id),
+                "definition_version": 1,
+                "target_domain": "general",
+                "entity_type": "institutional_request",
+                "entity_id": str(entity_req_id),
+                "department_id": None,
+                "title": "Test Req",
+                "status": "in_progress",
+                "current_step_order": 1,
+                "requester_user_id": str(world["admin"]),
+                "completed_at_set": False,
+                "cancelled_reason": None,
+                "status_reason": None,
+                "domain_action_status": "not_required",
+                "domain_action_type": None,
+                "domain_action_idempotency_key": None,
+                "domain_action_attempt_count": 0,
+                "domain_action_last_error": None,
+            }
+        )
+        task_snap = json.dumps(
+            {
+                "instance_id": str(inst_id),
+                "step_id": str(step_id),
+                "step_order": 1,
+                "assignment_type": "role",
+                "assigned_role_key": "registrar",
+                "assigned_department_id": None,
+                "assigned_user_id": None,
+                "required_domain_permission": None,
+                "status": "pending",
+                "escalated_to_role_key": None,
+                "escalation_reason": None,
+                "acted_by_user_id": None,
+                "decision_comment": None,
+                "decision_reason": None,
+            }
+        )
         async with app_db.tenant_session(
             TenantContext(tenant_id=world["tenant_a"], tenant_slug="a", source="test")
         ) as sa:
@@ -547,16 +596,17 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                     "INSERT INTO workflow_instances "
                     "(id, tenant_id, instance_code, definition_id, definition_version, "
                     "target_domain, entity_type, entity_id, title, status, current_step_order, "
-                    "requester_user_id, requester_membership_id, updated_by_user_id) "
+                    "requester_user_id, requester_membership_id, updated_by_user_id, "
+                    "domain_action_status) "
                     "VALUES (:iid, :ta, 'WFI-2026-999001', :did, 1, 'general', "
                     "'institutional_request', :eid, 'Test Req', 'in_progress', 1, "
-                    ":req, :rmem, :req)"
+                    ":req, :rmem, :req, 'not_required')"
                 ),
                 {
                     "iid": inst_id,
                     "ta": world["tenant_a"],
                     "did": def_id,
-                    "eid": uuid.uuid4(),
+                    "eid": entity_req_id,
                     "req": world["admin"],
                     "rmem": world["mem_admin"],
                 },
@@ -565,10 +615,17 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                 text(
                     "INSERT INTO workflow_tasks "
                     "(id, tenant_id, instance_id, step_id, step_order, assignment_type, "
-                    "assigned_role_key, status) "
-                    "VALUES (:tid_row, :ta, :iid, :sid, 1, 'role', 'registrar', 'pending')"
+                    "assigned_role_key, status, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:tid_row, :ta, :iid, :sid, 1, 'role', 'registrar', 'pending', "
+                    ":req, :req)"
                 ),
-                {"tid_row": task_id, "ta": world["tenant_a"], "iid": inst_id, "sid": step_id},
+                {
+                    "tid_row": task_id,
+                    "ta": world["tenant_a"],
+                    "iid": inst_id,
+                    "sid": step_id,
+                    "req": world["admin"],
+                },
             )
             await sa.execute(
                 text(
@@ -588,9 +645,12 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
             await sa.execute(
                 text(
                     "INSERT INTO comms_workflow_audit_events "
-                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id) VALUES "
-                    "(:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', :req), "
-                    "(:a2, :ta, 'workflow_task', :tid_row, 'workflow_task.assigned', :req)"
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', :req, "
+                    "NULL, CAST(:isnap AS jsonb)), "
+                    "(:a2, :ta, 'workflow_task', :tid_row, 'workflow_task.assigned', :req, "
+                    "NULL, CAST(:tsnap AS jsonb))"
                 ),
                 {
                     "a1": uuid.uuid4(),
@@ -599,6 +659,8 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                     "iid": inst_id,
                     "tid_row": task_id,
                     "req": world["admin"],
+                    "isnap": inst_snap,
+                    "tsnap": task_snap,
                 },
             )
 
@@ -632,7 +694,8 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                 await sa.execute(
                     text(
                         "UPDATE workflow_tasks SET status = 'approved', "
-                        "acted_by_user_id = :hr, acted_at = now() WHERE id = :tid_row"
+                        "acted_by_user_id = :hr, updated_by_user_id = :hr, "
+                        "acted_at = now() WHERE id = :tid_row"
                     ),
                     {"hr": world["hr"], "tid_row": task_id},
                 )
@@ -660,7 +723,23 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
             )
             assert cnt == 0
 
-        # 3. Migration round-trip 0039 -> 0038 -> 0039
+        # 3. Migration round-trip 0040 -> 0039 -> 0040 (preserves existing data) -> 0038 -> 0040
+        _run_alembic(migration_url, "downgrade", "20261230_0039")
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+                {"tid": str(world["tenant_a"])},
+            )
+            preserved = int(
+                (
+                    await s.execute(
+                        text("SELECT count(*) FROM workflow_instances WHERE id = :iid"),
+                        {"iid": inst_id},
+                    )
+                ).scalar_one()
+            )
+            assert preserved == 1
+        _run_alembic(migration_url, "upgrade", "head")
         _run_alembic(migration_url, "downgrade", "20261230_0038")
         _run_alembic(migration_url, "upgrade", "head")
 
@@ -1158,3 +1237,1500 @@ async def test_cwf_announcements_notifications_workflows_integrations_and_analyt
             stu_an = (await c_stu_cs.get("/api/v1/comms-workflows/analytics/dashboard")).json()
             assert stu_an["scope_mode"] == "self"
             assert all(s["scope"] in ("self", "unavailable") for s in stu_an["sections"])
+
+
+async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
+    """Priority A adversarial direct-SQL proofs as campusos_app against 0040."""
+    async with _cwf_env() as (_app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        ctx_a = TenantContext(tenant_id=world["tenant_a"], tenant_slug="alpha-cwf", source="test")
+
+        # Verify campusos_internal.cwf_consumed_events and trigger fns reject direct campusos_app
+        async with mig_db.unscoped_session() as sm:
+            row = (
+                await sm.execute(
+                    text(
+                        "SELECT c.relrowsecurity, c.relforcerowsecurity, "
+                        "pg_get_userbyid(c.relowner) AS owner "
+                        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'campusos_internal' "
+                        "AND c.relname = 'cwf_consumed_events'"
+                    )
+                )
+            ).one()
+            assert row[0] is True and row[1] is True and row[2] == "campusos_migrator"
+
+        for sql_stmt in (
+            "SELECT count(*) FROM campusos_internal.cwf_consumed_events",
+            "SELECT campusos_internal.claim_cwf_event("
+            "'audit_event', gen_random_uuid(), gen_random_uuid())",
+            "SELECT public.campusos_verify_wf_instance_audit()",
+        ):
+            with pytest.raises(DBAPIError):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(text(sql_stmt))
+
+        def_id = uuid.uuid4()
+        s1_id = uuid.uuid4()
+        s2_id = uuid.uuid4()
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_definitions "
+                    "(id, tenant_id, definition_key, version_number, name, target_domain, "
+                    "status, require_maker_checker, sla_hours, created_by_user_id, "
+                    "updated_by_user_id) "
+                    "VALUES (:id, :ta, 'adv-two-step', 1, 'Adv 2 Step', 'general', 'draft', "
+                    "true, 48, :adm, :adm)"
+                ),
+                {"id": def_id, "ta": world["tenant_a"], "adm": world["admin"]},
+            )
+            for idx, (sid, rkey) in enumerate(
+                ((s1_id, "department_head"), (s2_id, "registrar")), 1
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_steps "
+                        "(id, tenant_id, definition_id, step_order, step_key, name, "
+                        "assignment_type, assigned_role_key) "
+                        "VALUES (:sid, :ta, :did, :ord, :sk, :nm, 'role', :rk)"
+                    ),
+                    {
+                        "sid": sid,
+                        "ta": world["tenant_a"],
+                        "did": def_id,
+                        "ord": idx,
+                        "sk": f"step-{idx}",
+                        "nm": f"Step {idx}",
+                        "rk": rkey,
+                    },
+                )
+            await sa.execute(
+                text(
+                    "UPDATE workflow_definitions SET status = 'active', updated_by_user_id = :adm "
+                    "WHERE id = :did"
+                ),
+                {"adm": world["admin"], "did": def_id},
+            )
+
+        def _inst_snap(
+            iid: uuid.UUID,
+            *,
+            code: str,
+            eid: uuid.UUID,
+            status_val: str = "in_progress",
+            step: int = 1,
+            completed: bool = False,
+            cancelled_reason: str | None = None,
+            status_reason: str | None = None,
+            etype: str = "institutional_request",
+            dom_status: str = "not_required",
+        ) -> str:
+            return json.dumps(
+                {
+                    "instance_code": code,
+                    "definition_id": str(def_id),
+                    "definition_version": 1,
+                    "target_domain": "general",
+                    "entity_type": etype,
+                    "entity_id": str(eid),
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Adversarial Inst",
+                    "status": status_val,
+                    "current_step_order": step,
+                    "requester_user_id": str(world["admin"]),
+                    "completed_at_set": completed,
+                    "cancelled_reason": cancelled_reason,
+                    "status_reason": status_reason,
+                    "domain_action_status": dom_status,
+                    "domain_action_type": None,
+                    "domain_action_idempotency_key": None,
+                    "domain_action_attempt_count": 0,
+                    "domain_action_last_error": None,
+                }
+            )
+
+        def _task_snap(
+            iid: uuid.UUID,
+            *,
+            sid: uuid.UUID,
+            step: int,
+            rkey: str,
+            assigned_dept: uuid.UUID | None = None,
+            status_val: str = "pending",
+            acted_by: uuid.UUID | None = None,
+            comment: str | None = None,
+            reason: str | None = None,
+        ) -> str:
+            return json.dumps(
+                {
+                    "instance_id": str(iid),
+                    "step_id": str(sid),
+                    "step_order": step,
+                    "assignment_type": "role",
+                    "assigned_role_key": rkey,
+                    "assigned_department_id": str(assigned_dept) if assigned_dept else None,
+                    "assigned_user_id": None,
+                    "required_domain_permission": None,
+                    "status": status_val,
+                    "escalated_to_role_key": None,
+                    "escalation_reason": None,
+                    "acted_by_user_id": str(acted_by) if acted_by else None,
+                    "decision_comment": comment,
+                    "decision_reason": reason,
+                }
+            )
+
+        # Create one legitimate baseline instance & task via SQL so we can test adversarial UPDATEs
+        iid = uuid.uuid4()
+        t1_id = uuid.uuid4()
+        req_eid = uuid.uuid4()
+        snap_i0 = _inst_snap(iid, code="WFI-2026-990001", eid=req_eid)
+        snap_t1_0 = _task_snap(
+            iid, sid=s1_id, step=1, rkey="department_head", assigned_dept=world["dept_cs"]
+        )
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_instances "
+                    "(id, tenant_id, instance_code, definition_id, definition_version, "
+                    "target_domain, entity_type, entity_id, department_id, title, status, "
+                    "current_step_order, requester_user_id, requester_membership_id, "
+                    "updated_by_user_id, domain_action_status) "
+                    "VALUES (:iid, :ta, 'WFI-2026-990001', :did, 1, 'general', "
+                    "'institutional_request', :eid, :dcs, 'Adversarial Inst', 'in_progress', 1, "
+                    ":req, :rmem, :req, 'not_required')"
+                ),
+                {
+                    "iid": iid,
+                    "ta": world["tenant_a"],
+                    "did": def_id,
+                    "eid": req_eid,
+                    "dcs": world["dept_cs"],
+                    "req": world["admin"],
+                    "rmem": world["mem_admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_tasks "
+                    "(id, tenant_id, instance_id, step_id, step_order, assignment_type, "
+                    "assigned_role_key, assigned_department_id, status, "
+                    "created_by_user_id, updated_by_user_id) "
+                    "VALUES (:tid, :ta, :iid, :sid, 1, 'role', 'department_head', "
+                    ":dcs, 'pending', :req, :req)"
+                ),
+                {
+                    "tid": t1_id,
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "sid": s1_id,
+                    "dcs": world["dept_cs"],
+                    "req": world["admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history "
+                    "(id, tenant_id, instance_id, task_id, event_type, to_status, "
+                    "step_order, actor_user_id) "
+                    "VALUES (:hid, :ta, :iid, :tid, 'started', 'in_progress', 1, :req)"
+                ),
+                {
+                    "hid": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "tid": t1_id,
+                    "req": world["admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                    "previous_snapshot, new_snapshot) "
+                    "VALUES (:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', "
+                    ":req, NULL, CAST(:si AS jsonb)), "
+                    "(:a2, :ta, 'workflow_task', :tid, 'workflow_task.assigned', :req, "
+                    "NULL, CAST(:st AS jsonb))"
+                ),
+                {
+                    "a1": uuid.uuid4(),
+                    "a2": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "tid": t1_id,
+                    "req": world["admin"],
+                    "si": snap_i0,
+                    "st": snap_t1_0,
+                },
+            )
+
+        # Attack 1: Missing audit event on task update
+        with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                        "updated_by_user_id = :hod, acted_at = now() WHERE id = :tid"
+                    ),
+                    {"hod": world["hod_cs"], "tid": t1_id},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                        "event_type, from_status, to_status, step_order, actor_user_id) "
+                        "VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', "
+                        "'in_progress', 1, :hod)"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "tid": t1_id,
+                        "hod": world["hod_cs"],
+                    },
+                )
+
+        # Helper to run adversarial step-1 update attempts cleanly
+        snap_t1_ok = _task_snap(
+            iid,
+            sid=s1_id,
+            step=1,
+            rkey="department_head",
+            assigned_dept=world["dept_cs"],
+            status_val="approved",
+            acted_by=world["hod_cs"],
+            reason="OK",
+        )
+        snap_i_step2 = _inst_snap(
+            iid, code="WFI-2026-990001", eid=req_eid, step=2, status_reason="OK"
+        )
+
+        _omit = object()
+
+        async def _try_step1_sql(
+            *,
+            audit_actor: uuid.UUID | None = None,
+            audit_action: str = "workflow_instance.step_approved",
+            audit_entity: uuid.UUID | None = None,
+            audit_reason: str | None = "OK",
+            audit_prev: str | None = None,
+            audit_new: str | None = None,
+            hist_actor: uuid.UUID | None = None,
+            hist_event: str = "approved",
+            hist_task: object = _omit,
+        ) -> None:
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                        "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                        "WHERE id = :tid"
+                    ),
+                    {"hod": world["hod_cs"], "tid": t1_id},
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_instances SET current_step_order = 2, "
+                        "status_reason = 'OK', updated_by_user_id = :hod WHERE id = :iid"
+                    ),
+                    {"hod": world["hod_cs"], "iid": iid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                        "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :iid, :htid, :hev, 'in_progress', "
+                        "'in_progress', 1, :ha, 'OK')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "htid": t1_id if hist_task is _omit else hist_task,
+                        "hev": hist_event,
+                        "ha": hist_actor or world["hod_cs"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:a1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, 'OK', "
+                        "CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                        "(:a2, :ta, 'workflow_instance', :aeid, :aact, :aa, :ar, "
+                        "CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                    ),
+                    {
+                        "a1": uuid.uuid4(),
+                        "a2": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": t1_id,
+                        "hod": world["hod_cs"],
+                        "tp": snap_t1_0,
+                        "tn": snap_t1_ok,
+                        "aeid": audit_entity or iid,
+                        "aact": audit_action,
+                        "aa": audit_actor or world["hod_cs"],
+                        "ar": audit_reason,
+                        "ip": audit_prev if audit_prev is not None else snap_i0,
+                        "inw": audit_new if audit_new is not None else snap_i_step2,
+                    },
+                )
+
+        # Attack 2: Wrong actor in audit
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(audit_actor=world["reg"])
+        # Attack 3: Wrong action
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(audit_action="workflow_instance.approved")
+        # Attack 4: Wrong entity_id
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(audit_entity=uuid.uuid4())
+        # Attack 5a: Tampered previous snapshot
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(
+                audit_prev=snap_i0.replace('"current_step_order": 1', '"current_step_order": 9')
+            )
+        # Attack 5b: Incomplete new snapshot (missing key)
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(audit_new='{"status": "in_progress"}')
+        # Attack 6: Wrong audit reason
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            await _try_step1_sql(audit_reason="Forged reason")
+        # Attack 7: Forged history (wrong event / wrong task_id / wrong actor)
+        with pytest.raises(DBAPIError, match="(WF_TASK_HISTORY_REQUIRED|WF_MISSING_HISTORY)"):
+            await _try_step1_sql(hist_event="commented")
+        with pytest.raises(DBAPIError, match="(WF_TASK_HISTORY_REQUIRED|WF_MISSING_HISTORY)"):
+            await _try_step1_sql(hist_task=None)
+        with pytest.raises(DBAPIError, match="(WF_TASK_HISTORY_REQUIRED|WF_MISSING_HISTORY)"):
+            await _try_step1_sql(hist_actor=world["reg"])
+
+        # Attack 8: Cross-transaction event reuse & GUC spoofing cannot satisfy a subsequent update
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:a1, :ta, 'workflow_instance', :iid, "
+                    "'workflow_instance.step_approved', :hod, "
+                    "'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                ),
+                {
+                    "a1": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "hod": world["hod_cs"],
+                    "ip": snap_i0,
+                    "inw": snap_i_step2,
+                },
+            )
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text("SELECT set_config('campusos.consumed_cwf_audit_ids', '', true)")
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                        "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                        "WHERE id = :tid"
+                    ),
+                    {"hod": world["hod_cs"], "tid": t1_id},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:a_t, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, 'OK', "
+                        "CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                    ),
+                    {
+                        "a_t": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": t1_id,
+                        "hod": world["hod_cs"],
+                        "tp": snap_t1_0,
+                        "tn": snap_t1_ok,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_instances SET current_step_order = 2, "
+                        "status_reason = 'OK', updated_by_user_id = :hod WHERE id = :iid"
+                    ),
+                    {"hod": world["hod_cs"], "iid": iid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                        "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', "
+                        "'in_progress', 1, :hod, 'OK')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "tid": t1_id,
+                        "hod": world["hod_cs"],
+                    },
+                )
+
+        # Attack 9: Domain finality blocked in SQL while domain_action_status='pending'
+        ext_iid = uuid.uuid4()
+        ext_t1 = uuid.uuid4()
+        prop_eid = uuid.uuid4()
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_instances "
+                    "(id, tenant_id, instance_code, definition_id, definition_version, "
+                    "target_domain, entity_type, entity_id, title, status, current_step_order, "
+                    "requester_user_id, requester_membership_id, updated_by_user_id, "
+                    "domain_action_status) "
+                    "VALUES (:iid, :ta, 'WFI-2026-990002', :did, 1, 'general', "
+                    "'research_proposal', :eid, 'Ext Final Guard', 'in_progress', 1, "
+                    ":req, :rmem, :req, 'pending')"
+                ),
+                {
+                    "iid": ext_iid,
+                    "ta": world["tenant_a"],
+                    "did": def_id,
+                    "eid": prop_eid,
+                    "req": world["admin"],
+                    "rmem": world["mem_admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_tasks "
+                    "(id, tenant_id, instance_id, step_id, step_order, assignment_type, "
+                    "assigned_role_key, status, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:tid, :ta, :iid, :sid, 1, 'role', 'department_head', "
+                    "'pending', :req, :req)"
+                ),
+                {
+                    "tid": ext_t1,
+                    "ta": world["tenant_a"],
+                    "iid": ext_iid,
+                    "sid": s1_id,
+                    "req": world["admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history "
+                    "(id, tenant_id, instance_id, task_id, event_type, to_status, "
+                    "step_order, actor_user_id) "
+                    "VALUES (:hid, :ta, :iid, :tid, 'started', 'in_progress', 1, :req)"
+                ),
+                {
+                    "hid": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": ext_iid,
+                    "tid": ext_t1,
+                    "req": world["admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                    "previous_snapshot, new_snapshot) "
+                    "VALUES (:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', "
+                    ":req, NULL, CAST(:si AS jsonb)), "
+                    "(:a2, :ta, 'workflow_task', :tid, 'workflow_task.assigned', :req, "
+                    "NULL, CAST(:st AS jsonb))"
+                ),
+                {
+                    "a1": uuid.uuid4(),
+                    "a2": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": ext_iid,
+                    "tid": ext_t1,
+                    "req": world["admin"],
+                    "si": json.dumps(
+                        {
+                            "instance_code": "WFI-2026-990002",
+                            "definition_id": str(def_id),
+                            "definition_version": 1,
+                            "target_domain": "general",
+                            "entity_type": "research_proposal",
+                            "entity_id": str(prop_eid),
+                            "department_id": None,
+                            "title": "Ext Final Guard",
+                            "status": "in_progress",
+                            "current_step_order": 1,
+                            "requester_user_id": str(world["admin"]),
+                            "completed_at_set": False,
+                            "cancelled_reason": None,
+                            "status_reason": None,
+                            "domain_action_status": "pending",
+                            "domain_action_type": None,
+                            "domain_action_idempotency_key": None,
+                            "domain_action_attempt_count": 0,
+                            "domain_action_last_error": None,
+                        }
+                    ),
+                    "st": _task_snap(ext_iid, sid=s1_id, step=1, rkey="department_head"),
+                },
+            )
+        with pytest.raises(DBAPIError, match="WF_DOMAIN_FINALITY_REQUIRED"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_instances SET status = 'approved', completed_at = now(), "
+                        "updated_by_user_id = :hod WHERE id = :iid"
+                    ),
+                    {"hod": world["hod_cs"], "iid": ext_iid},
+                )
+
+        # Multi-step progression inside ONE TX + Savepoint rollback
+        # Two updates to `iid` fail if only 1 audit exists, and succeed cleanly when BOTH
+        # distinct exact audit+history rows exist, even after a rolled-back SAVEPOINT!
+        t2_id = uuid.uuid4()
+        snap_t2_0 = _task_snap(iid, sid=s2_id, step=2, rkey="registrar")
+        snap_t2_ok = _task_snap(
+            iid,
+            sid=s2_id,
+            step=2,
+            rkey="registrar",
+            status_val="approved",
+            acted_by=world["reg"],
+            reason="Final OK",
+        )
+        snap_i_final = _inst_snap(
+            iid,
+            code="WFI-2026-990001",
+            eid=req_eid,
+            status_val="approved",
+            step=2,
+            completed=True,
+            status_reason="Final OK",
+        )
+        async with app_db.tenant_session(ctx_a) as sa:
+            # Rolled-back savepoint must NOT leak consumed claims or partial writes
+            await sa.execute(text("SAVEPOINT sp_adv"))
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                    "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                    "WHERE id = :tid"
+                ),
+                {"hod": world["hod_cs"], "tid": t1_id},
+            )
+            await sa.execute(text("ROLLBACK TO SAVEPOINT sp_adv"))
+
+            # Step 1 -> Step 2 (mutation 1)
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                    "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                    "WHERE id = :tid"
+                ),
+                {"hod": world["hod_cs"], "tid": t1_id},
+            )
+            await sa.execute(
+                text(
+                    "UPDATE workflow_instances SET current_step_order = 2, status_reason = 'OK', "
+                    "updated_by_user_id = :hod WHERE id = :iid"
+                ),
+                {"hod": world["hod_cs"], "iid": iid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_tasks "
+                    "(id, tenant_id, instance_id, step_id, step_order, assignment_type, "
+                    "assigned_role_key, status, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:t2, :ta, :iid, :s2, 2, 'role', 'registrar', 'pending', :hod, :hod)"
+                ),
+                {
+                    "t2": t2_id,
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "s2": s2_id,
+                    "hod": world["hod_cs"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                    "event_type, from_status, to_status, step_order, actor_user_id, reason) VALUES "
+                    "(:h1, :ta, :iid, :t1, 'approved', 'in_progress', 'in_progress', "
+                    "1, :hod, 'OK'), "
+                    "(:h2, :ta, :iid, :t2, 'task_assigned', 'in_progress', 'in_progress', "
+                    "2, :hod, NULL)"
+                ),
+                {
+                    "h1": uuid.uuid4(),
+                    "h2": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "t1": t1_id,
+                    "t2": t2_id,
+                    "hod": world["hod_cs"],
+                },
+            )
+            # Step 2 -> Approved (mutation 2 in the SAME transaction!)
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :reg, "
+                    "updated_by_user_id = :reg, acted_at = now(), decision_reason = 'Final OK' "
+                    "WHERE id = :t2"
+                ),
+                {"reg": world["reg"], "t2": t2_id},
+            )
+            await sa.execute(
+                text(
+                    "UPDATE workflow_instances SET status = 'approved', completed_at = now(), "
+                    "status_reason = 'Final OK', updated_by_user_id = :reg WHERE id = :iid"
+                ),
+                {"reg": world["reg"], "iid": iid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                    "event_type, from_status, to_status, step_order, actor_user_id, reason) VALUES "
+                    "(:h3, :ta, :iid, :t2, 'approved', 'in_progress', 'approved', "
+                    "2, :reg, 'Final OK')"
+                ),
+                {
+                    "h3": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "t2": t2_id,
+                    "reg": world["reg"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:e1, :ta, 'workflow_task', :t1, 'workflow_task.approved', :hod, 'OK', "
+                    "CAST(:t1p AS jsonb), CAST(:t1n AS jsonb)), "
+                    "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.step_approved', "
+                    ":hod, 'OK', CAST(:i0 AS jsonb), CAST(:i1 AS jsonb)), "
+                    "(:e3, :ta, 'workflow_task', :t2, 'workflow_task.assigned', :hod, "
+                    "NULL, NULL, CAST(:t2p AS jsonb)), "
+                    "(:e4, :ta, 'workflow_task', :t2, 'workflow_task.approved', :reg, "
+                    "'Final OK', CAST(:t2p AS jsonb), CAST(:t2n AS jsonb)), "
+                    "(:e5, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                    ":reg, 'Final OK', CAST(:i1 AS jsonb), CAST(:i2 AS jsonb))"
+                ),
+                {
+                    "e1": uuid.uuid4(),
+                    "e2": uuid.uuid4(),
+                    "e3": uuid.uuid4(),
+                    "e4": uuid.uuid4(),
+                    "e5": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "t1": t1_id,
+                    "t2": t2_id,
+                    "hod": world["hod_cs"],
+                    "reg": world["reg"],
+                    "t1p": snap_t1_0,
+                    "t1n": snap_t1_ok,
+                    "t2p": snap_t2_0,
+                    "t2n": snap_t2_ok,
+                    "i0": snap_i0,
+                    "i1": snap_i_step2,
+                    "i2": snap_i_final,
+                },
+            )
+
+
+async def test_cwf_022r_external_domain_orchestration_and_reconciliation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Priority B failure-injection, atomic shared-TX, concurrency & reconciliation tests."""
+    from app.modules.comms_workflows.workflow_service import WorkflowService
+
+    async with _cwf_env() as (app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        transport = ASGITransport(app=app)
+        ctx_a = TenantContext(tenant_id=world["tenant_a"], tenant_slug="alpha-cwf", source="test")
+
+        async with (
+            AsyncClient(transport=transport, base_url="http://test") as c_admin,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_cs,
+            AsyncClient(transport=transport, base_url="http://test") as c_reg,
+            AsyncClient(transport=transport, base_url="http://test") as c_fin,
+            AsyncClient(transport=transport, base_url="http://test") as c_res,
+        ):
+            h_admin = await _login(c_admin, "admin@alpha.edu", world["tenant_a"])
+            h_hod_cs = await _login(c_hod_cs, "hod.cs@alpha.edu", world["tenant_a"])
+            h_reg = await _login(c_reg, "reg@alpha.edu", world["tenant_a"])
+            h_fin = await _login(c_fin, "finance@alpha.edu", world["tenant_a"])
+            h_res = await _login(c_res, "research@alpha.edu", world["tenant_a"])
+
+            # Create research proposal workflow assigned to HOD CS & Registrar bad-perm test
+            for key, rkey, req_perm in (
+                ("res-wf-ok", "department_head", None),
+                ("res-wf-badperm", "registrar", None),
+            ):
+                d = await c_admin.post(
+                    "/api/v1/comms-workflows/workflows/definitions",
+                    headers=h_admin,
+                    json={
+                        "definition_key": key,
+                        "name": f"Def {key}",
+                        "target_domain": "research",
+                        "require_maker_checker": True,
+                        "steps": [
+                            {
+                                "step_order": 1,
+                                "step_key": "decide",
+                                "name": "Decide",
+                                "assignment_type": "role",
+                                "assigned_role_key": rkey,
+                                "required_domain_permission": req_perm,
+                            }
+                        ],
+                    },
+                )
+                assert d.status_code == 201
+                await c_admin.post(
+                    f"/api/v1/comms-workflows/workflows/definitions/{d.json()['id']}/activate",
+                    headers=h_admin,
+                )
+
+            # Create Research project + 2 submitted proposals
+            proj_r = await c_res.post(
+                "/api/v1/research/projects",
+                headers=h_res,
+                json={
+                    "title": "Orchestration Hardening Proj",
+                    "abstract": "Testing shared transaction and durable reconciliation invariants.",
+                    "research_area": "Distributed Systems",
+                    "department_id": str(world["dept_cs"]),
+                    "pi_user_id": str(world["res"]),
+                    "start_date": datetime.now(UTC).date().isoformat(),
+                    "planned_end_date": (datetime.now(UTC).date() + timedelta(days=90)).isoformat(),
+                },
+            )
+            assert proj_r.status_code == 201
+            proj_id = proj_r.json()["project"]["id"]
+
+            async def _mk_prop(title: str) -> str:
+                pr = await c_res.post(
+                    "/api/v1/research/proposals",
+                    headers=h_res,
+                    json={
+                        "project_id": proj_id,
+                        "department_id": str(world["dept_cs"]),
+                        "title": title,
+                        "abstract": "Proposal abstract validating atomic workflow bridge.",
+                        "research_area": "Distributed Systems",
+                        "estimated_budget": "25000.00",
+                        "requested_funding_amount": "15000.00",
+                        "currency": "INR",
+                    },
+                )
+                assert pr.status_code == 201
+                pid = pr.json()["proposal"]["id"]
+                assert (
+                    await c_res.post(f"/api/v1/research/proposals/{pid}/submit", headers=h_res)
+                ).status_code == 200
+                return pid
+
+            prop1 = await _mk_prop("Prop Failure Injection")
+            prop2 = await _mk_prop("Prop Direct Reject Conflict")
+
+            # 1. Failure BEFORE domain action (Registrar lacks research.proposal.decide) -> 403
+            st_bad = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/instances",
+                headers=h_admin,
+                json={
+                    "definition_key": "res-wf-badperm",
+                    "target_domain": "research",
+                    "entity_type": "research_proposal",
+                    "entity_id": prop1,
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Bad Perm Check",
+                },
+            )
+            assert st_bad.status_code == 201
+            bad_inst = st_bad.json()
+            assert bad_inst["domain_action_status"] == "pending"
+            bad_task = bad_inst["tasks"][0]
+            r_403 = await c_reg.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{bad_task['id']}/act",
+                headers=h_reg,
+                json={"action": "approve"},
+            )
+            assert r_403.status_code == 403
+            # Cancel bad_inst so prop1 can have an active workflow under res-wf-ok
+            assert (
+                await c_admin.post(
+                    f"/api/v1/comms-workflows/workflows/instances/{bad_inst['id']}/cancel",
+                    headers=h_admin,
+                    json={"reason": "Switch to authorized HOD definition"},
+                )
+            ).status_code == 200
+
+            # 2. Domain action flushes inside shared TX, then fault occurs BEFORE workflow commit:
+            #    BOTH ResearchProposal AND WorkflowInstance MUST roll back cleanly, while durable
+            #    failed_retryable metadata + attempt_count=1 is saved!
+            st_ok = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/instances",
+                headers=h_admin,
+                json={
+                    "definition_key": "res-wf-ok",
+                    "target_domain": "research",
+                    "entity_type": "research_proposal",
+                    "entity_id": prop1,
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Atomic Fault Test",
+                },
+            )
+            assert st_ok.status_code == 201
+            ok_inst = st_ok.json()
+            ok_task = ok_inst["tasks"][0]
+
+            async def _boom_hook(self, *, inst, task, action) -> None:
+                raise RuntimeError("Simulated crash with secret postgresql://u:pw@host/db")
+
+            monkeypatch.setattr(WorkflowService, "_after_domain_action_hook", _boom_hook)
+            r_fault = await c_hod_cs.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{ok_task['id']}/act",
+                headers=h_hod_cs,
+                json={"action": "approve", "comment": "Approve 1"},
+            )
+            assert r_fault.status_code == 500
+            monkeypatch.undo()
+
+            async with app_db.tenant_session(ctx_a) as sa:
+                # Authoritative ResearchProposal MUST STILL be 'submitted', zero review inserted!
+                p_st = (
+                    await sa.execute(
+                        text("SELECT status FROM research_proposals WHERE id = :pid"),
+                        {"pid": prop1},
+                    )
+                ).scalar_one()
+                assert p_st == "submitted"
+                rev_cnt = int(
+                    (
+                        await sa.execute(
+                            text(
+                                "SELECT count(*) FROM research_proposal_reviews "
+                                "WHERE proposal_id = :pid AND decision IS NOT NULL"
+                            ),
+                            {"pid": prop1},
+                        )
+                    ).scalar_one()
+                )
+                assert rev_cnt == 0
+                wi_row = (
+                    await sa.execute(
+                        text(
+                            "SELECT status, domain_action_status, domain_action_attempt_count, "
+                            "domain_action_last_error FROM workflow_instances WHERE id = :iid"
+                        ),
+                        {"iid": ok_inst["id"]},
+                    )
+                ).one()
+                assert wi_row[0] == "in_progress"
+                assert wi_row[1] == "failed_retryable"
+                assert wi_row[2] == 1
+                assert "pw@" not in (wi_row[3] or "")
+
+            # 3. Retry / Reconcile succeeds cleanly, and concurrent duplicates never double-act
+            rec_url = (
+                f"/api/v1/comms-workflows/workflows/instances/{ok_inst['id']}"
+                "/reconcile-domain-action"
+            )
+            r_rec, r_dup = await asyncio.gather(
+                c_hod_cs.post(
+                    rec_url,
+                    headers=h_hod_cs,
+                    json={"action": "approve", "comment": "Retry succeeded"},
+                ),
+                c_hod_cs.post(
+                    f"/api/v1/comms-workflows/workflows/tasks/{ok_task['id']}/act",
+                    headers=h_hod_cs,
+                    json={"action": "approve", "comment": "Concurrent duplicate"},
+                ),
+            )
+            assert sorted([r_rec.status_code, r_dup.status_code]) == [200, 409]
+            # Idempotent re-call on reconcile-domain-action returns 200 without re-mutating proposal
+            r_idem = await c_hod_cs.post(
+                rec_url,
+                headers=h_hod_cs,
+                json={"action": "approve"},
+            )
+            assert r_idem.status_code == 200
+            assert r_idem.json()["status"] == "approved"
+            assert r_idem.json()["domain_action_status"] == "succeeded"
+
+            # 4. Already-finalized CONFLICTING domain entity blocks false workflow approval
+            rej_direct = await c_hod_cs.post(
+                f"/api/v1/research/proposals/{prop2}/decide",
+                headers=h_hod_cs,
+                json={"decision": "rejected", "decision_reason": "Out of budget"},
+            )
+            assert rej_direct.status_code == 200
+            st_conf = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/instances",
+                headers=h_admin,
+                json={
+                    "definition_key": "res-wf-ok",
+                    "target_domain": "research",
+                    "entity_type": "research_proposal",
+                    "entity_id": prop2,
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Conflicting Finalization",
+                },
+            )
+            assert st_conf.status_code == 201
+            conf_inst = st_conf.json()
+            conf_r = await c_hod_cs.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{conf_inst['tasks'][0]['id']}/act",
+                headers=h_hod_cs,
+                json={"action": "approve"},
+            )
+            assert conf_r.status_code == 409
+            assert conf_r.json()["code"] == "WF_DOMAIN_ENTITY_CONFLICT"
+
+            # 5. Reconcile matching finalized entity (AdmissionApplication already approved
+            # directly in Admissions API before workflow reconciliation) + FeePayment race
+            adm_app_id = uuid.uuid4()
+            appnt_id = uuid.uuid4()
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "INSERT INTO applicants "
+                        "(id, tenant_id, full_name, normalized_email, status) "
+                        "VALUES (:aid, :ta, 'Reconcile Applicant', "
+                        "'reconcile.app@alpha.edu', 'active')"
+                    ),
+                    {"aid": appnt_id, "ta": world["tenant_a"]},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO applications "
+                        "(id, tenant_id, cycle_id, applicant_id, program_id, "
+                        "application_number, status, created_by_user_id, updated_by_user_id) "
+                        "VALUES (:id, :ta, :cid, :apid, :pid, 'APP-2026-990777', 'under_review', "
+                        ":adm, :adm)"
+                    ),
+                    {
+                        "id": adm_app_id,
+                        "ta": world["tenant_a"],
+                        "cid": world["cyc_id"],
+                        "apid": appnt_id,
+                        "pid": world["prog_cs"],
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO application_status_history (id, tenant_id, application_id, "
+                        "from_status, to_status, changed_by_user_id) VALUES "
+                        "(:hid, :ta, :aid, 'submitted', 'under_review', :adm)"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "aid": adm_app_id,
+                        "adm": world["admin"],
+                    },
+                )
+
+            adm_wf = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/definitions",
+                headers=h_admin,
+                json={
+                    "definition_key": "adm-wf",
+                    "name": "Admissions WF",
+                    "target_domain": "admissions",
+                    "require_maker_checker": True,
+                    "steps": [
+                        {
+                            "step_order": 1,
+                            "step_key": "reg-adm",
+                            "name": "Registrar Decide",
+                            "assignment_type": "role",
+                            "assigned_role_key": "registrar",
+                        }
+                    ],
+                },
+            )
+            assert adm_wf.status_code == 201
+            await c_admin.post(
+                f"/api/v1/comms-workflows/workflows/definitions/{adm_wf.json()['id']}/activate",
+                headers=h_admin,
+            )
+            adm_st = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/instances",
+                headers=h_admin,
+                json={
+                    "definition_key": "adm-wf",
+                    "target_domain": "admissions",
+                    "entity_type": "admission_application",
+                    "entity_id": str(adm_app_id),
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Approve CS Applicant",
+                },
+            )
+            assert adm_st.status_code == 201
+            # Approve directly in Admissions API first
+            assert (
+                await c_reg.post(
+                    f"/api/v1/admissions/applications/{adm_app_id}/decision",
+                    headers=h_reg,
+                    json={"decision": "approved", "notes": "Direct registrar approval"},
+                )
+            ).status_code == 200
+            # Reconcile via workflow endpoint -> succeeds with domain_action_status = 'reconciled'
+            adm_rec_url = (
+                f"/api/v1/comms-workflows/workflows/instances/{adm_st.json()['id']}"
+                "/reconcile-domain-action"
+            )
+            rec_adm = await c_reg.post(
+                adm_rec_url,
+                headers=h_reg,
+                json={"action": "approve", "comment": "Reconciled external approval"},
+            )
+            assert rec_adm.status_code == 200, rec_adm.text
+            assert rec_adm.json()["status"] == "approved"
+            assert rec_adm.json()["domain_action_status"] == "reconciled"
+
+            # 6. Fee payment shared-TX concurrent verification test
+            pay_id = uuid.uuid4()
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "INSERT INTO fee_payments (id, tenant_id, student_id, currency, amount, "
+                        "payment_date, payment_method, external_reference, status, "
+                        "recorded_by_user_id) "
+                        "VALUES (:pid, :ta, :sid, 'INR', 12000.00, current_date, 'bank_transfer', "
+                        "'UTR-CWF-022R-1', 'pending_verification', :adm)"
+                    ),
+                    {
+                        "pid": pay_id,
+                        "ta": world["tenant_a"],
+                        "sid": world["stu_cs_id"],
+                        "adm": world["admin"],
+                    },
+                )
+            fin_wf = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/definitions",
+                headers=h_admin,
+                json={
+                    "definition_key": "fin-wf",
+                    "name": "Finance Verify WF",
+                    "target_domain": "finance",
+                    "require_maker_checker": True,
+                    "steps": [
+                        {
+                            "step_order": 1,
+                            "step_key": "fin-verify",
+                            "name": "Finance Verify",
+                            "assignment_type": "role",
+                            "assigned_role_key": "finance_staff",
+                        }
+                    ],
+                },
+            )
+            assert fin_wf.status_code == 201
+            await c_admin.post(
+                f"/api/v1/comms-workflows/workflows/definitions/{fin_wf.json()['id']}/activate",
+                headers=h_admin,
+            )
+            fin_st = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/instances",
+                headers=h_admin,
+                json={
+                    "definition_key": "fin-wf",
+                    "target_domain": "finance",
+                    "entity_type": "fee_payment",
+                    "entity_id": str(pay_id),
+                    "department_id": str(world["dept_cs"]),
+                    "title": "Verify Bank Payment",
+                },
+            )
+            assert fin_st.status_code == 201
+            ft_id = fin_st.json()["tasks"][0]["id"]
+            f1, f2 = await asyncio.gather(
+                c_fin.post(
+                    f"/api/v1/comms-workflows/workflows/tasks/{ft_id}/act",
+                    headers=h_fin,
+                    json={"action": "approve", "comment": "Concurrent 1"},
+                ),
+                c_fin.post(
+                    f"/api/v1/comms-workflows/workflows/tasks/{ft_id}/act",
+                    headers=h_fin,
+                    json={"action": "approve", "comment": "Concurrent 2"},
+                ),
+            )
+            assert sorted([f1.status_code, f2.status_code]) == [200, 409]
+            async with app_db.tenant_session(ctx_a) as sa:
+                rcpt_cnt = int(
+                    (
+                        await sa.execute(
+                            text("SELECT count(*) FROM fee_receipts WHERE payment_id = :pid"),
+                            {"pid": pay_id},
+                        )
+                    ).scalar_one()
+                )
+                assert rcpt_cnt == 1
+
+
+async def test_cwf_022r_department_scoped_analytics_correctness() -> None:
+    """Priority C multi-department SQL scoping and unavailable-metric isolation tests."""
+    async with _cwf_env() as (app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        transport = ASGITransport(app=app)
+        ctx_a = TenantContext(tenant_id=world["tenant_a"], tenant_slug="alpha-cwf", source="test")
+
+        # Seed distinct records across Dept CS, Dept ME, and institution-wide (NULL dept):
+        # 1. Admission cycles: close shared cyc_id, create cyc_cs + cyc_me
+        cyc_cs = uuid.uuid4()
+        cyc_me = uuid.uuid4()
+        # 2. Announcements: CS notice (1 read), ME notice (1 read), Institution notice (2 reads)
+        ann_cs = uuid.uuid4()
+        ann_me = uuid.uuid4()
+        ann_inst = uuid.uuid4()
+        # 3. Finance invoices & payments: CS invoice+payment, ME invoice+payment, unallocated pay
+        cat_id = uuid.uuid4()
+        inv_cs = uuid.uuid4()
+        inv_me = uuid.uuid4()
+        pay_cs = uuid.uuid4()
+        pay_me = uuid.uuid4()
+        pay_unalloc = uuid.uuid4()
+        # 4. Placement opportunities: CS opp, ME opp, Campus-wide NULL opp
+        emp_id = uuid.uuid4()
+        opp_cs = uuid.uuid4()
+        opp_me = uuid.uuid4()
+        opp_campus = uuid.uuid4()
+        # 5. Assign finance_staff & placement_staff at DEPARTMENT scope cleanly:
+        async with mig_db.unscoped_session() as sm:
+            fin_role_id = (
+                await sm.execute(text("SELECT id FROM roles WHERE key = 'finance_staff'"))
+            ).scalar_one()
+            plc_role_id = (
+                await sm.execute(text("SELECT id FROM roles WHERE key = 'placement_staff'"))
+            ).scalar_one()
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            # Give HOD CS and HOD ME strict per-department finance & placement report visibility:
+            for mid, rid, did in (
+                (world["mem_hod_cs"], fin_role_id, world["dept_cs"]),
+                (world["mem_hod_cs"], plc_role_id, world["dept_cs"]),
+                (world["mem_hod_me"], fin_role_id, world["dept_me"]),
+                (world["mem_hod_me"], plc_role_id, world["dept_me"]),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:id, :ta, :mid, :rid, 'DEPARTMENT', :did)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "mid": mid,
+                        "rid": rid,
+                        "did": did,
+                    },
+                )
+
+            # Open admission cycles: make existing cyc_id 'closed' so counts are exact:
+            await sa.execute(
+                text("UPDATE admission_cycles SET status = 'closed' WHERE id = :cid"),
+                {"cid": world["cyc_id"]},
+            )
+            for cid, code, pid in (
+                (cyc_cs, "CYC-CS", world["prog_cs"]),
+                (cyc_me, "CYC-ME", world["prog_me"]),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO admission_cycles "
+                        "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                        "application_open_date, application_close_date, status) "
+                        "VALUES (:id, :ta, :ay, :cd, :cd, '2026-01-01', '2026-12-31', "
+                        "'2026-01-01', '2026-12-31', 'open')"
+                    ),
+                    {"id": cid, "ta": world["tenant_a"], "ay": world["ay_id"], "cd": code},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO admission_cycle_programs "
+                        "(id, tenant_id, cycle_id, program_id, intake_capacity, is_active) "
+                        "VALUES (:id, :ta, :cid, :pid, 30, true)"
+                    ),
+                    {"id": uuid.uuid4(), "ta": world["tenant_a"], "cid": cid, "pid": pid},
+                )
+
+            # Announcements (CS, ME, Institution) + reads (start as draft then publish cleanly)
+            for aid, code, sc, did, uid_read, mid_read in (
+                (
+                    ann_cs,
+                    "ANN-AN-CS",
+                    "department",
+                    world["dept_cs"],
+                    world["stu_cs"],
+                    world["mem_stu_cs"],
+                ),
+                (
+                    ann_me,
+                    "ANN-AN-ME",
+                    "department",
+                    world["dept_me"],
+                    world["stu_me"],
+                    world["mem_stu_me"],
+                ),
+                (
+                    ann_inst,
+                    "ANN-AN-ALL",
+                    "institution",
+                    None,
+                    world["stu_cs"],
+                    world["mem_stu_cs"],
+                ),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_announcements (id, tenant_id, announcement_code, title, "
+                        "body, category, priority, audience_scope, department_id, status, "
+                        "created_by_user_id, updated_by_user_id) "
+                        "VALUES (:aid, :ta, :cd, :cd, 'Notice body text', 'general', 'normal', "
+                        ":sc, :did, 'draft', :adm, :adm)"
+                    ),
+                    {
+                        "aid": aid,
+                        "ta": world["tenant_a"],
+                        "cd": code,
+                        "sc": sc,
+                        "did": did,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE comms_announcements SET status = 'published', "
+                        "published_at = now(), published_by_user_id = :adm, "
+                        "updated_by_user_id = :adm WHERE id = :aid"
+                    ),
+                    {"aid": aid, "adm": world["admin"]},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_announcement_reads "
+                        "(id, tenant_id, announcement_id, user_id, membership_id, read_at) "
+                        "VALUES (:id, :ta, :aid, :uid, :mid, now())"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "aid": aid,
+                        "uid": uid_read,
+                        "mid": mid_read,
+                    },
+                )
+            # Extra read on institution notice by ME student
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_announcement_reads "
+                    "(id, tenant_id, announcement_id, user_id, membership_id, read_at) "
+                    "VALUES (:id, :ta, :aid, :uid, :mid, now())"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "aid": ann_inst,
+                    "uid": world["stu_me"],
+                    "mid": world["mem_stu_me"],
+                },
+            )
+
+            # Finance invoices, payments & allocations
+            await sa.execute(
+                text(
+                    "INSERT INTO fee_categories (id, tenant_id, code, name, status) "
+                    "VALUES (:id, :ta, 'TUITION', 'Tuition Fee', 'active')"
+                ),
+                {"id": cat_id, "ta": world["tenant_a"]},
+            )
+            for iid, num, sid, pid, amt in (
+                (inv_cs, "INV-2026-880001", world["stu_cs_id"], world["prog_cs"], 10000),
+                (inv_me, "INV-2026-880002", world["stu_me_id"], world["prog_me"], 20000),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO fee_invoices (id, tenant_id, invoice_number, student_id, "
+                        "academic_year_id, program_id, issue_date, due_date, currency, "
+                        "subtotal_amount, adjustment_amount, total_amount, paid_amount, "
+                        "outstanding_amount, status, issued_at) "
+                        "VALUES (:id, :ta, :num, :sid, :ay, :pid, current_date, current_date + 30, "
+                        "'INR', :amt, 0, :amt, 0, :amt, 'issued', now())"
+                    ),
+                    {
+                        "id": iid,
+                        "ta": world["tenant_a"],
+                        "num": num,
+                        "sid": sid,
+                        "ay": world["ay_id"],
+                        "pid": pid,
+                        "amt": amt,
+                    },
+                )
+            for pid, sid, iid, ref, amt, alloc in (
+                (pay_cs, world["stu_cs_id"], inv_cs, "UTR-AN-CS", 10000, 10000),
+                (pay_me, world["stu_me_id"], inv_me, "UTR-AN-ME", 20000, 20000),
+                (pay_unalloc, world["stu_cs_id"], None, "UTR-AN-UNALLOC", 5000, 0),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO fee_payments (id, tenant_id, student_id, target_invoice_id, "
+                        "currency, amount, allocated_amount, payment_date, payment_method, "
+                        "external_reference, status, recorded_by_user_id) "
+                        "VALUES (:pid, :ta, :sid, :iid, 'INR', :amt, 0, current_date, "
+                        "'bank_transfer', :ref, 'pending_verification', :adm)"
+                    ),
+                    {
+                        "pid": pid,
+                        "ta": world["tenant_a"],
+                        "sid": sid,
+                        "iid": iid,
+                        "amt": amt,
+                        "ref": ref,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE fee_payments SET status = 'verified', verified_by_user_id = :fin, "
+                        "verified_at = now() WHERE id = :pid"
+                    ),
+                    {"pid": pid, "fin": world["fin"]},
+                )
+                if iid is not None:
+                    await sa.execute(
+                        text(
+                            "INSERT INTO fee_payment_allocations "
+                            "(id, tenant_id, payment_id, invoice_id, "
+                            "student_id, currency, amount, status, created_by_user_id) "
+                            "VALUES (:id, :ta, :pid, :iid, :sid, 'INR', :al, 'active', :fin)"
+                        ),
+                        {
+                            "id": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "pid": pid,
+                            "iid": iid,
+                            "sid": sid,
+                            "al": alloc,
+                            "fin": world["fin"],
+                        },
+                    )
+                    await sa.execute(
+                        text("UPDATE fee_payments SET allocated_amount = :al WHERE id = :pid"),
+                        {"pid": pid, "al": alloc},
+                    )
+                    await sa.execute(
+                        text(
+                            "UPDATE fee_invoices SET paid_amount = :al, outstanding_amount = 0, "
+                            "status = 'paid' WHERE id = :iid"
+                        ),
+                        {"iid": iid, "al": alloc},
+                    )
+
+            # Placement opportunities (CS, ME, Campus-wide NULL)
+            await sa.execute(
+                text(
+                    "INSERT INTO placement_employers (id, tenant_id, employer_code, name, "
+                    "normalized_name, industry, status) "
+                    "VALUES (:id, :ta, 'EMP-C01', 'Acme Corp', 'acme corp', 'Technology', 'active')"
+                ),
+                {"id": emp_id, "ta": world["tenant_a"]},
+            )
+            for oid, code, did in (
+                (opp_cs, "OPP-CS-1", world["dept_cs"]),
+                (opp_me, "OPP-ME-1", world["dept_me"]),
+                (opp_campus, "OPP-ALL-1", None),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_opportunities (id, tenant_id, opportunity_code, "
+                        "employer_id, academic_year_id, department_id, title, opportunity_type, "
+                        "applications_open_at, applications_close_at, status) "
+                        "VALUES (:id, :ta, :cd, :eid, :ay, :did, :cd, 'full_time', "
+                        "now() - interval '1 day', now() + interval '10 days', 'open')"
+                    ),
+                    {
+                        "id": oid,
+                        "ta": world["tenant_a"],
+                        "cd": code,
+                        "eid": emp_id,
+                        "ay": world["ay_id"],
+                        "did": did,
+                    },
+                )
+
+        async with (
+            AsyncClient(transport=transport, base_url="http://test") as c_admin,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_cs,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_me,
+        ):
+            await _login(c_admin, "admin@alpha.edu", world["tenant_a"])
+            await _login(c_hod_cs, "hod.cs@alpha.edu", world["tenant_a"])
+            await _login(c_hod_me, "hod.me@alpha.edu", world["tenant_a"])
+
+            adm_r = await c_admin.get("/api/v1/comms-workflows/analytics/dashboard")
+            cs_r = await c_hod_cs.get("/api/v1/comms-workflows/analytics/dashboard")
+            me_r = await c_hod_me.get("/api/v1/comms-workflows/analytics/dashboard")
+            assert adm_r.status_code == 200 and cs_r.status_code == 200 and me_r.status_code == 200
+
+            # HOD CS cannot request HOD ME's department or vice versa
+            assert (
+                await c_hod_cs.get(
+                    f"/api/v1/comms-workflows/analytics/dashboard?department_id={world['dept_me']}"
+                )
+            ).status_code == 403
+            assert (
+                await c_hod_me.get(
+                    f"/api/v1/comms-workflows/analytics/dashboard?department_id={world['dept_cs']}"
+                )
+            ).status_code == 403
+
+            adm_s = {s["category"]: s for s in adm_r.json()["sections"]}
+            cs_s = {s["category"]: s for s in cs_r.json()["sections"]}
+            me_s = {s["category"]: s for s in me_r.json()["sections"]}
+
+            # Admissions open_cycles scoped strictly by cycle/program association
+            assert adm_s["admissions"]["metrics"]["open_cycles"] == 2
+            assert cs_s["admissions"]["metrics"]["open_cycles"] == 1
+            assert me_s["admissions"]["metrics"]["open_cycles"] == 1
+
+            # Finance verified_payments strictly attributed via FeePaymentAllocation/target invoice
+            # (unallocated & ME payments never included in CS!)
+            assert adm_s["finance"]["metrics"]["verified_payments"] == 3
+            assert adm_s["finance"]["metrics"]["collected_total"] == 35000.0
+            assert cs_s["finance"]["scope"] == "department"
+            assert cs_s["finance"]["metrics"]["verified_payments"] == 1
+            assert cs_s["finance"]["metrics"]["allocated_collected_total"] == 10000.0
+            assert cs_s["finance"]["metrics"]["collected_total"] is None
+            assert me_s["finance"]["metrics"]["verified_payments"] == 1
+            assert me_s["finance"]["metrics"]["allocated_collected_total"] == 20000.0
+
+            # Placement opportunities exclude campus-wide NULL & sibling dept under dept scope
+            assert adm_s["placement"]["metrics"]["open_opportunities"] == 3
+            assert cs_s["placement"]["metrics"]["open_opportunities"] == 1
+            assert me_s["placement"]["metrics"]["open_opportunities"] == 1
+
+            # Announcements exclude institution-wide announcements & reads under dept scope
+            assert adm_s["announcements"]["metrics"]["published_count"] == 3
+            assert adm_s["announcements"]["metrics"]["total_reads"] == 4
+            assert cs_s["announcements"]["metrics"]["published_count"] == 1
+            assert cs_s["announcements"]["metrics"]["total_reads"] == 1
+            assert me_s["announcements"]["metrics"]["published_count"] == 1
+            assert me_s["announcements"]["metrics"]["total_reads"] == 1

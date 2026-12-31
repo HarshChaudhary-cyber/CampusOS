@@ -264,10 +264,48 @@ describe("CommsWorkflowsApp UI unit tests", () => {
       }
       if (url.endsWith("/comms-workflows/workflows/tasks/task-1/act") && method === "POST") {
         taskStatus = "approved";
-        return jsonResponse({ id: "inst-1", status: "approved", tasks: [], history: [] });
+        return jsonResponse({ id: "inst-1", status: "approved", domain_action_status: "succeeded", tasks: [], history: [] });
+      }
+      if (url.endsWith("/comms-workflows/workflows/instances/inst-retry/reconcile-domain-action") && method === "POST") {
+        expect(init?.headers).toMatchObject({ "X-CSRF-Token": "test-csrf-token" });
+        return jsonResponse({ id: "inst-retry", status: "approved", domain_action_status: "reconciled", tasks: [], history: [] });
       }
       if (url.endsWith("/comms-workflows/workflows/instances")) {
-        return jsonResponse({ items: [], total: 0, limit: 50, offset: 0 });
+        return jsonResponse({
+          items: [
+            {
+              id: "inst-retry",
+              tenant_id: TENANT_ID,
+              instance_code: "WFI-2026-000099",
+              definition_id: "def-1",
+              definition_version: 1,
+              target_domain: "examinations",
+              entity_type: "examination",
+              entity_id: "exam-1",
+              department_id: DEPT_CS_ID,
+              title: "Exam Result Approval Retry",
+              summary: null,
+              status: "in_progress",
+              current_step_order: 1,
+              requester_user_id: OTHER_USER_ID,
+              completed_at: null,
+              cancelled_reason: null,
+              status_reason: null,
+              domain_action_status: "failed_retryable",
+              domain_action_type: "examination.approved",
+              domain_action_attempt_count: 1,
+              domain_action_last_error: "[EXAM_MARKS_NOT_VERIFIED] Verify marks first.",
+              domain_action_executed_at: null,
+              tasks: [],
+              history: [],
+              created_at: "2026-12-30T10:00:00Z",
+              updated_at: "2026-12-30T10:00:00Z",
+            },
+          ],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        });
       }
       if (url.includes("/comms-workflows/analytics/dashboard")) {
         return jsonResponse({
@@ -327,11 +365,16 @@ describe("CommsWorkflowsApp UI unit tests", () => {
       expect(screen.getByText(/Notification marked read/i)).toBeInTheDocument();
     });
 
-    // Approve workflow task
+    // Approve workflow task & reconcile failed retryable domain action
     fireEvent.click(screen.getByRole("tab", { name: /My Tasks/i }));
     fireEvent.click(screen.getByRole("button", { name: /Approve Task/i }));
     await waitFor(() => {
       expect(screen.getByText(/Workflow task action 'approve' recorded/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Domain: failed retryable/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Retry \/ Reconcile Domain Action/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Workflow domain action 'approve' reconciled/i)).toBeInTheDocument();
     });
 
     // Inspect Analytics available vs unavailable sections

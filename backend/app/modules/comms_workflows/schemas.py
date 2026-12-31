@@ -79,6 +79,9 @@ WorkflowTaskStatus = Literal[
     "escalated",
 ]
 WorkflowTaskActionType = Literal["approve", "reject", "return_for_correction"]
+DomainActionStatus = Literal[
+    "not_required", "pending", "succeeded", "failed_retryable", "reconciled"
+]
 
 ALLOWED_ROLES_FOR_TARGETING = {
     "university_admin",
@@ -575,6 +578,12 @@ class WorkflowInstanceItem(BaseModel):
     requester_user_id: UUID
     completed_at: datetime | None
     cancelled_reason: str | None
+    status_reason: str | None = None
+    domain_action_status: DomainActionStatus = "not_required"
+    domain_action_type: str | None = None
+    domain_action_attempt_count: int = 0
+    domain_action_last_error: str | None = None
+    domain_action_executed_at: datetime | None = None
     tasks: list[WorkflowTaskItem] = Field(default_factory=list)
     history: list[WorkflowHistoryItem] = Field(default_factory=list)
     created_at: datetime
@@ -599,6 +608,14 @@ class WorkflowTaskActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: WorkflowTaskActionType
+    comment: str | None = Field(default=None, max_length=1000)
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class WorkflowDomainReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["approve", "reject"] = "approve"
     comment: str | None = Field(default=None, max_length=1000)
     reason: str | None = Field(default=None, max_length=255)
 

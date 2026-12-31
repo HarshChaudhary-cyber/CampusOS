@@ -1,8 +1,8 @@
 # CampusOS — Communication, Workflows & Analytics Architecture (`CAMPUSOS-022`)
 
-> **Milestone**: `CAMPUSOS-022` — Communication, Workflows & Analytics Foundation (M12, final product module foundation)
+> **Milestone**: `CAMPUSOS-022` + `022R` — Communication, Workflows & Analytics Foundation & Integrity Hardening (M12)
 >
-> **Status**: Implemented and verified against FastAPI + Next.js App Router + PostgreSQL 16.16
+> **Status**: `CAMPUSOS-022` implemented and verified; `CAMPUSOS-022R` audit provenance, shared-TX orchestration, and analytics scope hardening implemented (live DB/E2E verification tracked in `IMPLEMENTATION_STATUS.md`).
 
 ---
 
@@ -16,17 +16,17 @@
 
 ---
 
-## 2. Database Schema & Security (`20261230_0039`)
+## 2. Database Schema & Security (`20261230_0039` + `20261230_0040`)
 
-Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants:
+Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants. Migration `20261230_0040` adds tamper-resistant `campusos_internal.cwf_consumed_events` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges, append-only mutation trigger), durable orchestration state columns + `ck_wf_inst_domain_finality` on `workflow_instances`, `created_by_user_id`/`updated_by_user_id` on `workflow_tasks`, and `SECURITY DEFINER SET search_path = pg_catalog, public` deferred triggers:
 
 | Table | Role & Grants (`campusos_app`) | Core Security & Integrity Invariants |
 | :--- | :--- | :--- |
 | `comms_workflow_counters` | `SELECT, INSERT, UPDATE` | Per-tenant annual sequence allocation (`ANN-YYYY-NNNNNN`, `WFI-YYYY-NNNNNN`) serialized via `pg_advisory_xact_lock`. |
 | `workflow_definitions` | `SELECT, INSERT, UPDATE` | Unique `(tenant_id, definition_key, version_number)`; partial unique `uq_wf_def_one_active_per_key`; immutable key/version/domain & active policy fields. |
 | `workflow_steps` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_wf_step_rules` locks parent definition `FOR UPDATE` and forbids step edits unless parent `status = 'draft'`. |
-| `workflow_instances` | `SELECT, INSERT, UPDATE` | Partial unique `uq_wf_inst_active_entity`; terminal immutability; deferred `xid8` pairing with `workflow_history` & `comms_workflow_audit_events`. |
-| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active membership + `FOR SHARE OF mra` `workflow.task.act` + optional `required_domain_permission` + maker-checker (`acted_by_user_id <> requester_user_id`). |
+| `workflow_instances` | `SELECT, INSERT, UPDATE` | Partial unique `uq_wf_inst_active_entity`; partial unique `uq_wf_inst_tenant_domain_idem`; `ck_wf_inst_domain_finality` blocking `approved`/`rejected` finality while domain action is pending/failed; terminal immutability; deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, `status_reason`, 19-field `OLD`/`NEW` JSONB snapshots, matching `workflow_history`, and 1-to-1 consumption via `campusos_internal.cwf_consumed_events`. |
+| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active membership + `FOR SHARE OF mra` `workflow.task.act` + optional `required_domain_permission` + escalation/cancellation authz + maker-checker (`acted_by_user_id <> requester_user_id`); deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, decision/escalation/cancel reason, 14-field `OLD`/`NEW` JSONB snapshots, matching `workflow_history`, and 1-to-1 event consumption. |
 | `workflow_history` | `SELECT, INSERT` (append-only) | `created_txid xid8` trigger stamp; `trg_prevent_cwf_wf_hist_mutation` blocks all `UPDATE`/`DELETE`. |
 | `comms_announcements` | `SELECT, INSERT, UPDATE` | `trg_enforce_comms_announcement_rules` enforces attachment reference safety, department-scoped staff restriction (`COMMS_ANNOUNCEMENT_SCOPE_DENIED`), approval gating, and maker-checker self-approval denial. |
 | `comms_announcement_audiences` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_comms_audience_rules` locks parent announcement `FOR SHARE` and rejects mutations once `published` or `archived`. |
@@ -51,22 +51,25 @@ Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL 
 
 ---
 
-## 4. Controlled Workflow Domain Integration Adapters
+## 4. Safe External Domain Action Orchestration & Recovery
 
-`WorkflowService._bridge_external_domain_action` delegates final approval/rejection decisions on linked entities directly into each domain's authoritative service, preserving every module's existing permissions, locks, maker-checker checks, and `xid8` audit triggers:
-- `comms_announcement` → updates `CommsAnnouncement` inside the same `FOR UPDATE` lock hierarchy (`workflow_instances -> workflow_tasks -> comms_announcements`).
-- `research_proposal` → delegates to `ResearchProposalsService.decide_proposal`.
-- `admission_application` → delegates to `AdmissionsService.decide_application`.
-- `fee_payment` → delegates to `FinancePaymentsService.verify_payment`.
-- `examination` → delegates unapproved results to `ExaminationMarksResultsService.approve_results`.
-
-All actions require BOTH workflow eligibility (`workflow.task.act` + step role/user/department match) AND the domain step's `required_domain_permission`.
+`WorkflowService.act_on_task` executes final external domain decisions (`research_proposal`, `admission_application`, `fee_payment`, `examination`) inside **the same PostgreSQL transaction (`session=db`)** as the `workflow_instances` and `workflow_tasks` transition:
+- **Authoritative Shared-TX Execution**: Locks `workflow_instances` and `workflow_tasks` `FOR UPDATE`, verifies task RBAC + maker-checker + domain permission, inspects authoritative domain state (`FOR UPDATE`), and invokes `ResearchProposalsService.decide_proposal(..., session=db)`, `AdmissionsService.decide_application(..., session=db)`, `FinancePaymentsService.verify_payment(..., session=db)`, or `ExaminationMarksResultsService.approve_results(..., session=db)`. Any failure before or after domain flush rolls back the entire PostgreSQL transaction atomically — zero split/partial domain commits occur.
+- **Durable Failure & Idempotent Reconciliation**: If domain execution or post-domain workflow persistence fails, the shared transaction rolls back completely and a short isolated transaction records `domain_action_status = 'failed_retryable'`, increments `domain_action_attempt_count`, and stores a secret-free `domain_action_last_error` (`workflow_instance.domain_action_failed` audit event) while keeping `workflow_instances.status = 'in_progress'` and the task open (`pending`/`escalated`).
+- **Recovery Procedure (`POST /api/v1/comms-workflows/workflows/instances/{id}/reconcile-domain-action`)**:
+  1. Inspect `domain_action_last_error` on the open instance (e.g., unverified exam marks or transient lock conflict).
+  2. Resolve the domain prerequisite in the owning module if needed, then trigger **Retry / Reconcile Domain Action** (or call `/reconcile-domain-action` with CSRF + `workflow.task.act`).
+  3. If the authoritative domain entity is still pending, it executes cleanly inside a shared transaction (`domain_action_status = 'succeeded'`). If the entity was already finalized in the exact matching outcome (e.g., approved directly in the domain module) and actor permissions + maker-checker hold, it reconciles without re-executing non-idempotent side effects (`domain_action_status = 'reconciled'`). If finalized in a conflicting state (e.g., already rejected), it fails closed with `409 WF_DOMAIN_ENTITY_CONFLICT`.
 
 ---
 
-## 5. Analytics Metric Definitions (12 Categories)
+## 5. Analytics Scope Rules, Unavailable Metrics & Definitions (12 Categories)
 
-All analytics endpoints compute live SQL aggregates bounded by `window_days` (`1..365`, default `90`). Restricted categories return `available: false` with an explicit `unavailable_reason` rather than fabricated zeros:
+All analytics endpoints compute live SQL aggregates bounded by `window_days` (`1..365`, default `90`) and intersect `analytics.department.view` with each category's authoritative domain report permission (`_authorized_depts_for_domain_perm`) so department-scoped callers never aggregate institution-wide or sibling-department data:
+- **Admissions (`open_cycles`)**: Filtered strictly via active `admission_cycle_programs` → `programs.department_id`.
+- **Finance (`verified_payments`, `collected_total`)**: Under `department` scope, `verified_payments` counts distinct verified payments attributed via active `fee_payment_allocations` (or unallocated `target_invoice_id`) → `fee_invoices` → `programs.department_id`, `allocated_collected_total` sums those allocated invoice amounts, and `collected_total` is returned as `None` (unavailable/N/A) because unallocated advance payments cannot be unambiguously attributed to a single department.
+- **Placement (`open_opportunities`) & Announcements (`published_count`, `total_reads`)**: Exclude campus/institution-wide (`department_id IS NULL` / `audience_scope = 'institution'`) rows under `department` scope so department metrics never mix institution-wide aggregates.
+- **Restricted Categories**: Missing domain report permissions return `available: false` with an explicit `unavailable_reason` rather than fabricated zeros.
 
 | Category | Required Domain Gate | Core Formula / Definition |
 | :--- | :--- | :--- |
@@ -90,7 +93,7 @@ All analytics endpoints compute live SQL aggregates bounded by `window_days` (`1
 - **Context**: `GET /context-options`
 - **Announcements**: `GET /announcements`, `GET /announcements/{id}`, `POST /announcements`, `PATCH /announcements/{id}`, `POST /announcements/{id}/submit`, `POST /announcements/{id}/decide`, `POST /announcements/{id}/publish`, `POST /announcements/{id}/archive`, `POST /announcements/{id}/acknowledge`
 - **Notifications & Preferences**: `GET /notifications`, `POST /notifications/{id}/read`, `POST /notifications/read-all`, `GET /notifications/preferences`, `PUT /notifications/preferences`, `POST /notifications/dispatch`
-- **Workflows & Audit**: `GET/POST /workflows/definitions`, `POST /workflows/definitions/{id}/activate`, `POST /workflows/definitions/{id}/deprecate`, `GET/POST /workflows/instances`, `POST /workflows/instances/{id}/resubmit`, `POST /workflows/instances/{id}/cancel`, `GET /workflows/tasks`, `POST /workflows/tasks/{id}/act`, `POST /workflows/tasks/{id}/escalate`, `GET /audit-events`
+- **Workflows & Audit**: `GET/POST /workflows/definitions`, `POST /workflows/definitions/{id}/activate`, `POST /workflows/definitions/{id}/deprecate`, `GET/POST /workflows/instances`, `POST /workflows/instances/{id}/resubmit`, `POST /workflows/instances/{id}/cancel`, `POST /workflows/instances/{id}/reconcile-domain-action`, `GET /workflows/tasks`, `POST /workflows/tasks/{id}/act`, `POST /workflows/tasks/{id}/escalate`, `GET /audit-events`
 - **Analytics**: `GET /analytics/dashboard?department_id=&window_days=`
 
 ---

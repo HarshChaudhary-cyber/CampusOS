@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from typing import NoReturn
 from uuid import UUID
@@ -1972,24 +1973,36 @@ class AdmissionsService:
         tenant_ctx: TenantContext,
         application_id: UUID,
         payload: ApplicationDecisionRequest,
+        session: AsyncSession | None = None,
     ) -> ApplicationDetailItem:
-        async with self._db.tenant_session(tenant_ctx) as db:
-            _, _, dept_id = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
+        if session is None:
+            async with self._db.tenant_session(tenant_ctx) as pre_db:
+                _, _, dept_id = await self._lock_application_with_dept(
+                    pre_db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
+                )
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.decide",
+                department_id=dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.decide",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
 
-        async with self._db.tenant_session(tenant_ctx) as db:
-            app_obj, _, _ = await self._lock_application_with_dept(
+        cm = nullcontext(session) if session is not None else self._db.tenant_session(tenant_ctx)
+        async with cm as db:
+            app_obj, _, dept_id = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
+            if session is not None:
+                await self._assert_department_scope(
+                    identity=identity,
+                    tenant_ctx=tenant_ctx,
+                    permission="admissions.application.decide",
+                    department_id=dept_id,
+                    resource_type="application",
+                    resource_id=str(application_id),
+                )
             if payload.decision not in _ALLOWED_APPLICATION_TRANSITIONS[app_obj.status]:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,

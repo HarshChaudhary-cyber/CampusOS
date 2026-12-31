@@ -24,6 +24,8 @@ from app.modules.comms_workflows.helpers import (
     has_cwf_permission,
     raise_cwf_conflict,
     resolve_cwf_scope,
+    workflow_instance_audit_snapshot,
+    workflow_task_audit_snapshot,
 )
 from app.modules.comms_workflows.models import (
     CommsAnnouncement,
@@ -851,6 +853,8 @@ class CommunicationService:
                             counter_type="workflow_instance",
                             prefix="WFI",
                         )
+                        clean_comment = (comment or "").strip() or None
+                        ann_start_reason = clean_comment[:255] if clean_comment else None
                         wf_inst = WorkflowInstance(
                             tenant_id=tenant_context.tenant_id,
                             instance_code=wf_code,
@@ -861,12 +865,15 @@ class CommunicationService:
                             entity_id=ann.id,
                             department_id=ann.department_id,
                             title=f"Approve Announcement: {ann.title}"[:240],
-                            summary=comment,
+                            summary=clean_comment,
                             status="in_progress",
                             current_step_order=1,
                             requester_user_id=identity.user_id,
                             requester_membership_id=identity.membership_id,
                             updated_by_user_id=identity.user_id,
+                            status_reason=ann_start_reason,
+                            domain_action_status="not_required",
+                            domain_action_attempt_count=0,
                         )
                         db.add(wf_inst)
                         await db.flush()
@@ -884,6 +891,8 @@ class CommunicationService:
                             required_domain_permission=first_step.required_domain_permission
                             or "comms.announcement.publish",
                             status="pending",
+                            created_by_user_id=identity.user_id,
+                            updated_by_user_id=identity.user_id,
                         )
                         db.add(wf_task)
                         await db.flush()
@@ -897,7 +906,8 @@ class CommunicationService:
                                 to_status="in_progress",
                                 step_order=1,
                                 actor_user_id=identity.user_id,
-                                comment=comment,
+                                comment=clean_comment,
+                                reason=ann_start_reason,
                                 snapshot_json={"announcement_id": str(ann.id)},
                             )
                         )
@@ -908,10 +918,8 @@ class CommunicationService:
                             entity_id=wf_inst.id,
                             action="workflow_instance.started",
                             actor_user_id=identity.user_id,
-                            new_snapshot={
-                                "status": "in_progress",
-                                "entity_type": "comms_announcement",
-                            },
+                            reason=ann_start_reason,
+                            new_snapshot=workflow_instance_audit_snapshot(wf_inst),
                         )
                         add_cwf_audit_event(
                             db,
@@ -920,7 +928,7 @@ class CommunicationService:
                             entity_id=wf_task.id,
                             action="workflow_task.assigned",
                             actor_user_id=identity.user_id,
-                            new_snapshot={"status": "pending", "step_order": 1},
+                            new_snapshot=workflow_task_audit_snapshot(wf_task),
                         )
                         await db.flush()
                         from app.modules.comms_workflows.helpers import (

@@ -25,6 +25,7 @@ interface TasksTabProps {
   ) => Promise<void>;
   onResubmitInstance: (instanceId: string, comment: string) => Promise<void>;
   onCancelInstance: (instanceId: string, reason: string) => Promise<void>;
+  onReconcileDomainAction: (instanceId: string, action: "approve" | "reject") => Promise<void>;
 }
 
 export function MyTasksTabView({
@@ -36,6 +37,7 @@ export function MyTasksTabView({
   onActTask,
   onResubmitInstance,
   onCancelInstance,
+  onReconcileDomainAction,
 }: TasksTabProps) {
   const [comments, setComments] = useState<Record<string, string>>({});
 
@@ -148,10 +150,36 @@ export function MyTasksTabView({
                   </span>{" "}
                   <span className="text-xs font-semibold">— {inst.title}</span>
                 </div>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-500/15">
-                  {inst.status}
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {inst.domain_action_status &&
+                    inst.domain_action_status !== "not_required" && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          inst.domain_action_status === "failed_retryable"
+                            ? "bg-rose-500/15 text-rose-800 dark:text-rose-300"
+                            : inst.domain_action_status === "succeeded" ||
+                                inst.domain_action_status === "reconciled"
+                              ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+                              : "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                        }`}
+                      >
+                        Domain: {inst.domain_action_status.replaceAll("_", " ")}
+                      </span>
+                    )}
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-500/15">
+                    {inst.status}
+                  </span>
+                </div>
               </div>
+
+              {inst.domain_action_status === "failed_retryable" &&
+                inst.domain_action_last_error &&
+                currentUserId !== inst.requester_user_id && (
+                  <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-800 dark:text-rose-300">
+                    Domain action blocked (attempt {inst.domain_action_attempt_count ?? 1}):{" "}
+                    {inst.domain_action_last_error}
+                  </div>
+                )}
 
               {inst.history.length > 0 && (
                 <ul className="space-y-1 text-[11px] text-[var(--campus-muted)] pl-3 border-l border-[var(--campus-border)]">
@@ -163,6 +191,22 @@ export function MyTasksTabView({
                   ))}
                 </ul>
               )}
+
+              {canAct &&
+                inst.status === "in_progress" &&
+                inst.domain_action_status === "failed_retryable" &&
+                currentUserId !== inst.requester_user_id && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onReconcileDomainAction(inst.id, "approve")}
+                      className="px-2.5 py-1 rounded-lg bg-[#2864E8] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Retry / Reconcile Domain Action
+                    </button>
+                  </div>
+                )}
 
               {(inst.status === "returned_for_correction" || inst.status === "in_progress") &&
                 currentUserId === inst.requester_user_id && (

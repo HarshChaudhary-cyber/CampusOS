@@ -249,6 +249,37 @@ class WorkflowInstance(Base, TimestampMixin):
             "OR (status IN ('in_progress', 'returned_for_correction') AND completed_at IS NULL)",
             name="ck_wf_inst_completion_lifecycle",
         ),
+        CheckConstraint(
+            "domain_action_status IN ("
+            "'not_required', 'pending', 'succeeded', 'failed_retryable', 'reconciled'"
+            ")",
+            name="ck_wf_inst_domain_action_status",
+        ),
+        CheckConstraint(
+            "domain_action_attempt_count >= 0",
+            name="ck_wf_inst_domain_attempt_nonneg",
+        ),
+        CheckConstraint(
+            "("
+            "status <> 'approved' "
+            "OR entity_type NOT IN ("
+            "'research_proposal', 'admission_application', 'fee_payment', 'examination'"
+            ") "
+            "OR domain_action_status IN ('succeeded', 'reconciled')"
+            ") AND ("
+            "status <> 'rejected' "
+            "OR entity_type NOT IN ('research_proposal', 'admission_application') "
+            "OR domain_action_status IN ('succeeded', 'reconciled')"
+            ")",
+            name="ck_wf_inst_domain_finality",
+        ),
+        Index(
+            "uq_wf_inst_tenant_domain_idem",
+            "tenant_id",
+            "domain_action_idempotency_key",
+            unique=True,
+            postgresql_where=text("domain_action_idempotency_key IS NOT NULL"),
+        ),
         Index(
             "uq_wf_inst_active_entity",
             "tenant_id",
@@ -295,6 +326,17 @@ class WorkflowInstance(Base, TimestampMixin):
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+    )
+    status_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    domain_action_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_required"
+    )
+    domain_action_type: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    domain_action_idempotency_key: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    domain_action_attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    domain_action_last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    domain_action_executed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -388,6 +430,16 @@ class WorkflowTask(Base, TimestampMixin):
     acted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decision_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     decision_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
 
 class WorkflowHistory(Base):

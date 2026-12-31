@@ -21,6 +21,8 @@ from app.modules.comms_workflows.models import (
     CommsNotification,
     CommsNotificationPreference,
     CommsWorkflowAuditEvent,
+    WorkflowInstance,
+    WorkflowTask,
 )
 
 _ROLE_PERMS: dict[RoleKey, frozenset[str]] = {
@@ -124,6 +126,41 @@ def raise_cwf_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             status.HTTP_409_CONFLICT,
             "WF_INST_TERMINAL",
             "Workflow instance is already terminal",
+        ),
+        "WF_DOMAIN_FINALITY_REQUIRED": (
+            status.HTTP_409_CONFLICT,
+            "WF_DOMAIN_FINALITY_REQUIRED",
+            "Domain action must succeed before workflow completion",
+        ),
+        "WF_MISSING_AUDIT": (
+            status.HTTP_409_CONFLICT,
+            "WF_MISSING_AUDIT",
+            "Exact same-transaction workflow audit required",
+        ),
+        "WF_MISSING_HISTORY": (
+            status.HTTP_409_CONFLICT,
+            "WF_MISSING_HISTORY",
+            "Exact same-transaction workflow history required",
+        ),
+        "WF_TASK_MISSING_AUDIT": (
+            status.HTTP_409_CONFLICT,
+            "WF_TASK_MISSING_AUDIT",
+            "Exact same-transaction task audit required",
+        ),
+        "WF_TASK_HISTORY_REQUIRED": (
+            status.HTTP_409_CONFLICT,
+            "WF_TASK_HISTORY_REQUIRED",
+            "Exact same-transaction task history required",
+        ),
+        "WF_TASK_ESCALATION_DENIED": (
+            status.HTTP_403_FORBIDDEN,
+            "WF_TASK_ESCALATION_DENIED",
+            "Not authorized to escalate workflow task",
+        ),
+        "WF_INST_CANCEL_DENIED": (
+            status.HTTP_403_FORBIDDEN,
+            "WF_INST_CANCEL_DENIED",
+            "Not authorized to cancel workflow instance",
         ),
         "COMMS_AUDIENCE_LOCKED": (
             status.HTTP_409_CONFLICT,
@@ -243,6 +280,62 @@ def add_cwf_audit_event(
             correlation_id=correlation_id_ctx.get("-"),
         )
     )
+
+
+def workflow_instance_audit_snapshot(inst: WorkflowInstance) -> dict[str, Any]:
+    """Canonical full-row audit snapshot matching `campusos_cwf_match_wf_instance_snapshot`."""
+    return {
+        "instance_code": inst.instance_code,
+        "definition_id": str(inst.definition_id),
+        "definition_version": inst.definition_version,
+        "target_domain": inst.target_domain,
+        "entity_type": inst.entity_type,
+        "entity_id": str(inst.entity_id),
+        "department_id": str(inst.department_id) if inst.department_id else None,
+        "title": inst.title,
+        "status": inst.status,
+        "current_step_order": inst.current_step_order,
+        "requester_user_id": str(inst.requester_user_id),
+        "completed_at_set": inst.completed_at is not None,
+        "cancelled_reason": inst.cancelled_reason,
+        "status_reason": inst.status_reason,
+        "domain_action_status": inst.domain_action_status,
+        "domain_action_type": inst.domain_action_type,
+        "domain_action_idempotency_key": inst.domain_action_idempotency_key,
+        "domain_action_attempt_count": inst.domain_action_attempt_count,
+        "domain_action_last_error": inst.domain_action_last_error,
+    }
+
+
+def workflow_task_audit_snapshot(task: WorkflowTask) -> dict[str, Any]:
+    """Canonical full-row audit snapshot matching `campusos_cwf_match_wf_task_snapshot`."""
+    return {
+        "instance_id": str(task.instance_id),
+        "step_id": str(task.step_id),
+        "step_order": task.step_order,
+        "assignment_type": task.assignment_type,
+        "assigned_role_key": task.assigned_role_key,
+        "assigned_department_id": (
+            str(task.assigned_department_id) if task.assigned_department_id else None
+        ),
+        "assigned_user_id": str(task.assigned_user_id) if task.assigned_user_id else None,
+        "required_domain_permission": task.required_domain_permission,
+        "status": task.status,
+        "escalated_to_role_key": task.escalated_to_role_key,
+        "escalation_reason": task.escalation_reason,
+        "acted_by_user_id": str(task.acted_by_user_id) if task.acted_by_user_id else None,
+        "decision_comment": task.decision_comment,
+        "decision_reason": task.decision_reason,
+    }
+
+
+def sanitize_domain_action_error(err: Exception) -> str:
+    """Produce a secret-free, bounded diagnostic summary for durable workflow retry state."""
+    if isinstance(err, CampusOSError):
+        return f"[{err.code}] {err.detail}"[:500]
+    if isinstance(err, DBAPIError):
+        return "[DB_CONFLICT] Domain database transaction failed; safe to inspect and retry."
+    return "[DOMAIN_ACTION_FAILED] External domain action did not complete."
 
 
 def actor_role_keys(identity: UserIdentity) -> tuple[str, ...]:

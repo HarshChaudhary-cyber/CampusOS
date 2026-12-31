@@ -1,5 +1,6 @@
 """Research Proposals, Versioning & Review Workflow service (`CAMPUSOS-021`)."""
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -1070,8 +1071,14 @@ class ResearchProposalsService:
         identity: UserIdentity,
         proposal_id: UUID,
         payload: ProposalDecisionRequest,
+        session: AsyncSession | None = None,
     ) -> ProposalDetailResponse:
-        async with self._db_manager.tenant_session(tenant_context) as db:
+        cm = (
+            nullcontext(session)
+            if session is not None
+            else self._db_manager.tenant_session(tenant_context)
+        )
+        async with cm as db:
             prop = (
                 await db.execute(
                     select(ResearchProposal)

@@ -13,6 +13,7 @@ from app.core.errors import CampusOSError
 from app.core.security import PermissionScope, UserIdentity
 from app.core.tenancy import TenantContext
 from app.database.session import DatabaseManager
+from app.modules.academics.models import Program
 from app.modules.access.dependencies import record_authz_denial
 from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
 from app.modules.admissions.models import Application as AdmissionApplication
@@ -26,6 +27,9 @@ from app.modules.comms_workflows.helpers import (
     raise_cwf_conflict,
     resolve_cwf_scope,
     resolve_eligible_role_users,
+    sanitize_domain_action_error,
+    workflow_instance_audit_snapshot,
+    workflow_task_audit_snapshot,
 )
 from app.modules.comms_workflows.models import (
     CommsAnnouncement,
@@ -42,6 +46,7 @@ from app.modules.comms_workflows.schemas import (
     WorkflowDefinitionCreateRequest,
     WorkflowDefinitionItem,
     WorkflowDefinitionListResponse,
+    WorkflowDomainReconcileRequest,
     WorkflowHistoryItem,
     WorkflowInstanceCancelRequest,
     WorkflowInstanceItem,
@@ -54,15 +59,25 @@ from app.modules.comms_workflows.schemas import (
     WorkflowTaskItem,
     WorkflowTaskListResponse,
 )
+from app.modules.examinations.access_helpers import assert_exam_access
 from app.modules.examinations.marks_results_service import ExaminationMarksResultsService
-from app.modules.examinations.models import ExaminationResult
+from app.modules.examinations.models import Examination, ExaminationResult
 from app.modules.examinations.schemas import ResultApproveRequest
+from app.modules.finance.access_helpers import (
+    acquire_tenant_finance_policy_lock,
+    get_tenant_finance_policy,
+)
 from app.modules.finance.models import FeePayment
 from app.modules.finance.payments_service import FinancePaymentsService
 from app.modules.finance.schemas import PaymentVerifyRequest
+from app.modules.research.helpers import has_staff_research_permission
 from app.modules.research.models import ResearchProposal
 from app.modules.research.proposals_service import ResearchProposalsService
 from app.modules.research.schemas import ProposalDecisionRequest
+
+_EXTERNAL_DOMAIN_ENTITIES = frozenset(
+    {"research_proposal", "admission_application", "fee_payment", "examination"}
+)
 
 
 class WorkflowService:
@@ -186,6 +201,12 @@ class WorkflowService:
             requester_user_id=inst.requester_user_id,
             completed_at=inst.completed_at,
             cancelled_reason=inst.cancelled_reason,
+            status_reason=inst.status_reason,
+            domain_action_status=inst.domain_action_status,  # type: ignore[arg-type]
+            domain_action_type=inst.domain_action_type,
+            domain_action_attempt_count=inst.domain_action_attempt_count,
+            domain_action_last_error=inst.domain_action_last_error,
+            domain_action_executed_at=inst.domain_action_executed_at,
             tasks=[
                 WorkflowTaskItem(
                     id=t.id,
@@ -488,7 +509,15 @@ class WorkflowService:
         if entity_type == "admission_application":
             row = (
                 await db.execute(
-                    select(AdmissionApplication.id).where(
+                    select(AdmissionApplication.id, Program.department_id)
+                    .join(
+                        Program,
+                        and_(
+                            Program.tenant_id == AdmissionApplication.tenant_id,
+                            Program.id == AdmissionApplication.program_id,
+                        ),
+                    )
+                    .where(
                         AdmissionApplication.tenant_id == tenant_id,
                         AdmissionApplication.id == entity_id,
                     )
@@ -501,7 +530,7 @@ class WorkflowService:
                     title="Target admission application not found",
                     detail="Referenced admission application does not exist in this institution.",
                 )
-            return None
+            return row[1]
         if entity_type == "fee_payment":
             row = (
                 await db.execute(
@@ -625,6 +654,8 @@ class WorkflowService:
                     detail="Workflow definition must have step 1 configured.",
                 )
 
+            clean_comment = (payload.comment or "").strip() or None
+            start_reason = clean_comment[:255] if clean_comment else None
             wf_code = await allocate_cwf_code(
                 db,
                 tenant_id=tenant_context.tenant_id,
@@ -647,6 +678,12 @@ class WorkflowService:
                 requester_user_id=identity.user_id,
                 requester_membership_id=identity.membership_id,
                 updated_by_user_id=identity.user_id,
+                status_reason=start_reason,
+                domain_action_status=(
+                    "pending"
+                    if payload.entity_type in _EXTERNAL_DOMAIN_ENTITIES
+                    else "not_required"
+                ),
             )
             db.add(inst)
             try:
@@ -664,6 +701,8 @@ class WorkflowService:
                     required_domain_permission=step1.required_domain_permission,
                     status="pending",
                     due_at=due_at,
+                    created_by_user_id=identity.user_id,
+                    updated_by_user_id=identity.user_id,
                 )
                 db.add(task)
                 await db.flush()
@@ -678,7 +717,8 @@ class WorkflowService:
                         to_status="in_progress",
                         step_order=1,
                         actor_user_id=identity.user_id,
-                        comment=payload.comment,
+                        comment=clean_comment,
+                        reason=start_reason,
                         snapshot_json={
                             "definition_key": def_obj.definition_key,
                             "version": def_obj.version_number,
@@ -693,7 +733,8 @@ class WorkflowService:
                     entity_id=inst.id,
                     action="workflow_instance.started",
                     actor_user_id=identity.user_id,
-                    new_snapshot={"status": "in_progress", "current_step_order": 1},
+                    reason=start_reason,
+                    new_snapshot=workflow_instance_audit_snapshot(inst),
                 )
                 add_cwf_audit_event(
                     db,
@@ -702,7 +743,7 @@ class WorkflowService:
                     entity_id=task.id,
                     action="workflow_task.assigned",
                     actor_user_id=identity.user_id,
-                    new_snapshot={"status": "pending", "step_order": 1},
+                    new_snapshot=workflow_task_audit_snapshot(task),
                 )
                 await db.flush()
 
@@ -911,8 +952,313 @@ class WorkflowService:
                 items=items, total=total, limit=limit, offset=offset
             )
 
-    async def _bridge_external_domain_action(
+    async def _after_domain_action_hook(
         self,
+        *,
+        inst: WorkflowInstance,
+        task: WorkflowTask,
+        action: str,
+    ) -> None:
+        """Internal orchestration hook (no-op in production; testable failure seam)."""
+        _ = (inst, task, action)
+
+    async def _assert_domain_action_permission(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        inst: WorkflowInstance,
+    ) -> None:
+        if inst.entity_type == "research_proposal":
+            prop_dept = (
+                await db.execute(
+                    select(ResearchProposal.department_id).where(
+                        ResearchProposal.tenant_id == tenant_context.tenant_id,
+                        ResearchProposal.id == inst.entity_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if prop_dept is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="RESEARCH_PROPOSAL_NOT_FOUND",
+                    title="Research proposal not found",
+                    detail="Research proposal was not found.",
+                )
+            if not has_staff_research_permission(identity, "research.proposal.decide", prop_dept):
+                await self._deny(
+                    identity=identity,
+                    tenant_id=tenant_context.tenant_id,
+                    action="workflow.domain_action.denied",
+                    resource_type="research_proposal",
+                    resource_id=str(inst.entity_id),
+                    reason="Actor lacks research.proposal.decide for proposal department.",
+                )
+        elif inst.entity_type == "admission_application":
+            row = (
+                await db.execute(
+                    select(AdmissionApplication.id, Program.department_id)
+                    .join(
+                        Program,
+                        and_(
+                            Program.tenant_id == AdmissionApplication.tenant_id,
+                            Program.id == AdmissionApplication.program_id,
+                        ),
+                    )
+                    .where(
+                        AdmissionApplication.tenant_id == tenant_context.tenant_id,
+                        AdmissionApplication.id == inst.entity_id,
+                    )
+                )
+            ).one_or_none()
+            if row is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="APPLICATION_NOT_FOUND",
+                    title="Application Not Found",
+                    detail="Application not found in this university.",
+                )
+            dec = evaluate_institutional_authorization(
+                identity=identity,
+                permission="admissions.application.decide",
+                target=ResourceTarget(tenant_id=tenant_context.tenant_id, department_id=row[1]),
+            )
+            if not dec.allowed:
+                await self._deny(
+                    identity=identity,
+                    tenant_id=tenant_context.tenant_id,
+                    action="workflow.domain_action.denied",
+                    resource_type="admission_application",
+                    resource_id=str(inst.entity_id),
+                    reason=dec.reason,
+                )
+        elif inst.entity_type == "fee_payment":
+            dec = evaluate_institutional_authorization(
+                identity=identity,
+                permission="finance.payment.verify",
+                target=ResourceTarget(tenant_id=tenant_context.tenant_id),
+            )
+            if not dec.allowed:
+                await self._deny(
+                    identity=identity,
+                    tenant_id=tenant_context.tenant_id,
+                    action="workflow.domain_action.denied",
+                    resource_type="fee_payment",
+                    resource_id=str(inst.entity_id),
+                    reason=dec.reason,
+                )
+        elif inst.entity_type == "examination":
+            exam = (
+                await db.execute(
+                    select(Examination).where(
+                        Examination.tenant_id == tenant_context.tenant_id,
+                        Examination.id == inst.entity_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if exam is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="EXAM_NOT_FOUND",
+                    title="Examination Not Found",
+                    detail="Examination does not exist.",
+                )
+            await assert_exam_access(
+                db,
+                identity=identity,
+                tenant_id=tenant_context.tenant_id,
+                permission="exams.results.approve",
+                exam=exam,
+                db_manager=self._db_manager,
+            )
+
+    async def _inspect_domain_entity_state(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: UUID,
+        entity_type: str,
+        entity_id: UUID,
+        intended_action: str,
+    ) -> tuple[str, str, object | None]:
+        """
+        Inspect authoritative domain state inside the shared transaction.
+
+        Returns `(state_kind, current_status, locked_obj)` where `state_kind` is one of:
+        - `'ready'`: ready to invoke domain service
+        - `'already_matching'`: domain entity is already in exact target terminal state
+        - `'conflicting'`: domain entity is finalized in a conflicting terminal state
+        - `'invalid_precondition'`: entity exists in a non-actionable state
+        """
+        if entity_type == "research_proposal":
+            prop = (
+                await db.execute(
+                    select(ResearchProposal)
+                    .where(
+                        ResearchProposal.tenant_id == tenant_id,
+                        ResearchProposal.id == entity_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if prop is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="RESEARCH_PROPOSAL_NOT_FOUND",
+                    title="Research proposal not found",
+                    detail="Research proposal was not found.",
+                )
+            target = "approved" if intended_action == "approve" else "rejected"
+            if prop.status == target:
+                return ("already_matching", prop.status, prop)
+            if prop.status in ("approved", "rejected"):
+                return ("conflicting", prop.status, prop)
+            if prop.status in ("submitted", "under_review"):
+                return ("ready", prop.status, prop)
+            return ("invalid_precondition", prop.status, prop)
+
+        if entity_type == "admission_application":
+            app_obj = (
+                await db.execute(
+                    select(AdmissionApplication)
+                    .where(
+                        AdmissionApplication.tenant_id == tenant_id,
+                        AdmissionApplication.id == entity_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if app_obj is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="APPLICATION_NOT_FOUND",
+                    title="Application Not Found",
+                    detail="Application not found in this university.",
+                )
+            target = "approved" if intended_action == "approve" else "rejected"
+            if app_obj.status == target:
+                return ("already_matching", app_obj.status, app_obj)
+            if app_obj.status in ("approved", "rejected", "withdrawn"):
+                return ("conflicting", app_obj.status, app_obj)
+            if app_obj.status == "under_review":
+                return ("ready", app_obj.status, app_obj)
+            return ("invalid_precondition", app_obj.status, app_obj)
+
+        if entity_type == "fee_payment":
+            await acquire_tenant_finance_policy_lock(db, tenant_id=tenant_id, exclusive=False)
+            pay = (
+                await db.execute(
+                    select(FeePayment)
+                    .where(
+                        FeePayment.tenant_id == tenant_id,
+                        FeePayment.id == entity_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if pay is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="FINANCE_PAYMENT_NOT_FOUND",
+                    title="Payment Not Found",
+                    detail="Payment record was not found in this institution.",
+                )
+            if pay.status == "verified":
+                return ("already_matching", pay.status, pay)
+            if pay.status in ("rejected", "reversed"):
+                return ("conflicting", pay.status, pay)
+            return ("ready", pay.status, pay)
+
+        if entity_type == "examination":
+            exam = (
+                await db.execute(
+                    select(Examination)
+                    .where(
+                        Examination.tenant_id == tenant_id,
+                        Examination.id == entity_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if exam is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="EXAM_NOT_FOUND",
+                    title="Examination Not Found",
+                    detail="Examination does not exist.",
+                )
+            all_res = (
+                (
+                    await db.execute(
+                        select(ExaminationResult)
+                        .where(
+                            ExaminationResult.tenant_id == tenant_id,
+                            ExaminationResult.examination_id == entity_id,
+                        )
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not all_res:
+                return ("invalid_precondition", "no_results", exam)
+            pending_unpub = [
+                r for r in all_res if not r.is_published and r.approval_status == "pending"
+            ]
+            if pending_unpub:
+                return ("ready", exam.status, exam)
+            if all(r.approval_status in ("approved", "withheld") for r in all_res):
+                return ("already_matching", "approved", exam)
+            return ("invalid_precondition", exam.status, exam)
+
+        return ("ready", "unknown", None)
+
+    async def _assert_domain_maker_checker_on_reconcile(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: UUID,
+        identity: UserIdentity,
+        entity_type: str,
+        domain_obj: object | None,
+        action: str,
+    ) -> None:
+        if entity_type == "research_proposal" and isinstance(domain_obj, ResearchProposal):
+            if identity.user_id == domain_obj.submitted_by_user_id:
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="RESEARCH_SELF_DECISION_FORBIDDEN",
+                    title="Self-approval forbidden",
+                    detail="Submitting researcher cannot decide or reconcile their own proposal.",
+                )
+        elif (
+            entity_type == "admission_application"
+            and isinstance(domain_obj, AdmissionApplication)
+            and action == "approve"
+            and identity.user_id in (domain_obj.created_by_user_id, domain_obj.submitted_by_user_id)
+        ):
+            raise CampusOSError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="MAKER_CHECKER_VIOLATION",
+                title="Maker-Checker Violation",
+                detail="Users cannot approve applications they created or submitted.",
+            )
+        elif entity_type == "fee_payment" and isinstance(domain_obj, FeePayment):
+            policy = await get_tenant_finance_policy(db, tenant_id=tenant_id, lock_mode="for_share")
+            allow_self = policy.allow_self_payment_verification if policy is not None else False
+            if not allow_self and domain_obj.recorded_by_user_id == identity.user_id:
+                raise CampusOSError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    code="FINANCE_SELF_VERIFICATION_FORBIDDEN",
+                    title="Maker-Checker Separation Violation",
+                    detail="The staff member who recorded this payment cannot verify it.",
+                )
+
+    async def _execute_domain_action_in_tx(
+        self,
+        db: AsyncSession,
         *,
         tenant_context: TenantContext,
         identity: UserIdentity,
@@ -922,8 +1268,8 @@ class WorkflowService:
         comment: str | None,
     ) -> None:
         """
-        Execute controlled domain integration inside the authoritative domain service
-        whenever a final workflow approval/rejection applies to an external module entity.
+        Execute controlled domain integration inside the SAME database transaction
+        (`session=db`) as the workflow task/instance transition.
 
         Preserves every domain module's RBAC, maker-checker, RLS, locks, and audit triggers.
         """
@@ -938,6 +1284,7 @@ class WorkflowService:
                     decision_reason=comment or f"Decided via institutional workflow ({decision}).",
                     applicant_feedback=comment,
                 ),
+                session=db,
             )
         elif entity_type == "admission_application" and action in ("approve", "reject"):
             decision = "approved" if action == "approve" else "rejected"
@@ -946,6 +1293,7 @@ class WorkflowService:
                 tenant_ctx=tenant_context,
                 application_id=entity_id,
                 payload=ApplicationDecisionRequest(decision=decision, notes=comment),
+                session=db,
             )
         elif entity_type == "fee_payment" and action == "approve":
             await FinancePaymentsService(self._db_manager).verify_payment(
@@ -956,29 +1304,73 @@ class WorkflowService:
                     auto_allocate=True,
                     verification_note=comment or "Verified via institutional workflow.",
                 ),
+                session=db,
             )
         elif entity_type == "examination" and action == "approve":
-            async with self._db_manager.tenant_session(tenant_context) as db:
-                cand_ids = list(
-                    (
-                        await db.execute(
-                            select(ExaminationResult.candidate_id).where(
-                                ExaminationResult.tenant_id == tenant_context.tenant_id,
-                                ExaminationResult.examination_id == entity_id,
-                                ExaminationResult.is_published.is_(False),
-                            )
+            cand_ids = list(
+                (
+                    await db.execute(
+                        select(ExaminationResult.candidate_id).where(
+                            ExaminationResult.tenant_id == tenant_context.tenant_id,
+                            ExaminationResult.examination_id == entity_id,
+                            ExaminationResult.is_published.is_(False),
                         )
                     )
-                    .scalars()
-                    .all()
                 )
-            if cand_ids:
-                await ExaminationMarksResultsService(self._db_manager).approve_results(
-                    identity=identity,
-                    tenant_ctx=tenant_context,
-                    examination_id=entity_id,
-                    payload=ResultApproveRequest(candidate_ids=cand_ids),
+                .scalars()
+                .all()
+            )
+            await ExaminationMarksResultsService(self._db_manager).approve_results(
+                identity=identity,
+                tenant_ctx=tenant_context,
+                examination_id=entity_id,
+                payload=ResultApproveRequest(candidate_ids=cand_ids),
+                session=db,
+            )
+
+    async def _record_domain_action_failure(
+        self,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        instance_id: UUID,
+        action_type: str,
+        idempotency_key: str,
+        error_summary: str,
+    ) -> None:
+        """Persist non-secret retryable failure state while keeping workflow in_progress."""
+        async with self._db_manager.tenant_session(tenant_context) as db:
+            inst = (
+                await db.execute(
+                    select(WorkflowInstance)
+                    .where(
+                        WorkflowInstance.tenant_id == tenant_context.tenant_id,
+                        WorkflowInstance.id == instance_id,
+                    )
+                    .with_for_update()
                 )
+            ).scalar_one_or_none()
+            if inst is None or inst.status != "in_progress":
+                return
+            prev_snap = workflow_instance_audit_snapshot(inst)
+            inst.domain_action_status = "failed_retryable"
+            inst.domain_action_type = action_type
+            inst.domain_action_idempotency_key = idempotency_key
+            inst.domain_action_attempt_count = int(inst.domain_action_attempt_count or 0) + 1
+            inst.domain_action_last_error = error_summary[:500]
+            inst.updated_by_user_id = identity.user_id
+            add_cwf_audit_event(
+                db,
+                tenant_id=tenant_context.tenant_id,
+                entity_type="workflow_instance",
+                entity_id=inst.id,
+                action="workflow_instance.domain_action_failed",
+                actor_user_id=identity.user_id,
+                reason=error_summary[:255],
+                previous_snapshot=prev_snap,
+                new_snapshot=workflow_instance_audit_snapshot(inst),
+            )
+            await db.flush()
 
     def _is_actor_eligible_for_task(
         self,
@@ -1039,374 +1431,583 @@ class WorkflowService:
         task_id: UUID,
         payload: WorkflowTaskActionRequest,
     ) -> WorkflowInstanceItem:
-        # Step 1: Preflight authorization, assignment, maker-checker, and whether this is
-        # the final approval/rejection on an external module entity.
-        bridge_info: tuple[str, UUID, bool] | None = None
-        async with self._db_manager.tenant_session(tenant_context) as pre_db:
-            pre_task = (
-                await pre_db.execute(
-                    select(WorkflowTask).where(
-                        WorkflowTask.tenant_id == tenant_context.tenant_id,
-                        WorkflowTask.id == task_id,
+        failure_record: tuple[UUID, str, str, str] | None = None
+        raised_err: Exception | None = None
+
+        try:
+            # Canonical lock order inside ONE PostgreSQL transaction:
+            # workflow_instances -> workflow_tasks -> domain entities / comms_announcements
+            async with self._db_manager.tenant_session(tenant_context) as db:
+                task_peek = (
+                    await db.execute(
+                        select(WorkflowTask.instance_id).where(
+                            WorkflowTask.tenant_id == tenant_context.tenant_id,
+                            WorkflowTask.id == task_id,
+                        )
                     )
-                )
-            ).scalar_one_or_none()
-            if pre_task is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="WF_TASK_NOT_FOUND",
-                    title="Workflow task not found",
-                    detail="Workflow task was not found.",
-                )
-            pre_inst = (
-                await pre_db.execute(
-                    select(WorkflowInstance).where(
-                        WorkflowInstance.tenant_id == tenant_context.tenant_id,
-                        WorkflowInstance.id == pre_task.instance_id,
+                ).scalar_one_or_none()
+                if task_peek is None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        code="WF_TASK_NOT_FOUND",
+                        title="Workflow task not found",
+                        detail="Workflow task was not found.",
                     )
-                )
-            ).scalar_one()
-            pre_def = (
-                await pre_db.execute(
-                    select(WorkflowDefinition).where(
-                        WorkflowDefinition.tenant_id == tenant_context.tenant_id,
-                        WorkflowDefinition.id == pre_inst.definition_id,
+
+                inst = (
+                    await db.execute(
+                        select(WorkflowInstance)
+                        .where(
+                            WorkflowInstance.tenant_id == tenant_context.tenant_id,
+                            WorkflowInstance.id == task_peek,
+                        )
+                        .with_for_update()
                     )
+                ).scalar_one()
+                task = (
+                    await db.execute(
+                        select(WorkflowTask)
+                        .where(
+                            WorkflowTask.tenant_id == tenant_context.tenant_id,
+                            WorkflowTask.id == task_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                def_obj = (
+                    await db.execute(
+                        select(WorkflowDefinition).where(
+                            WorkflowDefinition.tenant_id == tenant_context.tenant_id,
+                            WorkflowDefinition.id == inst.definition_id,
+                        )
+                    )
+                ).scalar_one()
+                step_obj = (
+                    await db.execute(
+                        select(WorkflowStep).where(
+                            WorkflowStep.tenant_id == tenant_context.tenant_id,
+                            WorkflowStep.id == task.step_id,
+                        )
+                    )
+                ).scalar_one()
+
+                if task.status not in ("pending", "escalated") or inst.status != "in_progress":
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="WF_TASK_NOT_OPEN",
+                        title="Workflow task already processed",
+                        detail=f"Cannot act on workflow task in '{task.status}' status.",
+                    )
+
+                if def_obj.require_maker_checker and inst.requester_user_id == identity.user_id:
+                    await self._deny(
+                        identity=identity,
+                        tenant_id=tenant_context.tenant_id,
+                        action="workflow.task.maker_checker_denied",
+                        resource_type="workflow_task",
+                        resource_id=str(task_id),
+                        reason="Maker-checker violation: requester cannot decide their own task.",
+                    )
+                err = self._is_actor_eligible_for_task(identity=identity, task=task, inst=inst)
+                if err:
+                    await self._deny(
+                        identity=identity,
+                        tenant_id=tenant_context.tenant_id,
+                        action="workflow.task.act_denied",
+                        resource_type="workflow_task",
+                        resource_id=str(task_id),
+                        reason=err,
+                    )
+
+                if (
+                    payload.action == "return_for_correction"
+                    and not step_obj.allow_return_for_correction
+                ):
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="WF_RETURN_NOT_ALLOWED",
+                        title="Return for correction disabled",
+                        detail="This workflow step does not permit returning for correction.",
+                    )
+
+                next_step: WorkflowStep | None = None
+                if payload.action == "approve":
+                    next_step = (
+                        await db.execute(
+                            select(WorkflowStep).where(
+                                WorkflowStep.tenant_id == tenant_context.tenant_id,
+                                WorkflowStep.definition_id == inst.definition_id,
+                                WorkflowStep.step_order == task.step_order + 1,
+                            )
+                        )
+                    ).scalar_one_or_none()
+
+                will_finalize_external = (
+                    inst.entity_type in ("research_proposal", "admission_application")
+                    and (
+                        payload.action == "reject"
+                        or (payload.action == "approve" and next_step is None)
+                    )
+                ) or (
+                    inst.entity_type in ("fee_payment", "examination")
+                    and payload.action == "approve"
+                    and next_step is None
                 )
-            ).scalar_one()
-            if pre_def.require_maker_checker and pre_inst.requester_user_id == identity.user_id:
-                await self._deny(
+
+                now = datetime.now(UTC)
+                prev_inst_snap = workflow_instance_audit_snapshot(inst)
+                prev_task_snap = workflow_task_audit_snapshot(task)
+                prev_inst_status = inst.status
+                clean_comment = (payload.comment or "").strip() or None
+                clean_reason = (payload.reason or "").strip()[:255] or None
+                eff_reason = clean_reason or (clean_comment[:255] if clean_comment else None)
+
+                if will_finalize_external:
+                    await self._assert_domain_action_permission(
+                        db,
+                        tenant_context=tenant_context,
+                        identity=identity,
+                        inst=inst,
+                    )
+                    target_label = "approved" if payload.action == "approve" else "rejected"
+                    action_type = f"{inst.entity_type}.{target_label}"
+                    idem_key = f"cwf:{inst.id}:{task.id}:{payload.action}"
+
+                    try:
+                        (
+                            state_kind,
+                            cur_domain_status,
+                            domain_obj,
+                        ) = await self._inspect_domain_entity_state(
+                            db,
+                            tenant_id=tenant_context.tenant_id,
+                            entity_type=inst.entity_type,
+                            entity_id=inst.entity_id,
+                            intended_action=payload.action,
+                        )
+                        if state_kind == "conflicting":
+                            raise CampusOSError(
+                                status_code=status.HTTP_409_CONFLICT,
+                                code="WF_DOMAIN_ENTITY_CONFLICT",
+                                title="Domain entity already finalized in conflicting state",
+                                detail=(
+                                    f"Target {inst.entity_type} is already finalized as "
+                                    f"'{cur_domain_status}'."
+                                ),
+                            )
+                        if state_kind == "already_matching":
+                            await self._assert_domain_maker_checker_on_reconcile(
+                                db,
+                                tenant_id=tenant_context.tenant_id,
+                                identity=identity,
+                                entity_type=inst.entity_type,
+                                domain_obj=domain_obj,
+                                action=payload.action,
+                            )
+                            domain_outcome = "reconciled"
+                        else:
+                            await self._execute_domain_action_in_tx(
+                                db,
+                                tenant_context=tenant_context,
+                                identity=identity,
+                                entity_type=inst.entity_type,
+                                entity_id=inst.entity_id,
+                                action=payload.action,
+                                comment=clean_comment or clean_reason,
+                            )
+                            domain_outcome = "succeeded"
+
+                        await self._after_domain_action_hook(
+                            inst=inst, task=task, action=payload.action
+                        )
+                        inst.domain_action_status = domain_outcome
+                        inst.domain_action_type = action_type
+                        inst.domain_action_idempotency_key = idem_key
+                        inst.domain_action_attempt_count = (
+                            int(inst.domain_action_attempt_count or 0) + 1
+                        )
+                        inst.domain_action_last_error = None
+                        inst.domain_action_executed_at = now
+                    except CampusOSError as dom_err:
+                        if dom_err.status_code != status.HTTP_403_FORBIDDEN:
+                            failure_record = (
+                                inst.id,
+                                action_type,
+                                idem_key,
+                                sanitize_domain_action_error(dom_err),
+                            )
+                        raised_err = dom_err
+                        raise
+                    except Exception as dom_err:
+                        failure_record = (
+                            inst.id,
+                            action_type,
+                            idem_key,
+                            sanitize_domain_action_error(dom_err),
+                        )
+                        raised_err = dom_err
+                        raise
+
+                task.acted_by_user_id = identity.user_id
+                task.updated_by_user_id = identity.user_id
+                task.acted_at = now
+                task.decision_comment = clean_comment
+                task.decision_reason = clean_reason
+
+                if payload.action == "approve":
+                    task.status = "approved"
+                    if next_step is not None:
+                        inst.current_step_order = next_step.step_order
+                        inst.status_reason = eff_reason
+                        inst.updated_by_user_id = identity.user_id
+                        hist_event = "approved"
+                        inst_action = "workflow_instance.step_approved"
+                    else:
+                        inst.status = "approved"
+                        inst.completed_at = now
+                        inst.status_reason = eff_reason
+                        inst.updated_by_user_id = identity.user_id
+                        hist_event = "approved"
+                        inst_action = "workflow_instance.approved"
+                elif payload.action == "reject":
+                    task.status = "rejected"
+                    inst.status = "rejected"
+                    inst.completed_at = now
+                    inst.status_reason = eff_reason
+                    inst.updated_by_user_id = identity.user_id
+                    if inst.entity_type in ("fee_payment", "examination"):
+                        inst.domain_action_status = "not_required"
+                        inst.domain_action_last_error = None
+                    hist_event = "rejected"
+                    inst_action = "workflow_instance.rejected"
+                else:
+                    task.status = "returned"
+                    inst.status = "returned_for_correction"
+                    inst.status_reason = eff_reason
+                    inst.updated_by_user_id = identity.user_id
+                    hist_event = "returned"
+                    inst_action = "workflow_instance.returned"
+
+                try:
+                    await db.flush()
+                    if inst.entity_type == "comms_announcement" and inst.status in (
+                        "approved",
+                        "rejected",
+                    ):
+                        ann = (
+                            await db.execute(
+                                select(CommsAnnouncement)
+                                .where(
+                                    CommsAnnouncement.tenant_id == tenant_context.tenant_id,
+                                    CommsAnnouncement.id == inst.entity_id,
+                                )
+                                .with_for_update()
+                            )
+                        ).scalar_one_or_none()
+                        if ann is not None and ann.status == "pending_approval":
+                            ann.status = inst.status
+                            ann.reviewer_comments = clean_comment or clean_reason
+                            ann.updated_by_user_id = identity.user_id
+                            if inst.status == "approved":
+                                ann.approved_by_user_id = identity.user_id
+                                ann.approved_at = now
+                            add_cwf_audit_event(
+                                db,
+                                tenant_id=tenant_context.tenant_id,
+                                entity_type="announcement",
+                                entity_id=ann.id,
+                                action=f"announcement.{ann.status}",
+                                actor_user_id=identity.user_id,
+                                reason=eff_reason,
+                                previous_snapshot={"status": "pending_approval"},
+                                new_snapshot={"status": ann.status},
+                            )
+
+                    db.add(
+                        WorkflowHistory(
+                            tenant_id=tenant_context.tenant_id,
+                            instance_id=inst.id,
+                            task_id=task.id,
+                            event_type=hist_event,
+                            from_status=prev_inst_status,
+                            to_status=inst.status,
+                            step_order=task.step_order,
+                            actor_user_id=identity.user_id,
+                            comment=clean_comment,
+                            reason=eff_reason,
+                            snapshot_json={
+                                "task_status": task.status,
+                                "step_order": task.step_order,
+                                "domain_action_status": inst.domain_action_status,
+                            },
+                        )
+                    )
+                    add_cwf_audit_event(
+                        db,
+                        tenant_id=tenant_context.tenant_id,
+                        entity_type="workflow_task",
+                        entity_id=task.id,
+                        action=f"workflow_task.{task.status}",
+                        actor_user_id=identity.user_id,
+                        reason=eff_reason,
+                        previous_snapshot=prev_task_snap,
+                        new_snapshot=workflow_task_audit_snapshot(task),
+                    )
+                    add_cwf_audit_event(
+                        db,
+                        tenant_id=tenant_context.tenant_id,
+                        entity_type="workflow_instance",
+                        entity_id=inst.id,
+                        action=inst_action,
+                        actor_user_id=identity.user_id,
+                        reason=eff_reason,
+                        previous_snapshot=prev_inst_snap,
+                        new_snapshot=workflow_instance_audit_snapshot(inst),
+                    )
+
+                    next_task: WorkflowTask | None = None
+                    if next_step is not None:
+                        next_task = WorkflowTask(
+                            tenant_id=tenant_context.tenant_id,
+                            instance_id=inst.id,
+                            step_id=next_step.id,
+                            step_order=next_step.step_order,
+                            assignment_type=next_step.assignment_type,
+                            assigned_role_key=next_step.assigned_role_key,
+                            assigned_department_id=next_step.assigned_department_id
+                            or inst.department_id,
+                            assigned_user_id=next_step.assigned_user_id,
+                            required_domain_permission=next_step.required_domain_permission,
+                            status="pending",
+                            due_at=now + timedelta(hours=def_obj.sla_hours),
+                            created_by_user_id=identity.user_id,
+                            updated_by_user_id=identity.user_id,
+                        )
+                        db.add(next_task)
+                        await db.flush()
+                        add_cwf_audit_event(
+                            db,
+                            tenant_id=tenant_context.tenant_id,
+                            entity_type="workflow_task",
+                            entity_id=next_task.id,
+                            action="workflow_task.assigned",
+                            actor_user_id=identity.user_id,
+                            new_snapshot=workflow_task_audit_snapshot(next_task),
+                        )
+                        db.add(
+                            WorkflowHistory(
+                                tenant_id=tenant_context.tenant_id,
+                                instance_id=inst.id,
+                                task_id=next_task.id,
+                                event_type="task_assigned",
+                                from_status=inst.status,
+                                to_status=inst.status,
+                                step_order=next_step.step_order,
+                                actor_user_id=identity.user_id,
+                                comment=(
+                                    f"Advanced to step {next_step.step_order}: {next_step.name}"
+                                ),
+                            )
+                        )
+
+                    await db.flush()
+
+                    if next_task is not None:
+                        recs = await self._resolve_task_recipients(
+                            db, tenant_id=tenant_context.tenant_id, task=next_task
+                        )
+                        recs = [uid for uid in recs if uid != inst.requester_user_id]
+                        await dispatch_internal_notifications(
+                            db,
+                            tenant_id=tenant_context.tenant_id,
+                            recipient_user_ids=recs,
+                            category="workflow_task",
+                            priority="normal",
+                            is_mandatory=False,
+                            title=f"Approval Needed [{inst.instance_code}]",
+                            body=(
+                                f"Step {next_task.step_order} awaiting review for '{inst.title}'."
+                            ),
+                            entity_type="workflow_task",
+                            entity_id=next_task.id,
+                            action_url="/workspace/communications",
+                            dedupe_key=f"wf_task:{next_task.id}",
+                            source_event_type="workflow.task.assigned",
+                            actor_user_id=identity.user_id,
+                        )
+                    else:
+                        await dispatch_internal_notifications(
+                            db,
+                            tenant_id=tenant_context.tenant_id,
+                            recipient_user_ids=[inst.requester_user_id],
+                            category="workflow_task",
+                            priority="high" if inst.status == "rejected" else "normal",
+                            is_mandatory=False,
+                            title=(
+                                f"Workflow {inst.status.replace('_', ' ').title()} "
+                                f"[{inst.instance_code}]"
+                            ),
+                            body=payload.comment
+                            or f"Your workflow '{inst.title}' is now '{inst.status}'.",
+                            entity_type="workflow_instance",
+                            entity_id=inst.id,
+                            action_url="/workspace/communications",
+                            dedupe_key=f"wf_outcome:{inst.id}:{inst.status}",
+                            source_event_type=f"workflow.instance.{inst.status}",
+                            actor_user_id=identity.user_id,
+                        )
+                    return await self._build_instance_item(db, inst)
+                except DBAPIError as exc:
+                    if will_finalize_external:
+                        target_label = "approved" if payload.action == "approve" else "rejected"
+                        failure_record = (
+                            inst.id,
+                            f"{inst.entity_type}.{target_label}",
+                            f"cwf:{inst.id}:{task.id}:{payload.action}",
+                            sanitize_domain_action_error(exc),
+                        )
+                    raise
+                except Exception as post_err:
+                    if will_finalize_external and failure_record is None:
+                        target_label = "approved" if payload.action == "approve" else "rejected"
+                        failure_record = (
+                            inst.id,
+                            f"{inst.entity_type}.{target_label}",
+                            f"cwf:{inst.id}:{task.id}:{payload.action}",
+                            sanitize_domain_action_error(post_err),
+                        )
+                    raised_err = post_err
+                    raise
+        except Exception as exc:
+            if failure_record is not None:
+                f_inst_id, f_act_type, f_idem, f_msg = failure_record
+                await self._record_domain_action_failure(
+                    tenant_context=tenant_context,
                     identity=identity,
-                    tenant_id=tenant_context.tenant_id,
-                    action="workflow.task.maker_checker_denied",
-                    resource_type="workflow_task",
-                    resource_id=str(task_id),
-                    reason="Maker-checker violation: requester cannot decide their own task.",
+                    instance_id=f_inst_id,
+                    action_type=f_act_type,
+                    idempotency_key=f_idem,
+                    error_summary=f_msg,
                 )
-            err = self._is_actor_eligible_for_task(identity=identity, task=pre_task, inst=pre_inst)
-            if err:
-                await self._deny(
-                    identity=identity,
-                    tenant_id=tenant_context.tenant_id,
-                    action="workflow.task.act_denied",
-                    resource_type="workflow_task",
-                    resource_id=str(task_id),
-                    reason=err,
-                )
+            if isinstance(exc, CampusOSError):
+                raise
+            if isinstance(exc, DBAPIError):
+                raise_cwf_conflict(exc, fallback_detail="Unable to process workflow task action.")
+            if raised_err is not None and isinstance(raised_err, CampusOSError):
+                raise raised_err from exc
+            raise CampusOSError(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                code="WF_ORCHESTRATION_FAILED",
+                title="Workflow processing interrupted",
+                detail=(
+                    "Workflow action did not complete safely; any domain change was rolled back "
+                    "and the workflow remains open for retry."
+                ),
+            ) from exc
 
-            next_step_exists = (
-                await pre_db.execute(
-                    select(WorkflowStep.id).where(
-                        WorkflowStep.tenant_id == tenant_context.tenant_id,
-                        WorkflowStep.definition_id == pre_inst.definition_id,
-                        WorkflowStep.step_order == pre_task.step_order + 1,
-                    )
-                )
-            ).scalar_one_or_none()
-            will_finalize_external = pre_inst.entity_type in (
-                "research_proposal",
-                "admission_application",
-                "fee_payment",
-                "examination",
-            ) and (
-                payload.action == "reject"
-                or (payload.action == "approve" and next_step_exists is None)
-            )
-            if will_finalize_external:
-                bridge_info = (pre_inst.entity_type, pre_inst.entity_id, True)
-
-        # Execute authoritative external module action before updating workflow ledger so
-        # any domain invariant / trigger failure cleanly aborts before workflow state changes.
-        if bridge_info is not None:
-            etype, eid, _ = bridge_info
-            await self._bridge_external_domain_action(
-                tenant_context=tenant_context,
-                identity=identity,
-                entity_type=etype,
-                entity_id=eid,
-                action=payload.action,
-                comment=payload.comment or payload.reason,
-            )
-
-        # Canonical lock order: workflow_instances -> workflow_tasks -> comms_announcements
+    async def reconcile_domain_action(
+        self,
+        *,
+        tenant_context: TenantContext,
+        identity: UserIdentity,
+        instance_id: UUID,
+        payload: WorkflowDomainReconcileRequest,
+    ) -> WorkflowInstanceItem:
+        """
+        Safely retry or reconcile an external domain-linked workflow step by verifying
+        authoritative domain state under `FOR UPDATE` locking and executing or reconciling
+        inside a single atomic transaction.
+        """
         async with self._db_manager.tenant_session(tenant_context) as db:
-            task_peek = (
-                await db.execute(
-                    select(WorkflowTask.instance_id).where(
-                        WorkflowTask.tenant_id == tenant_context.tenant_id,
-                        WorkflowTask.id == task_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            if task_peek is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="WF_TASK_NOT_FOUND",
-                    title="Workflow task not found",
-                    detail="Workflow task was not found.",
-                )
-
             inst = (
                 await db.execute(
                     select(WorkflowInstance)
                     .where(
                         WorkflowInstance.tenant_id == tenant_context.tenant_id,
-                        WorkflowInstance.id == task_peek,
+                        WorkflowInstance.id == instance_id,
                     )
                     .with_for_update()
                 )
-            ).scalar_one()
-            task = (
-                await db.execute(
-                    select(WorkflowTask)
-                    .where(
-                        WorkflowTask.tenant_id == tenant_context.tenant_id,
-                        WorkflowTask.id == task_id,
-                    )
-                    .with_for_update()
+            ).scalar_one_or_none()
+            if inst is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="WF_INST_NOT_FOUND",
+                    title="Workflow instance not found",
+                    detail="Workflow instance was not found.",
                 )
-            ).scalar_one()
-            def_obj = (
-                await db.execute(
-                    select(WorkflowDefinition).where(
-                        WorkflowDefinition.tenant_id == tenant_context.tenant_id,
-                        WorkflowDefinition.id == inst.definition_id,
-                    )
+            if inst.entity_type not in _EXTERNAL_DOMAIN_ENTITIES:
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="WF_NO_EXTERNAL_DOMAIN_ACTION",
+                    title="No external domain action configured",
+                    detail="This workflow instance does not bridge to an external domain entity.",
                 )
-            ).scalar_one()
-            step_obj = (
-                await db.execute(
-                    select(WorkflowStep).where(
-                        WorkflowStep.tenant_id == tenant_context.tenant_id,
-                        WorkflowStep.id == task.step_id,
+            if inst.status in ("approved", "rejected") and inst.domain_action_status in (
+                "succeeded",
+                "reconciled",
+            ):
+                expected_final = "approved" if payload.action == "approve" else "rejected"
+                if inst.status != expected_final:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="WF_DOMAIN_ACTION_ALREADY_FINALIZED",
+                        title="Workflow already finalized with different outcome",
+                        detail=f"Workflow is already '{inst.status}'.",
                     )
+                return await self._build_instance_item(db, inst)
+            if inst.status != "in_progress":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="WF_INST_NOT_RECONCILABLE",
+                    title="Workflow cannot be reconciled",
+                    detail=f"Workflow in '{inst.status}' status cannot be reconciled.",
                 )
-            ).scalar_one()
 
-            if task.status not in ("pending", "escalated") or inst.status != "in_progress":
+            open_task = (
+                await db.execute(
+                    select(WorkflowTask).where(
+                        WorkflowTask.tenant_id == tenant_context.tenant_id,
+                        WorkflowTask.instance_id == inst.id,
+                        WorkflowTask.status.in_(["pending", "escalated"]),
+                    )
+                )
+            ).scalar_one_or_none()
+            if open_task is None:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
                     code="WF_TASK_NOT_OPEN",
-                    title="Workflow task already processed",
-                    detail=f"Cannot act on workflow task in '{task.status}' status.",
+                    title="No open task for reconciliation",
+                    detail="No active workflow task is open on this instance.",
                 )
-            if (
-                payload.action == "return_for_correction"
-                and not step_obj.allow_return_for_correction
-            ):
+            next_step_exists = (
+                await db.execute(
+                    select(WorkflowStep.id).where(
+                        WorkflowStep.tenant_id == tenant_context.tenant_id,
+                        WorkflowStep.definition_id == inst.definition_id,
+                        WorkflowStep.step_order == open_task.step_order + 1,
+                    )
+                )
+            ).scalar_one_or_none()
+            if payload.action == "approve" and next_step_exists is not None:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
-                    code="WF_RETURN_NOT_ALLOWED",
-                    title="Return for correction disabled",
-                    detail="This workflow step does not permit returning for correction.",
+                    code="WF_NOT_FINAL_STEP",
+                    title="Workflow not at final approval step",
+                    detail="Complete intermediate workflow steps before final reconciliation.",
                 )
+            open_task_id = open_task.id
 
-            now = datetime.now(UTC)
-            prev_inst_status = inst.status
-            prev_task_status = task.status
-            task.acted_by_user_id = identity.user_id
-            task.acted_at = now
-            task.decision_comment = payload.comment
-            task.decision_reason = payload.reason
-
-            next_step: WorkflowStep | None = None
-            if payload.action == "approve":
-                task.status = "approved"
-                next_step = (
-                    await db.execute(
-                        select(WorkflowStep).where(
-                            WorkflowStep.tenant_id == tenant_context.tenant_id,
-                            WorkflowStep.definition_id == inst.definition_id,
-                            WorkflowStep.step_order == task.step_order + 1,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if next_step is not None:
-                    inst.current_step_order = next_step.step_order
-                    inst.updated_by_user_id = identity.user_id
-                    hist_event = "approved"
-                else:
-                    inst.status = "approved"
-                    inst.completed_at = now
-                    inst.updated_by_user_id = identity.user_id
-                    hist_event = "approved"
-            elif payload.action == "reject":
-                task.status = "rejected"
-                inst.status = "rejected"
-                inst.completed_at = now
-                inst.updated_by_user_id = identity.user_id
-                hist_event = "rejected"
-            else:
-                task.status = "returned"
-                inst.status = "returned_for_correction"
-                inst.updated_by_user_id = identity.user_id
-                hist_event = "returned"
-
-            try:
-                await db.flush()
-                if inst.entity_type == "comms_announcement" and inst.status in (
-                    "approved",
-                    "rejected",
-                ):
-                    ann = (
-                        await db.execute(
-                            select(CommsAnnouncement)
-                            .where(
-                                CommsAnnouncement.tenant_id == tenant_context.tenant_id,
-                                CommsAnnouncement.id == inst.entity_id,
-                            )
-                            .with_for_update()
-                        )
-                    ).scalar_one_or_none()
-                    if ann is not None and ann.status == "pending_approval":
-                        ann.status = inst.status
-                        ann.reviewer_comments = payload.comment or payload.reason
-                        ann.updated_by_user_id = identity.user_id
-                        if inst.status == "approved":
-                            ann.approved_by_user_id = identity.user_id
-                            ann.approved_at = now
-                        add_cwf_audit_event(
-                            db,
-                            tenant_id=tenant_context.tenant_id,
-                            entity_type="announcement",
-                            entity_id=ann.id,
-                            action=f"announcement.{ann.status}",
-                            actor_user_id=identity.user_id,
-                            reason=payload.reason or payload.comment,
-                            previous_snapshot={"status": "pending_approval"},
-                            new_snapshot={"status": ann.status},
-                        )
-
-                db.add(
-                    WorkflowHistory(
-                        tenant_id=tenant_context.tenant_id,
-                        instance_id=inst.id,
-                        task_id=task.id,
-                        event_type=hist_event,
-                        from_status=prev_inst_status,
-                        to_status=inst.status,
-                        step_order=task.step_order,
-                        actor_user_id=identity.user_id,
-                        comment=payload.comment,
-                        reason=payload.reason,
-                        snapshot_json={"task_status": task.status, "step_order": task.step_order},
-                    )
-                )
-                add_cwf_audit_event(
-                    db,
-                    tenant_id=tenant_context.tenant_id,
-                    entity_type="workflow_task",
-                    entity_id=task.id,
-                    action=f"workflow_task.{task.status}",
-                    actor_user_id=identity.user_id,
-                    reason=payload.reason or payload.comment,
-                    previous_snapshot={"status": prev_task_status},
-                    new_snapshot={"status": task.status},
-                )
-                add_cwf_audit_event(
-                    db,
-                    tenant_id=tenant_context.tenant_id,
-                    entity_type="workflow_instance",
-                    entity_id=inst.id,
-                    action=f"workflow_instance.{hist_event}",
-                    actor_user_id=identity.user_id,
-                    reason=payload.reason or payload.comment,
-                    previous_snapshot={"status": prev_inst_status},
-                    new_snapshot={
-                        "status": inst.status,
-                        "current_step_order": inst.current_step_order,
-                    },
-                )
-
-                next_task: WorkflowTask | None = None
-                if next_step is not None:
-                    next_task = WorkflowTask(
-                        tenant_id=tenant_context.tenant_id,
-                        instance_id=inst.id,
-                        step_id=next_step.id,
-                        step_order=next_step.step_order,
-                        assignment_type=next_step.assignment_type,
-                        assigned_role_key=next_step.assigned_role_key,
-                        assigned_department_id=next_step.assigned_department_id
-                        or inst.department_id,
-                        assigned_user_id=next_step.assigned_user_id,
-                        required_domain_permission=next_step.required_domain_permission,
-                        status="pending",
-                        due_at=now + timedelta(hours=def_obj.sla_hours),
-                    )
-                    db.add(next_task)
-                    await db.flush()
-                    add_cwf_audit_event(
-                        db,
-                        tenant_id=tenant_context.tenant_id,
-                        entity_type="workflow_task",
-                        entity_id=next_task.id,
-                        action="workflow_task.assigned",
-                        actor_user_id=identity.user_id,
-                        new_snapshot={"status": "pending", "step_order": next_step.step_order},
-                    )
-                    db.add(
-                        WorkflowHistory(
-                            tenant_id=tenant_context.tenant_id,
-                            instance_id=inst.id,
-                            task_id=next_task.id,
-                            event_type="task_assigned",
-                            from_status=inst.status,
-                            to_status=inst.status,
-                            step_order=next_step.step_order,
-                            actor_user_id=identity.user_id,
-                            comment=f"Advanced to step {next_step.step_order}: {next_step.name}",
-                        )
-                    )
-
-                await db.flush()
-
-                # Notify requester on outcome or next approver on advancement
-                if next_task is not None:
-                    recs = await self._resolve_task_recipients(
-                        db, tenant_id=tenant_context.tenant_id, task=next_task
-                    )
-                    recs = [uid for uid in recs if uid != inst.requester_user_id]
-                    await dispatch_internal_notifications(
-                        db,
-                        tenant_id=tenant_context.tenant_id,
-                        recipient_user_ids=recs,
-                        category="workflow_task",
-                        priority="normal",
-                        is_mandatory=False,
-                        title=f"Approval Needed [{inst.instance_code}]",
-                        body=f"Step {next_task.step_order} awaiting review for '{inst.title}'.",
-                        entity_type="workflow_task",
-                        entity_id=next_task.id,
-                        action_url="/workspace/communications",
-                        dedupe_key=f"wf_task:{next_task.id}",
-                        source_event_type="workflow.task.assigned",
-                        actor_user_id=identity.user_id,
-                    )
-                else:
-                    await dispatch_internal_notifications(
-                        db,
-                        tenant_id=tenant_context.tenant_id,
-                        recipient_user_ids=[inst.requester_user_id],
-                        category="workflow_task",
-                        priority="high" if inst.status == "rejected" else "normal",
-                        is_mandatory=False,
-                        title=(
-                            f"Workflow {inst.status.replace('_', ' ').title()} "
-                            f"[{inst.instance_code}]"
-                        ),
-                        body=payload.comment
-                        or f"Your workflow '{inst.title}' is now '{inst.status}'.",
-                        entity_type="workflow_instance",
-                        entity_id=inst.id,
-                        action_url="/workspace/communications",
-                        dedupe_key=f"wf_outcome:{inst.id}:{inst.status}",
-                        source_event_type=f"workflow.instance.{inst.status}",
-                        actor_user_id=identity.user_id,
-                    )
-                return await self._build_instance_item(db, inst)
-            except DBAPIError as exc:
-                raise_cwf_conflict(exc, fallback_detail="Unable to process workflow task action.")
+        return await self.act_on_task(
+            tenant_context=tenant_context,
+            identity=identity,
+            task_id=open_task_id,
+            payload=WorkflowTaskActionRequest(
+                action=payload.action,
+                comment=payload.comment,
+                reason=payload.reason,
+            ),
+        )
 
     async def resubmit_instance(
         self,
@@ -1462,7 +2063,11 @@ class WorkflowService:
                     )
                 )
             ).scalar_one()
+            prev_inst_snap = workflow_instance_audit_snapshot(inst)
+            clean_comment = (payload.comment or "").strip() or None
+            eff_reason = clean_comment[:255] if clean_comment else None
             inst.status = "in_progress"
+            inst.status_reason = eff_reason
             inst.updated_by_user_id = identity.user_id
 
             try:
@@ -1478,6 +2083,8 @@ class WorkflowService:
                     required_domain_permission=step_obj.required_domain_permission,
                     status="pending",
                     due_at=datetime.now(UTC) + timedelta(hours=72),
+                    created_by_user_id=identity.user_id,
+                    updated_by_user_id=identity.user_id,
                 )
                 db.add(new_task)
                 await db.flush()
@@ -1491,7 +2098,8 @@ class WorkflowService:
                         to_status="in_progress",
                         step_order=inst.current_step_order,
                         actor_user_id=identity.user_id,
-                        comment=payload.comment,
+                        comment=clean_comment,
+                        reason=eff_reason,
                     )
                 )
                 add_cwf_audit_event(
@@ -1501,8 +2109,9 @@ class WorkflowService:
                     entity_id=inst.id,
                     action="workflow_instance.resubmitted",
                     actor_user_id=identity.user_id,
-                    previous_snapshot={"status": "returned_for_correction"},
-                    new_snapshot={"status": "in_progress"},
+                    reason=eff_reason,
+                    previous_snapshot=prev_inst_snap,
+                    new_snapshot=workflow_instance_audit_snapshot(inst),
                 )
                 add_cwf_audit_event(
                     db,
@@ -1511,7 +2120,7 @@ class WorkflowService:
                     entity_id=new_task.id,
                     action="workflow_task.reassigned",
                     actor_user_id=identity.user_id,
-                    new_snapshot={"status": "pending", "step_order": new_task.step_order},
+                    new_snapshot=workflow_task_audit_snapshot(new_task),
                 )
                 await db.flush()
                 return await self._build_instance_item(db, inst)
@@ -1578,19 +2187,28 @@ class WorkflowService:
                 .scalars()
                 .all()
             )
+            prev_inst_snap = workflow_instance_audit_snapshot(inst)
             prev = inst.status
             now = datetime.now(UTC)
+            eff_reason = payload.reason.strip()[:255]
             inst.status = "cancelled"
             inst.completed_at = now
             inst.cancelled_by_user_id = identity.user_id
-            inst.cancelled_reason = payload.reason
+            inst.cancelled_reason = payload.reason.strip()
+            inst.status_reason = eff_reason
             inst.updated_by_user_id = identity.user_id
+            if inst.entity_type in _EXTERNAL_DOMAIN_ENTITIES and inst.domain_action_status in (
+                "pending",
+                "failed_retryable",
+            ):
+                inst.domain_action_status = "not_required"
 
             try:
                 for ot in open_tasks:
-                    old_ts = ot.status
+                    prev_ot_snap = workflow_task_audit_snapshot(ot)
                     ot.status = "cancelled"
-                    ot.decision_reason = payload.reason
+                    ot.decision_reason = eff_reason
+                    ot.updated_by_user_id = identity.user_id
                     add_cwf_audit_event(
                         db,
                         tenant_id=tenant_context.tenant_id,
@@ -1598,9 +2216,9 @@ class WorkflowService:
                         entity_id=ot.id,
                         action="workflow_task.cancelled",
                         actor_user_id=identity.user_id,
-                        reason=payload.reason,
-                        previous_snapshot={"status": old_ts},
-                        new_snapshot={"status": "cancelled"},
+                        reason=eff_reason,
+                        previous_snapshot=prev_ot_snap,
+                        new_snapshot=workflow_task_audit_snapshot(ot),
                     )
                 db.add(
                     WorkflowHistory(
@@ -1612,7 +2230,7 @@ class WorkflowService:
                         to_status="cancelled",
                         step_order=inst.current_step_order,
                         actor_user_id=identity.user_id,
-                        reason=payload.reason,
+                        reason=eff_reason,
                     )
                 )
                 add_cwf_audit_event(
@@ -1622,9 +2240,9 @@ class WorkflowService:
                     entity_id=inst.id,
                     action="workflow_instance.cancelled",
                     actor_user_id=identity.user_id,
-                    reason=payload.reason,
-                    previous_snapshot={"status": prev},
-                    new_snapshot={"status": "cancelled"},
+                    reason=eff_reason,
+                    previous_snapshot=prev_inst_snap,
+                    new_snapshot=workflow_instance_audit_snapshot(inst),
                 )
                 await db.flush()
                 return await self._build_instance_item(db, inst)
@@ -1667,6 +2285,19 @@ class WorkflowService:
                     .with_for_update()
                 )
             ).scalar_one()
+            dept_anchor = task.assigned_department_id or inst.department_id
+            if not (
+                has_cwf_permission(identity, "workflow.definition.manage", dept_anchor)
+                or has_cwf_permission(identity, "workflow.report.view", dept_anchor)
+            ):
+                await self._deny(
+                    identity=identity,
+                    tenant_id=tenant_context.tenant_id,
+                    action="workflow.task.escalate_denied",
+                    resource_type="workflow_task",
+                    resource_id=str(task_id),
+                    reason="Missing workflow escalation permission for task scope.",
+                )
             if task.status != "pending":
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1674,11 +2305,13 @@ class WorkflowService:
                     title="Task cannot be escalated",
                     detail=f"Cannot escalate task in '{task.status}' status.",
                 )
+            prev_task_snap = workflow_task_audit_snapshot(task)
             now = datetime.now(UTC)
             task.status = "escalated"
             task.escalated_at = now
             task.escalated_to_role_key = payload.escalate_to_role_key
             task.escalation_reason = payload.reason
+            task.updated_by_user_id = identity.user_id
             try:
                 db.add(
                     WorkflowHistory(
@@ -1702,11 +2335,8 @@ class WorkflowService:
                     action="workflow_task.escalated",
                     actor_user_id=identity.user_id,
                     reason=payload.reason,
-                    previous_snapshot={"status": "pending"},
-                    new_snapshot={
-                        "status": "escalated",
-                        "escalated_to_role_key": payload.escalate_to_role_key,
-                    },
+                    previous_snapshot=prev_task_snap,
+                    new_snapshot=workflow_task_audit_snapshot(task),
                 )
                 await db.flush()
                 esc_users = await resolve_eligible_role_users(

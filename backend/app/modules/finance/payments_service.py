@@ -1,4 +1,5 @@
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -481,8 +482,14 @@ class FinancePaymentsService:
         tenant_ctx: TenantContext,
         payment_id: UUID,
         payload: PaymentVerifyRequest,
+        session: AsyncSession | None = None,
     ) -> FeePaymentItem:
-        async with self._db_manager.tenant_session(tenant_ctx) as db:
+        cm = (
+            nullcontext(session)
+            if session is not None
+            else self._db_manager.tenant_session(tenant_ctx)
+        )
+        async with cm as db:
             # Lock hierarchy: policy shared lock & row FOR SHARE BEFORE fee_payments FOR UPDATE.
             await acquire_tenant_finance_policy_lock(
                 db, tenant_id=tenant_ctx.tenant_id, exclusive=False

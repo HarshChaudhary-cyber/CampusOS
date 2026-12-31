@@ -47,6 +47,7 @@ from app.modules.comms_workflows.schemas import (
     WorkflowDefinitionListResponse,
     WorkflowDefinitionStatus,
     WorkflowDomain,
+    WorkflowDomainReconcileRequest,
     WorkflowInstanceCancelRequest,
     WorkflowInstanceItem,
     WorkflowInstanceListResponse,
@@ -640,6 +641,24 @@ async def escalate_workflow_task(
         tenant_context=ctx.tenant_ctx,
         identity=ctx.identity,
         task_id=task_id,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/workflows/instances/{instance_id}/reconcile-domain-action",
+    response_model=WorkflowInstanceItem,
+)
+async def reconcile_workflow_domain_action(
+    instance_id: UUID,
+    payload: WorkflowDomainReconcileRequest,
+    ctx: AuthorizedTenantContext = _DEP_WF_TASK_ACT,
+    svc: WorkflowService = Depends(_wf_svc),  # noqa: B008
+) -> WorkflowInstanceItem:
+    return await svc.reconcile_domain_action(
+        tenant_context=ctx.tenant_ctx,
+        identity=ctx.identity,
+        instance_id=instance_id,
         payload=payload,
     )
 

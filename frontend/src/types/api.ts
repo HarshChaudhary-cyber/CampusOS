@@ -3342,6 +3342,12 @@ export type WorkflowTaskStatus =
   | "returned"
   | "cancelled"
   | "escalated";
+export type DomainActionStatus =
+  | "not_required"
+  | "pending"
+  | "succeeded"
+  | "failed_retryable"
+  | "reconciled";
 
 export interface AnnouncementAttachmentRef {
   ref_code: string;
@@ -3529,6 +3535,12 @@ export interface WorkflowInstanceItem {
   requester_user_id: string;
   completed_at: string | null;
   cancelled_reason: string | null;
+  status_reason?: string | null;
+  domain_action_status?: DomainActionStatus;
+  domain_action_type?: string | null;
+  domain_action_attempt_count?: number;
+  domain_action_last_error?: string | null;
+  domain_action_executed_at?: string | null;
   tasks: WorkflowTaskItem[];
   history: WorkflowHistoryItem[];
   created_at: string;

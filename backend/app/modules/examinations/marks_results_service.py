@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -517,10 +518,10 @@ class ExaminationMarksResultsService:
                 mark_filters.append(ExaminationMark.candidate_id.in_(payload.candidate_ids))
 
             marks = (
-                await db.execute(
-                    select(ExaminationMark).where(*mark_filters).with_for_update()
-                )
-            ).scalars().all()
+                (await db.execute(select(ExaminationMark).where(*mark_filters).with_for_update()))
+                .scalars()
+                .all()
+            )
             if not marks:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -640,9 +641,7 @@ class ExaminationMarksResultsService:
             )
             .where(*filters)
         )
-        total = (
-            await db.execute(select(func.count()).select_from(base_q.subquery()))
-        ).scalar_one()
+        total = (await db.execute(select(func.count()).select_from(base_q.subquery()))).scalar_one()
         rows = (
             await db.execute(
                 base_q.order_by(Student.student_number.asc()).limit(limit).offset(offset)
@@ -782,15 +781,19 @@ class ExaminationMarksResultsService:
                 else None
             )
             components = (
-                await db.execute(
-                    select(ExaminationAssessmentComponent)
-                    .where(
-                        ExaminationAssessmentComponent.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationAssessmentComponent.examination_id == exam.id,
+                (
+                    await db.execute(
+                        select(ExaminationAssessmentComponent)
+                        .where(
+                            ExaminationAssessmentComponent.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationAssessmentComponent.examination_id == exam.id,
+                        )
+                        .order_by(ExaminationAssessmentComponent.display_order.asc())
                     )
-                    .order_by(ExaminationAssessmentComponent.display_order.asc())
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
 
             cand_filters = [
                 ExaminationCandidate.tenant_id == tenant_ctx.tenant_id,
@@ -802,10 +805,14 @@ class ExaminationMarksResultsService:
                 cand_filters.append(ExaminationCandidate.id.in_(payload.candidate_ids))
 
             cands = (
-                await db.execute(
-                    select(ExaminationCandidate).where(*cand_filters).with_for_update()
+                (
+                    await db.execute(
+                        select(ExaminationCandidate).where(*cand_filters).with_for_update()
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             if not cands:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -815,13 +822,17 @@ class ExaminationMarksResultsService:
                 )
 
             all_marks = (
-                await db.execute(
-                    select(ExaminationMark).where(
-                        ExaminationMark.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationMark.examination_id == exam.id,
+                (
+                    await db.execute(
+                        select(ExaminationMark).where(
+                            ExaminationMark.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationMark.examination_id == exam.id,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             marks_by_cand: dict[UUID, dict[UUID, ExaminationMark]] = {}
             for m in all_marks:
                 marks_by_cand.setdefault(m.candidate_id, {})[m.component_id] = m
@@ -924,8 +935,14 @@ class ExaminationMarksResultsService:
         tenant_ctx: TenantContext,
         examination_id: UUID,
         payload: ResultApproveRequest,
+        session: AsyncSession | None = None,
     ) -> list[ExaminationResultItem]:
-        async with self._db_manager.tenant_session(tenant_ctx) as db:
+        cm = (
+            nullcontext(session)
+            if session is not None
+            else self._db_manager.tenant_session(tenant_ctx)
+        )
+        async with cm as db:
             exam = (
                 await db.execute(
                     select(Examination)
@@ -969,8 +986,10 @@ class ExaminationMarksResultsService:
                 res_filters.append(ExaminationResult.candidate_id.in_(payload.candidate_ids))
 
             results = (
-                await db.execute(select(ExaminationResult).where(*res_filters).with_for_update())
-            ).scalars().all()
+                (await db.execute(select(ExaminationResult).where(*res_filters).with_for_update()))
+                .scalars()
+                .all()
+            )
             if not results:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -981,14 +1000,18 @@ class ExaminationMarksResultsService:
 
             withhold_set = set(payload.withhold_candidate_ids or ())
             marks_rows = (
-                await db.execute(
-                    select(ExaminationMark).where(
-                        ExaminationMark.tenant_id == tenant_ctx.tenant_id,
-                        ExaminationMark.examination_id == exam.id,
-                        ExaminationMark.candidate_id.in_([r.candidate_id for r in results]),
+                (
+                    await db.execute(
+                        select(ExaminationMark).where(
+                            ExaminationMark.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationMark.examination_id == exam.id,
+                            ExaminationMark.candidate_id.in_([r.candidate_id for r in results]),
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             marks_by_cand: dict[UUID, list[ExaminationMark]] = {}
             for m in marks_rows:
                 marks_by_cand.setdefault(m.candidate_id, []).append(m)
@@ -1058,6 +1081,11 @@ class ExaminationMarksResultsService:
                 reason=payload.notes,
             )
             await db.flush()
+            if session is not None:
+                items, _ = await self._hydrate_result_items(
+                    db, tenant_id=tenant_ctx.tenant_id, examination_id=examination_id
+                )
+                return items
 
         items, _ = await self._hydrate_result_items_tx(
             tenant_ctx=tenant_ctx, examination_id=examination_id
@@ -1109,8 +1137,10 @@ class ExaminationMarksResultsService:
                 res_filters.append(ExaminationResult.candidate_id.in_(payload.candidate_ids))
 
             results = (
-                await db.execute(select(ExaminationResult).where(*res_filters).with_for_update())
-            ).scalars().all()
+                (await db.execute(select(ExaminationResult).where(*res_filters).with_for_update()))
+                .scalars()
+                .all()
+            )
             if not results:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,

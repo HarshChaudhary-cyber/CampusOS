@@ -376,6 +376,20 @@ export async function escalateWorkflowTask(
   );
 }
 
+export async function reconcileWorkflowDomainAction(
+  instanceId: string,
+  payload: { action: "approve" | "reject"; comment?: string | null; reason?: string | null }
+): Promise<WorkflowInstanceItem> {
+  return apiRequest<WorkflowInstanceItem>(
+    `/comms-workflows/workflows/instances/${instanceId}/reconcile-domain-action`,
+    {
+      method: "POST",
+      body: payload,
+      requireCsrf: true,
+    }
+  );
+}
+
 export async function fetchCommsAuditEvents(): Promise<{
   items: CommsWorkflowAuditEventItem[];
   total: number;
