@@ -2286,17 +2286,14 @@ class WorkflowService:
                 )
             ).scalar_one()
             dept_anchor = task.assigned_department_id or inst.department_id
-            if not (
-                has_cwf_permission(identity, "workflow.definition.manage", dept_anchor)
-                or has_cwf_permission(identity, "workflow.report.view", dept_anchor)
-            ):
+            if not has_cwf_permission(identity, "workflow.task.manage", dept_anchor):
                 await self._deny(
                     identity=identity,
                     tenant_id=tenant_context.tenant_id,
                     action="workflow.task.escalate_denied",
                     resource_type="workflow_task",
                     resource_id=str(task_id),
-                    reason="Missing workflow escalation permission for task scope.",
+                    reason="Missing workflow.task.manage permission for task scope.",
                 )
             if task.status != "pending":
                 raise CampusOSError(

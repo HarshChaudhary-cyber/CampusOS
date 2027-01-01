@@ -162,6 +162,11 @@ def raise_cwf_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             "WF_TASK_DUE_DATE_DENIED",
             "Not authorized to change workflow task due date",
         ),
+        "WF_TASK_MEMBERSHIP_INVALID": (
+            status.HTTP_403_FORBIDDEN,
+            "WF_TASK_MEMBERSHIP_INVALID",
+            "Actor lacks an active institutional membership",
+        ),
         "WF_TASK_TIMESTAMP_INVALID": (
             status.HTTP_409_CONFLICT,
             "WF_TASK_TIMESTAMP_INVALID",

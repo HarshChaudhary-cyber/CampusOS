@@ -1,8 +1,8 @@
 # CampusOS — Communication, Workflows & Analytics Architecture (`CAMPUSOS-022`)
 
-> **Milestone**: `CAMPUSOS-022` + `022R` + `022S` — Communication, Workflows & Analytics Foundation & Integrity Hardening (M12)
+> **Milestone**: `CAMPUSOS-022` + `022R` + `022S` + `022T` — Communication, Workflows & Analytics Foundation & Integrity Hardening (M12)
 >
-> **Status**: `CAMPUSOS-022`, `022R`, and `022S` implemented and verified against FastAPI + PostgreSQL 16 (tracked in `IMPLEMENTATION_STATUS.md`).
+> **Status**: `CAMPUSOS-022`, `022R`, `022S`, and `022T` implemented and verified against FastAPI + PostgreSQL 16 (tracked in `IMPLEMENTATION_STATUS.md`).
 
 ---
 
@@ -16,9 +16,9 @@
 
 ---
 
-## 2. Database Schema & Security (`20261230_0039` + `20261230_0040` + `20261230_0041`)
+## 2. Database Schema & Security (`20261230_0039`..`20261230_0042`)
 
-Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants. Migration `20261230_0040` adds tamper-resistant `campusos_internal.cwf_consumed_events` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges, append-only mutation trigger), durable orchestration state columns + `ck_wf_inst_domain_finality` on `workflow_instances`, `created_by_user_id`/`updated_by_user_id` on `workflow_tasks`, and `SECURITY DEFINER SET search_path = pg_catalog, public` deferred triggers. Migration `20261230_0041` upgrades snapshot matching and synchronous lifecycle triggers to verify exact timezone-aware `TIMESTAMPTZ` values (`completed_at`, `domain_action_executed_at`, `due_at`, `escalated_at`, `acted_at`) plus `updated_by_user_id`, `cancelled_by_user_id`, `created_by_user_id`, `summary`, and `requester_membership_id`, and enforces audited `workflow_task.due_date_updated` provenance:
+Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants. Migration `20261230_0040` adds tamper-resistant `campusos_internal.cwf_consumed_events` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges, append-only mutation trigger), durable orchestration state columns + `ck_wf_inst_domain_finality` on `workflow_instances`, `created_by_user_id`/`updated_by_user_id` on `workflow_tasks`, and `SECURITY DEFINER SET search_path = pg_catalog, public` deferred triggers. Migration `20261230_0041` upgrades snapshot matching and synchronous lifecycle triggers to verify exact timezone-aware `TIMESTAMPTZ` values (`completed_at`, `domain_action_executed_at`, `due_at`, `escalated_at`, `acted_at`) plus `updated_by_user_id`, `cancelled_by_user_id`, `created_by_user_id`, `summary`, and `requester_membership_id`, and enforces audited `workflow_task.due_date_updated` provenance. Migration `20261230_0042` removes `workflow.report.view` from PostgreSQL write authorization in `campusos_enforce_wf_task_rules()`, enforces the dedicated `workflow.task.manage` permission for both `due_at` updates and `escalated` transitions, and hardens `campusos_has_cwf_permission()` plus synchronous task triggers to require `m.revoked_at IS NULL` and `mra.revoked_at IS NULL`:
 
 | Table | Role & Grants (`campusos_app`) | Core Security & Integrity Invariants |
 | :--- | :--- | :--- |
@@ -26,7 +26,7 @@ Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL 
 | `workflow_definitions` | `SELECT, INSERT, UPDATE` | Unique `(tenant_id, definition_key, version_number)`; partial unique `uq_wf_def_one_active_per_key`; immutable key/version/domain & active policy fields. |
 | `workflow_steps` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_wf_step_rules` locks parent definition `FOR UPDATE` and forbids step edits unless parent `status = 'draft'`. |
 | `workflow_instances` | `SELECT, INSERT, UPDATE` | Partial unique `uq_wf_inst_active_entity`; partial unique `uq_wf_inst_tenant_domain_idem`; `ck_wf_inst_domain_finality` blocking `approved`/`rejected` finality while domain action is pending/failed; terminal & timestamp immutability (`completed_at`, `domain_action_executed_at`, cancellation metadata); deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, `status_reason`, 24-field `OLD`/`NEW` JSONB snapshots (including exact `TIMESTAMPTZ` matchers), matching `workflow_history`, and 1-to-1 consumption via `campusos_internal.cwf_consumed_events`. |
-| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active membership + `FOR SHARE OF mra` `workflow.task.act` + optional `required_domain_permission` + escalation/cancellation/due-date authz + maker-checker (`acted_by_user_id <> requester_user_id`) + `acted_at`/`escalated_at`/`due_at` invariants; deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action (`due_date_updated`, decisions, escalation, cancellation), reason, 19-field `OLD`/`NEW` JSONB snapshots (including exact `due_at`, `escalated_at`, `acted_at`), matching `workflow_history`, and 1-to-1 event consumption. |
+| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active non-revoked membership + `FOR SHARE OF mra` non-revoked `workflow.task.act` + optional `required_domain_permission` + dedicated `workflow.task.manage` (`due_at` & escalation authorization, keeping `workflow.report.view` strictly read-only) + `workflow.definition.manage` cancellation + maker-checker (`acted_by_user_id <> requester_user_id`) + `acted_at`/`escalated_at`/`due_at` invariants; deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action (`due_date_updated`, decisions, escalation, cancellation), reason, 19-field `OLD`/`NEW` JSONB snapshots (including exact `due_at`, `escalated_at`, `acted_at`), matching `workflow_history`, and 1-to-1 event consumption. |
 | `workflow_history` | `SELECT, INSERT` (append-only) | `created_txid xid8` trigger stamp; `trg_prevent_cwf_wf_hist_mutation` blocks all `UPDATE`/`DELETE`. |
 | `comms_announcements` | `SELECT, INSERT, UPDATE` | `trg_enforce_comms_announcement_rules` enforces attachment reference safety, department-scoped staff restriction (`COMMS_ANNOUNCEMENT_SCOPE_DENIED`), approval gating, and maker-checker self-approval denial. |
 | `comms_announcement_audiences` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_comms_audience_rules` locks parent announcement `FOR SHARE` and rejects mutations once `published` or `archived`. |
@@ -39,14 +39,15 @@ Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL 
 
 ## 3. RBAC Permissions & Audience Rules
 
-14 canonical permissions added in `COMMS_WORKFLOW_ANALYTICS_PERMISSION_CATALOG` (mapped with least privilege across institutional roles; never granted to `PLATFORM_SUPER_ADMIN`):
+15 canonical permissions added in `COMMS_WORKFLOW_ANALYTICS_PERMISSION_CATALOG` (mapped with least privilege across institutional roles; never granted to `PLATFORM_SUPER_ADMIN`):
 
 - **Communication**: `comms.announcement.view`, `comms.announcement.manage`, `comms.announcement.publish`, `comms.announcement.audience.manage`, `comms.notification.self`, `comms.notification.send`
-- **Workflows**: `workflow.definition.view`, `workflow.definition.manage`, `workflow.task.view`, `workflow.task.act`, `workflow.report.view`
+- **Workflows**: `workflow.definition.view`, `workflow.definition.manage`, `workflow.task.view`, `workflow.task.act`, `workflow.task.manage`, `workflow.report.view`
 - **Analytics**: `analytics.self.view`, `analytics.department.view`, `analytics.institution.view`
 
 ### Security Boundaries Enforced Server-Side
-- `DEPARTMENT_HEAD` holds department-scoped `comms.announcement.manage`/`publish` and `analytics.department.view`; PostgreSQL trigger and service validation reject attempts to create/publish `institution`-wide announcements or query sibling departments.
+- `workflow.task.manage` separates task deadline (`due_at`) and SLA escalation governance (`UNIVERSITY_ADMIN`, `REGISTRAR`, and department-scoped `DEPARTMENT_HEAD`) from `workflow.definition.manage` (workflow templates), `workflow.task.act` (assigned task decisions), and strictly read-only `workflow.report.view` (never authorizing task writes; excluded from `FACULTY`, `STUDENT`, and finance/HR/exam/placement/student-support/research/maintenance roles).
+- `DEPARTMENT_HEAD` holds department-scoped `comms.announcement.manage`/`publish`, `workflow.task.manage`, and `analytics.department.view`; PostgreSQL trigger and service validation reject attempts to manage sibling-department or campus-wide tasks, create/publish `institution`-wide announcements, or query sibling departments.
 - Students and non-managing staff cannot see non-published drafts, out-of-audience notices (enforced identically on both list and detail endpoints), `internal_notes`, or `reviewer_comments`.
 
 ---
@@ -93,7 +94,7 @@ All analytics endpoints compute live SQL aggregates bounded by `window_days` (`1
 - **Context**: `GET /context-options`
 - **Announcements**: `GET /announcements`, `GET /announcements/{id}`, `POST /announcements`, `PATCH /announcements/{id}`, `POST /announcements/{id}/submit`, `POST /announcements/{id}/decide`, `POST /announcements/{id}/publish`, `POST /announcements/{id}/archive`, `POST /announcements/{id}/acknowledge`
 - **Notifications & Preferences**: `GET /notifications`, `POST /notifications/{id}/read`, `POST /notifications/read-all`, `GET /notifications/preferences`, `PUT /notifications/preferences`, `POST /notifications/dispatch`
-- **Workflows & Audit**: `GET/POST /workflows/definitions`, `POST /workflows/definitions/{id}/activate`, `POST /workflows/definitions/{id}/deprecate`, `GET/POST /workflows/instances`, `POST /workflows/instances/{id}/resubmit`, `POST /workflows/instances/{id}/cancel`, `POST /workflows/instances/{id}/reconcile-domain-action`, `GET /workflows/tasks`, `POST /workflows/tasks/{id}/act`, `POST /workflows/tasks/{id}/escalate`, `GET /audit-events`
+- **Workflows & Audit**: `GET/POST /workflows/definitions`, `POST /workflows/definitions/{id}/activate`, `POST /workflows/definitions/{id}/deprecate`, `GET/POST /workflows/instances`, `POST /workflows/instances/{id}/resubmit`, `POST /workflows/instances/{id}/cancel`, `POST /workflows/instances/{id}/reconcile-domain-action`, `GET /workflows/tasks`, `POST /workflows/tasks/{id}/act`, `POST /workflows/tasks/{id}/escalate` (requires `workflow.task.manage`), `GET /audit-events`
 - **Analytics**: `GET /analytics/dashboard?department_id=&window_days=`
 
 ---

@@ -37,14 +37,30 @@ from app.modules.comms_workflows.schemas import (
 
 def test_cwf_permission_catalog_and_least_privilege_matrix() -> None:
     codes = {p.code for p in COMMS_WORKFLOW_ANALYTICS_PERMISSION_CATALOG}
-    assert len(codes) == 14
+    assert len(codes) == 15
     assert "comms.announcement.publish" in codes
     assert "workflow.definition.manage" in codes
+    assert "workflow.task.manage" in codes
     assert "analytics.institution.view" in codes
 
     assert "workflow.definition.manage" in ROLE_PERMISSION_MATRIX[RoleKey.UNIVERSITY_ADMIN]
     assert "workflow.definition.manage" not in ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]
     assert "workflow.definition.manage" not in ROLE_PERMISSION_MATRIX[RoleKey.FACULTY]
+    assert "workflow.task.manage" in ROLE_PERMISSION_MATRIX[RoleKey.UNIVERSITY_ADMIN]
+    assert "workflow.task.manage" in ROLE_PERMISSION_MATRIX[RoleKey.REGISTRAR]
+    assert "workflow.task.manage" in ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]
+    for denied_role in (
+        RoleKey.FACULTY,
+        RoleKey.STUDENT,
+        RoleKey.FINANCE_STAFF,
+        RoleKey.HR_STAFF,
+        RoleKey.EXAM_CONTROLLER,
+        RoleKey.PLACEMENT_STAFF,
+        RoleKey.STUDENT_SUPPORT_STAFF,
+        RoleKey.RESEARCH_COORDINATOR,
+        RoleKey.MAINTENANCE_STAFF,
+    ):
+        assert "workflow.task.manage" not in ROLE_PERMISSION_MATRIX[denied_role]
     assert "analytics.institution.view" not in ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]
     assert "analytics.department.view" in ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]
     assert "analytics.self.view" in ROLE_PERMISSION_MATRIX[RoleKey.STUDENT]

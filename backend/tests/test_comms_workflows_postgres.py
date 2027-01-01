@@ -733,7 +733,9 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
             )
             assert cnt == 0
 
-        # 3. Migration round-trip 0041 -> 0040 -> 0041, 0041 -> 0039 -> 0041, 0041 -> 0038 -> head
+        # 3. Migration round-trip 0042 -> 0041 -> 0042 -> 0040 -> 0042 -> 0039 -> 0042
+        _run_alembic(migration_url, "downgrade", "20261230_0041")
+        _run_alembic(migration_url, "upgrade", "head")
         _run_alembic(migration_url, "downgrade", "20261230_0040")
         _run_alembic(migration_url, "upgrade", "head")
         _run_alembic(migration_url, "downgrade", "20261230_0039")
@@ -3712,3 +3714,572 @@ async def test_cwf_022s_timestamp_audit_provenance_adversarial() -> None:
                     ),
                 },
             )
+
+
+async def test_cwf_022t_task_mutation_authorization_adversarial() -> None:
+    """Verify CAMPUSOS-022T least-privilege workflow.task.manage across DB triggers and API."""
+    async with _cwf_env() as (app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        transport = ASGITransport(app=app)
+        ctx_a = TenantContext(
+            tenant_id=world["tenant_a"],
+            tenant_slug="alpha-cwf",
+            source="test",
+        )
+        ts_due_1 = datetime(2027, 1, 8, 9, 30, 0, 123456, tzinfo=UTC)
+        ts_due_2 = datetime(2027, 1, 9, 10, 45, 0, 654321, tzinfo=UTC)
+        ts_esc = datetime(2027, 1, 7, 14, 15, 30, 222222, tzinfo=UTC)
+
+        async with (
+            AsyncClient(transport=transport, base_url="http://test") as c_admin,
+            AsyncClient(transport=transport, base_url="http://test") as c_reg,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_cs,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_me,
+            AsyncClient(transport=transport, base_url="http://test") as c_fac,
+            AsyncClient(transport=transport, base_url="http://test") as c_fin,
+        ):
+            h_admin = await _login(c_admin, "admin@alpha.edu", tenant_id=world["tenant_a"])
+            _h_reg = await _login(c_reg, "reg@alpha.edu", tenant_id=world["tenant_a"])
+            h_hod_cs = await _login(c_hod_cs, "hod.cs@alpha.edu", tenant_id=world["tenant_a"])
+            h_hod_me = await _login(c_hod_me, "hod.me@alpha.edu", tenant_id=world["tenant_a"])
+            h_fac = await _login(c_fac, "fac.cs@alpha.edu", tenant_id=world["tenant_a"])
+            h_fin = await _login(c_fin, "finance@alpha.edu", tenant_id=world["tenant_a"])
+
+            async def _create_def(key: str) -> tuple[uuid.UUID, uuid.UUID]:
+                r = await c_admin.post(
+                    "/api/v1/comms-workflows/workflows/definitions",
+                    headers=h_admin,
+                    json={
+                        "definition_key": key,
+                        "name": f"Def {key}",
+                        "target_domain": "research",
+                        "require_maker_checker": True,
+                        "sla_hours": 48,
+                        "steps": [
+                            {
+                                "step_order": 1,
+                                "step_key": "review",
+                                "name": "Department Review",
+                                "assignment_type": "department_role",
+                                "assigned_role_key": "department_head",
+                                "escalation_hours": 48,
+                            }
+                        ],
+                    },
+                )
+                assert r.status_code == 201, r.text
+                d = r.json()
+                act = await c_admin.post(
+                    f"/api/v1/comms-workflows/workflows/definitions/{d['id']}/activate",
+                    headers=h_admin,
+                    json={},
+                )
+                assert act.status_code == 200, act.text
+                return uuid.UUID(d["id"]), uuid.UUID(d["steps"][0]["id"])
+
+            def_id, step_id = await _create_def("task_auth_022t")
+
+            def _snap_task(
+                iid: uuid.UUID,
+                *,
+                dept_id: uuid.UUID | None,
+                status_val: str = "pending",
+                due_at: datetime | None = None,
+                escalated_at: datetime | None = None,
+                escalated_to: str | None = None,
+                esc_reason: str | None = None,
+                updated_by: uuid.UUID | None = None,
+            ) -> str:
+                return json.dumps(
+                    {
+                        "instance_id": str(iid),
+                        "step_id": str(step_id),
+                        "step_order": 1,
+                        "assignment_type": "department_role",
+                        "assigned_role_key": "department_head",
+                        "assigned_department_id": str(dept_id) if dept_id else None,
+                        "assigned_user_id": None,
+                        "required_domain_permission": None,
+                        "status": status_val,
+                        "due_at": due_at.astimezone(UTC).isoformat() if due_at else None,
+                        "escalated_at": (
+                            escalated_at.astimezone(UTC).isoformat() if escalated_at else None
+                        ),
+                        "escalated_to_role_key": escalated_to,
+                        "escalation_reason": esc_reason,
+                        "acted_by_user_id": None,
+                        "acted_at": None,
+                        "decision_comment": None,
+                        "decision_reason": None,
+                        "created_by_user_id": str(world["admin"]),
+                        "updated_by_user_id": (
+                            str(updated_by) if updated_by else str(world["admin"])
+                        ),
+                    },
+                    sort_keys=True,
+                )
+
+            async def _seed_task(
+                code: str, dept_id: uuid.UUID | None
+            ) -> tuple[uuid.UUID, uuid.UUID]:
+                iid = uuid.uuid4()
+                tid = uuid.uuid4()
+                eid = uuid.uuid4()
+                inst_snap = json.dumps(
+                    {
+                        "instance_code": code,
+                        "definition_id": str(def_id),
+                        "definition_version": 1,
+                        "target_domain": "research",
+                        "entity_type": "research_proposal",
+                        "entity_id": str(eid),
+                        "department_id": str(dept_id) if dept_id else None,
+                        "title": f"Task {code}",
+                        "summary": None,
+                        "status": "in_progress",
+                        "current_step_order": 1,
+                        "requester_user_id": str(world["admin"]),
+                        "requester_membership_id": str(world["mem_admin"]),
+                        "completed_at": None,
+                        "cancelled_reason": None,
+                        "cancelled_by_user_id": None,
+                        "updated_by_user_id": str(world["admin"]),
+                        "status_reason": None,
+                        "domain_action_status": "not_required",
+                        "domain_action_type": None,
+                        "domain_action_idempotency_key": None,
+                        "domain_action_attempt_count": 0,
+                        "domain_action_last_error": None,
+                        "domain_action_executed_at": None,
+                    },
+                    sort_keys=True,
+                )
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_instances (id, tenant_id, instance_code, "
+                            "definition_id, definition_version, target_domain, entity_type, "
+                            "entity_id, department_id, title, status, current_step_order, "
+                            "requester_user_id, requester_membership_id, updated_by_user_id, "
+                            "domain_action_status) VALUES (:iid, :ta, :code, :did, 1, 'research', "
+                            "'research_proposal', :eid, :dept, :title, 'in_progress', 1, :req, "
+                            ":rmem, :req, 'not_required')"
+                        ),
+                        {
+                            "iid": iid,
+                            "ta": world["tenant_a"],
+                            "code": code,
+                            "did": def_id,
+                            "eid": eid,
+                            "dept": dept_id,
+                            "title": f"Task {code}",
+                            "req": world["admin"],
+                            "rmem": world["mem_admin"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_tasks (id, tenant_id, instance_id, step_id, "
+                            "step_order, assignment_type, assigned_role_key, "
+                            "assigned_department_id, status, created_by_user_id, "
+                            "updated_by_user_id) VALUES "
+                            "(:tid, :ta, :iid, :sid, 1, 'department_role', 'department_head', "
+                            ":dept, 'pending', :req, :req)"
+                        ),
+                        {
+                            "tid": tid,
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "sid": step_id,
+                            "dept": dept_id,
+                            "req": world["admin"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                            "event_type, to_status, step_order, actor_user_id) VALUES "
+                            "(:hid, :ta, :iid, :tid, 'started', 'in_progress', 1, :req)"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "tid": tid,
+                            "req": world["admin"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO comms_workflow_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                            "previous_snapshot, new_snapshot) VALUES "
+                            "(:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', "
+                            ":req, NULL, CAST(:si AS jsonb)), "
+                            "(:a2, :ta, 'workflow_task', :tid, 'workflow_task.assigned', "
+                            ":req, NULL, CAST(:st AS jsonb))"
+                        ),
+                        {
+                            "a1": uuid.uuid4(),
+                            "a2": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "tid": tid,
+                            "req": world["admin"],
+                            "si": inst_snap,
+                            "st": _snap_task(iid, dept_id=dept_id),
+                        },
+                    )
+                return iid, tid
+
+            cs_iid, cs_tid = await _seed_task("WFI-2027-022T01", world["dept_cs"])
+            me_iid, me_tid = await _seed_task("WFI-2027-022T02", world["dept_me"])
+            global_iid, global_tid = await _seed_task("WFI-2027-022T03", None)
+
+            # 1 & 2. Read-only workflow.report.view (finance_staff) & faculty WITHOUT manage denied
+            for actor_id in (world["fin"], world["hr"], world["res"], world["fac_cs"]):
+                with pytest.raises(DBAPIError, match="WF_TASK_DUE_DATE_DENIED"):
+                    async with app_db.tenant_session(ctx_a) as sa:
+                        await sa.execute(
+                            text(
+                                "UPDATE workflow_tasks SET due_at = :dnew, "
+                                "updated_by_user_id = :uid WHERE id = :tid"
+                            ),
+                            {"dnew": ts_due_1, "uid": actor_id, "tid": cs_tid},
+                        )
+                with pytest.raises(DBAPIError, match="WF_TASK_ESCALATION_DENIED"):
+                    async with app_db.tenant_session(ctx_a) as sa:
+                        await sa.execute(
+                            text(
+                                "UPDATE workflow_tasks SET status = 'escalated', "
+                                "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                                "escalation_reason = 'SLA', updated_by_user_id = :uid "
+                                "WHERE id = :tid"
+                            ),
+                            {"tesc": ts_esc, "uid": actor_id, "tid": cs_tid},
+                        )
+
+            # API escalation denied (403) for workflow.report.view-only & faculty
+            esc_fin = await c_fin.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{cs_tid}/escalate",
+                headers=h_fin,
+                json={"escalate_to_role_key": "university_admin", "reason": "Unauthorized SLA"},
+            )
+            assert esc_fin.status_code == 403
+            esc_fac = await c_fac.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{cs_tid}/escalate",
+                headers=h_fac,
+                json={"escalate_to_role_key": "university_admin", "reason": "Unauthorized SLA"},
+            )
+            assert esc_fac.status_code == 403
+
+            # 3 & 5. Department-scoped HOD CS denied on ME dept & NULL-dept tasks
+            for target_tid in (me_tid, global_tid):
+                with pytest.raises(DBAPIError, match="WF_TASK_DUE_DATE_DENIED"):
+                    async with app_db.tenant_session(ctx_a) as sa:
+                        await sa.execute(
+                            text(
+                                "UPDATE workflow_tasks SET due_at = :dnew, "
+                                "updated_by_user_id = :uid WHERE id = :tid"
+                            ),
+                            {"dnew": ts_due_1, "uid": world["hod_cs"], "tid": target_tid},
+                        )
+                with pytest.raises(DBAPIError, match="WF_TASK_ESCALATION_DENIED"):
+                    async with app_db.tenant_session(ctx_a) as sa:
+                        await sa.execute(
+                            text(
+                                "UPDATE workflow_tasks SET status = 'escalated', "
+                                "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                                "escalation_reason = 'Cross-dept SLA', updated_by_user_id = :uid "
+                                "WHERE id = :tid"
+                            ),
+                            {"tesc": ts_esc, "uid": world["hod_cs"], "tid": target_tid},
+                        )
+            esc_cross_api = await c_hod_cs.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{me_tid}/escalate",
+                headers=h_hod_cs,
+                json={"escalate_to_role_key": "registrar", "reason": "Cross-dept API SLA"},
+            )
+            assert esc_cross_api.status_code == 403
+
+            # 6. Suspended & expired membership denied even if role holds workflow.task.manage
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE institutional_memberships SET status = 'suspended' "
+                        "WHERE tenant_id = :ta AND id = :mid"
+                    ),
+                    {"ta": world["tenant_a"], "mid": world["mem_hod_cs"]},
+                )
+            with pytest.raises(DBAPIError, match="WF_TASK_MEMBERSHIP_INVALID"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET due_at = :dnew, "
+                            "updated_by_user_id = :uid WHERE id = :tid"
+                        ),
+                        {"dnew": ts_due_1, "uid": world["hod_cs"], "tid": cs_tid},
+                    )
+            with pytest.raises(DBAPIError, match="WF_TASK_MEMBERSHIP_INVALID"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'escalated', "
+                            "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                            "escalation_reason = 'Suspended', updated_by_user_id = :uid "
+                            "WHERE id = :tid"
+                        ),
+                        {"tesc": ts_esc, "uid": world["hod_cs"], "tid": cs_tid},
+                    )
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE institutional_memberships SET status = 'active', "
+                        "ends_at = now() - interval '1 minute' "
+                        "WHERE tenant_id = :ta AND id = :mid"
+                    ),
+                    {"ta": world["tenant_a"], "mid": world["mem_hod_cs"]},
+                )
+            with pytest.raises(DBAPIError, match="WF_TASK_MEMBERSHIP_INVALID"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET due_at = :dnew, "
+                            "updated_by_user_id = :uid WHERE id = :tid"
+                        ),
+                        {"dnew": ts_due_1, "uid": world["hod_cs"], "tid": cs_tid},
+                    )
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE institutional_memberships SET ends_at = NULL "
+                        "WHERE tenant_id = :ta AND id = :mid"
+                    ),
+                    {"ta": world["tenant_a"], "mid": world["mem_hod_cs"]},
+                )
+
+            # 7 & 8. Split-role composition & role-revocation attacks
+            # Grant hod_cs an extra Faculty role scoped to ME dept -> still CANNOT manage ME tasks!
+            async with app_db.tenant_session(ctx_a) as sa:
+                fac_role_id = (
+                    await sa.execute(text("SELECT id FROM roles WHERE key = 'faculty'"))
+                ).scalar_one()
+                hod_role_id = (
+                    await sa.execute(text("SELECT id FROM roles WHERE key = 'department_head'"))
+                ).scalar_one()
+                split_mra_id = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:aid, :ta, :mid, :rid, 'DEPARTMENT', :dme)"
+                    ),
+                    {
+                        "aid": split_mra_id,
+                        "ta": world["tenant_a"],
+                        "mid": world["mem_hod_cs"],
+                        "rid": fac_role_id,
+                        "dme": world["dept_me"],
+                    },
+                )
+            with pytest.raises(DBAPIError, match="WF_TASK_DUE_DATE_DENIED"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET due_at = :dnew, "
+                            "updated_by_user_id = :uid WHERE id = :tid"
+                        ),
+                        {"dnew": ts_due_1, "uid": world["hod_cs"], "tid": me_tid},
+                    )
+            with pytest.raises(DBAPIError, match="WF_TASK_ESCALATION_DENIED"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'escalated', "
+                            "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                            "escalation_reason = 'Split role', updated_by_user_id = :uid "
+                            "WHERE id = :tid"
+                        ),
+                        {"tesc": ts_esc, "uid": world["hod_cs"], "tid": me_tid},
+                    )
+
+            # Revoke department_head role (soft-revocation revoked_at = now()) while keeping
+            # faculty role -> denied even on CS task!
+            async with app_db.tenant_session(ctx_a) as sa:
+                upd_rev = await sa.execute(
+                    text(
+                        "UPDATE membership_role_assignments SET revoked_at = now(), "
+                        "revocation_reason = 'Test role revocation' "
+                        "WHERE tenant_id = :ta AND membership_id = :mid "
+                        "AND role_id = :rid AND revoked_at IS NULL"
+                    ),
+                    {"ta": world["tenant_a"], "mid": world["mem_hod_cs"], "rid": hod_role_id},
+                )
+                assert upd_rev.rowcount == 1
+            with pytest.raises(DBAPIError, match="WF_TASK_DUE_DATE_DENIED"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET due_at = :dnew, "
+                            "updated_by_user_id = :uid WHERE id = :tid"
+                        ),
+                        {"dnew": ts_due_1, "uid": world["hod_cs"], "tid": cs_tid},
+                    )
+            with pytest.raises(DBAPIError, match="WF_TASK_ESCALATION_DENIED"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'escalated', "
+                            "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                            "escalation_reason = 'Revoked role', updated_by_user_id = :uid "
+                            "WHERE id = :tid"
+                        ),
+                        {"tesc": ts_esc, "uid": world["hod_cs"], "tid": cs_tid},
+                    )
+            # Restore HOD CS exact CS role assignment & revoke temporary split ME faculty row
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE membership_role_assignments SET revoked_at = now(), "
+                        "revocation_reason = 'Cleanup split row' "
+                        "WHERE tenant_id = :ta AND id = :aid"
+                    ),
+                    {"ta": world["tenant_a"], "aid": split_mra_id},
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE membership_role_assignments SET revoked_at = NULL, "
+                        "revocation_reason = NULL "
+                        "WHERE tenant_id = :ta AND membership_id = :mid AND role_id = :rid"
+                    ),
+                    {"ta": world["tenant_a"], "mid": world["mem_hod_cs"], "rid": hod_role_id},
+                )
+
+            # 9. Verify failed/rolled-back attempts left tasks, history & audit completely clean
+            async with app_db.tenant_session(ctx_a) as sa:
+                row = (
+                    await sa.execute(
+                        text(
+                            "SELECT status, due_at, escalated_at "
+                            "FROM workflow_tasks WHERE id = :tid"
+                        ),
+                        {"tid": cs_tid},
+                    )
+                ).one()
+                assert row[0] == "pending"
+                assert row[1] is None
+                assert row[2] is None
+                hist_cnt = int(
+                    (
+                        await sa.execute(
+                            text("SELECT count(*) FROM workflow_history WHERE task_id = :tid"),
+                            {"tid": cs_tid},
+                        )
+                    ).scalar_one()
+                )
+                assert hist_cnt == 1
+
+            # 4 & 10. Authorized scoped HOD CS due_at update + exact audit (audit forgery
+            # still fails!), then scoped HOD ME escalation & Registrar global escalation via API
+            with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET due_at = :dnew, "
+                            "updated_by_user_id = :hod WHERE id = :tid"
+                        ),
+                        {"dnew": ts_due_1, "hod": world["hod_cs"], "tid": cs_tid},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO comms_workflow_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                            "previous_snapshot, new_snapshot) VALUES "
+                            "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.due_date_updated', "
+                            ":hod, CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                        ),
+                        {
+                            "e1": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "tid": cs_tid,
+                            "hod": world["hod_cs"],
+                            "tp": _snap_task(cs_iid, dept_id=world["dept_cs"]),
+                            "tn": _snap_task(
+                                cs_iid,
+                                dept_id=world["dept_cs"],
+                                due_at=ts_due_2,
+                                updated_by=world["hod_cs"],
+                            ),
+                        },
+                    )
+
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET due_at = :dnew, "
+                        "updated_by_user_id = :hod WHERE id = :tid"
+                    ),
+                    {"dnew": ts_due_1, "hod": world["hod_cs"], "tid": cs_tid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.due_date_updated', "
+                        ":hod, CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                    ),
+                    {
+                        "e1": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": cs_tid,
+                        "hod": world["hod_cs"],
+                        "tp": _snap_task(cs_iid, dept_id=world["dept_cs"]),
+                        "tn": _snap_task(
+                            cs_iid,
+                            dept_id=world["dept_cs"],
+                            due_at=ts_due_1,
+                            updated_by=world["hod_cs"],
+                        ),
+                    },
+                )
+
+            esc_hod_cs = await c_hod_cs.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{cs_tid}/escalate",
+                headers=h_hod_cs,
+                json={"escalate_to_role_key": "registrar", "reason": "Scoped HOD escalation"},
+            )
+            assert esc_hod_cs.status_code == 200, esc_hod_cs.text
+            esc_hod_me = await c_hod_me.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{me_tid}/escalate",
+                headers=h_hod_me,
+                json={"escalate_to_role_key": "registrar", "reason": "Scoped ME escalation"},
+            )
+            assert esc_hod_me.status_code == 200, esc_hod_me.text
+            esc_reg_global = await c_reg.post(
+                f"/api/v1/comms-workflows/workflows/tasks/{global_tid}/escalate",
+                headers=_h_reg,
+                json={"escalate_to_role_key": "university_admin", "reason": "Registrar global SLA"},
+            )
+            assert esc_reg_global.status_code == 200, esc_reg_global.text
+
+            # HOD cannot define new workflows (workflow.definition.manage stays separated!)
+            deny_def = await c_hod_cs.post(
+                "/api/v1/comms-workflows/workflows/definitions",
+                headers=h_hod_cs,
+                json={
+                    "definition_key": "hod_forbidden_def",
+                    "name": "HOD Def",
+                    "target_domain": "research",
+                    "steps": [
+                        {
+                            "step_order": 1,
+                            "step_key": "s1",
+                            "name": "Step",
+                            "assignment_type": "role",
+                            "assigned_role_key": "registrar",
+                        }
+                    ],
+                },
+            )
+            assert deny_def.status_code == 403

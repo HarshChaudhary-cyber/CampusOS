@@ -143,9 +143,8 @@ _DEP_WF_START = Depends(
     )
 )
 _DEP_WF_ESCALATE = Depends(
-    require_any_institutional_permission(
-        "workflow.report.view",
-        "workflow.definition.manage",
+    require_institutional_permission(
+        "workflow.task.manage",
         require_csrf=True,
         allow_subscope=True,
     )
