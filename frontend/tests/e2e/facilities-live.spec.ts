@@ -132,7 +132,7 @@ test.describe.serial("Campus Facilities Live E2E (FastAPI + PostgreSQL 16)", () 
     await page.locator("#fac-ast-campus").selectOption({ label: `${campusCode} — North Campus ${suffix}` });
     await page.locator("#fac-ast-name").fill(`Smart Projector ${suffix}`);
     await page.getByRole("button", { name: /^Register Asset$/i }).click();
-    await expect(page.getByText(/Asset AST-2026-.* registered\./i)).toBeVisible();
+    await expect(page.getByText(/Asset AST-\d{4}-.* registered\./i)).toBeVisible();
     await logoutViaApi(page);
 
     // 2. Student submits maintenance request on the campus & room
@@ -145,7 +145,7 @@ test.describe.serial("Campus Facilities Live E2E (FastAPI + PostgreSQL 16)", () 
     await page.locator("#fac-req-title").fill(reqTitle);
     await page.locator("#fac-req-desc").fill("Air conditioning unit blowing warm air continuously");
     await page.getByRole("button", { name: /^Submit Maintenance Request$/i }).click();
-    await expect(page.getByText(/Maintenance request MNT-2026-.* submitted\./i)).toBeVisible();
+    await expect(page.getByText(/Maintenance request MNT-\d{4}-.* submitted\./i)).toBeVisible();
     await logoutViaApi(page);
 
     // 3. Admin assigns request -> Maintenance Staff resolves with linked room toggle + a11y

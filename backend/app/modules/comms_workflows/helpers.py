@@ -157,6 +157,21 @@ def raise_cwf_conflict(exc: DBAPIError, *, fallback_detail: str) -> NoReturn:
             "WF_TASK_ESCALATION_DENIED",
             "Not authorized to escalate workflow task",
         ),
+        "WF_TASK_DUE_DATE_DENIED": (
+            status.HTTP_403_FORBIDDEN,
+            "WF_TASK_DUE_DATE_DENIED",
+            "Not authorized to change workflow task due date",
+        ),
+        "WF_TASK_TIMESTAMP_INVALID": (
+            status.HTTP_409_CONFLICT,
+            "WF_TASK_TIMESTAMP_INVALID",
+            "Workflow task timestamps violate lifecycle constraints",
+        ),
+        "WF_INST_TIMESTAMP_INVALID": (
+            status.HTTP_409_CONFLICT,
+            "WF_INST_TIMESTAMP_INVALID",
+            "Workflow instance timestamps violate lifecycle constraints",
+        ),
         "WF_INST_CANCEL_DENIED": (
             status.HTTP_403_FORBIDDEN,
             "WF_INST_CANCEL_DENIED",
@@ -282,6 +297,15 @@ def add_cwf_audit_event(
     )
 
 
+def canonical_workflow_timestamp(value: datetime | None) -> str | None:
+    """Serialize an optional datetime canonically in UTC with microsecond precision."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC).isoformat()
+    return value.astimezone(UTC).isoformat()
+
+
 def workflow_instance_audit_snapshot(inst: WorkflowInstance) -> dict[str, Any]:
     """Canonical full-row audit snapshot matching `campusos_cwf_match_wf_instance_snapshot`."""
     return {
@@ -293,17 +317,24 @@ def workflow_instance_audit_snapshot(inst: WorkflowInstance) -> dict[str, Any]:
         "entity_id": str(inst.entity_id),
         "department_id": str(inst.department_id) if inst.department_id else None,
         "title": inst.title,
+        "summary": inst.summary,
         "status": inst.status,
         "current_step_order": inst.current_step_order,
         "requester_user_id": str(inst.requester_user_id),
-        "completed_at_set": inst.completed_at is not None,
+        "requester_membership_id": str(inst.requester_membership_id),
+        "completed_at": canonical_workflow_timestamp(inst.completed_at),
         "cancelled_reason": inst.cancelled_reason,
+        "cancelled_by_user_id": (
+            str(inst.cancelled_by_user_id) if inst.cancelled_by_user_id else None
+        ),
+        "updated_by_user_id": str(inst.updated_by_user_id) if inst.updated_by_user_id else None,
         "status_reason": inst.status_reason,
         "domain_action_status": inst.domain_action_status,
         "domain_action_type": inst.domain_action_type,
         "domain_action_idempotency_key": inst.domain_action_idempotency_key,
         "domain_action_attempt_count": inst.domain_action_attempt_count,
         "domain_action_last_error": inst.domain_action_last_error,
+        "domain_action_executed_at": canonical_workflow_timestamp(inst.domain_action_executed_at),
     }
 
 
@@ -321,11 +352,16 @@ def workflow_task_audit_snapshot(task: WorkflowTask) -> dict[str, Any]:
         "assigned_user_id": str(task.assigned_user_id) if task.assigned_user_id else None,
         "required_domain_permission": task.required_domain_permission,
         "status": task.status,
+        "due_at": canonical_workflow_timestamp(task.due_at),
+        "escalated_at": canonical_workflow_timestamp(task.escalated_at),
         "escalated_to_role_key": task.escalated_to_role_key,
         "escalation_reason": task.escalation_reason,
         "acted_by_user_id": str(task.acted_by_user_id) if task.acted_by_user_id else None,
+        "acted_at": canonical_workflow_timestamp(task.acted_at),
         "decision_comment": task.decision_comment,
         "decision_reason": task.decision_reason,
+        "created_by_user_id": str(task.created_by_user_id) if task.created_by_user_id else None,
+        "updated_by_user_id": str(task.updated_by_user_id) if task.updated_by_user_id else None,
     }
 
 

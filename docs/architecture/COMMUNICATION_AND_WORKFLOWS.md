@@ -1,8 +1,8 @@
 # CampusOS — Communication, Workflows & Analytics Architecture (`CAMPUSOS-022`)
 
-> **Milestone**: `CAMPUSOS-022` + `022R` — Communication, Workflows & Analytics Foundation & Integrity Hardening (M12)
+> **Milestone**: `CAMPUSOS-022` + `022R` + `022S` — Communication, Workflows & Analytics Foundation & Integrity Hardening (M12)
 >
-> **Status**: `CAMPUSOS-022` implemented and verified; `CAMPUSOS-022R` audit provenance, shared-TX orchestration, and analytics scope hardening implemented (live DB/E2E verification tracked in `IMPLEMENTATION_STATUS.md`).
+> **Status**: `CAMPUSOS-022`, `022R`, and `022S` implemented and verified against FastAPI + PostgreSQL 16 (tracked in `IMPLEMENTATION_STATUS.md`).
 
 ---
 
@@ -16,17 +16,17 @@
 
 ---
 
-## 2. Database Schema & Security (`20261230_0039` + `20261230_0040`)
+## 2. Database Schema & Security (`20261230_0039` + `20261230_0040` + `20261230_0041`)
 
-Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants. Migration `20261230_0040` adds tamper-resistant `campusos_internal.cwf_consumed_events` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges, append-only mutation trigger), durable orchestration state columns + `ck_wf_inst_domain_finality` on `workflow_instances`, `created_by_user_id`/`updated_by_user_id` on `workflow_tasks`, and `SECURITY DEFINER SET search_path = pg_catalog, public` deferred triggers:
+Added 12 tenant-scoped tables in `public`, all protected with `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `tenant_isolation` `RESTRICTIVE` policy (`app.current_tenant_id`), `campusos_migrator` ownership, and least-privilege `campusos_app` grants. Migration `20261230_0040` adds tamper-resistant `campusos_internal.cwf_consumed_events` (`FORCE ROW LEVEL SECURITY`, zero `PUBLIC`/`campusos_app` privileges, append-only mutation trigger), durable orchestration state columns + `ck_wf_inst_domain_finality` on `workflow_instances`, `created_by_user_id`/`updated_by_user_id` on `workflow_tasks`, and `SECURITY DEFINER SET search_path = pg_catalog, public` deferred triggers. Migration `20261230_0041` upgrades snapshot matching and synchronous lifecycle triggers to verify exact timezone-aware `TIMESTAMPTZ` values (`completed_at`, `domain_action_executed_at`, `due_at`, `escalated_at`, `acted_at`) plus `updated_by_user_id`, `cancelled_by_user_id`, `created_by_user_id`, `summary`, and `requester_membership_id`, and enforces audited `workflow_task.due_date_updated` provenance:
 
 | Table | Role & Grants (`campusos_app`) | Core Security & Integrity Invariants |
 | :--- | :--- | :--- |
 | `comms_workflow_counters` | `SELECT, INSERT, UPDATE` | Per-tenant annual sequence allocation (`ANN-YYYY-NNNNNN`, `WFI-YYYY-NNNNNN`) serialized via `pg_advisory_xact_lock`. |
 | `workflow_definitions` | `SELECT, INSERT, UPDATE` | Unique `(tenant_id, definition_key, version_number)`; partial unique `uq_wf_def_one_active_per_key`; immutable key/version/domain & active policy fields. |
 | `workflow_steps` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_wf_step_rules` locks parent definition `FOR UPDATE` and forbids step edits unless parent `status = 'draft'`. |
-| `workflow_instances` | `SELECT, INSERT, UPDATE` | Partial unique `uq_wf_inst_active_entity`; partial unique `uq_wf_inst_tenant_domain_idem`; `ck_wf_inst_domain_finality` blocking `approved`/`rejected` finality while domain action is pending/failed; terminal immutability; deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, `status_reason`, 19-field `OLD`/`NEW` JSONB snapshots, matching `workflow_history`, and 1-to-1 consumption via `campusos_internal.cwf_consumed_events`. |
-| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active membership + `FOR SHARE OF mra` `workflow.task.act` + optional `required_domain_permission` + escalation/cancellation authz + maker-checker (`acted_by_user_id <> requester_user_id`); deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, decision/escalation/cancel reason, 14-field `OLD`/`NEW` JSONB snapshots, matching `workflow_history`, and 1-to-1 event consumption. |
+| `workflow_instances` | `SELECT, INSERT, UPDATE` | Partial unique `uq_wf_inst_active_entity`; partial unique `uq_wf_inst_tenant_domain_idem`; `ck_wf_inst_domain_finality` blocking `approved`/`rejected` finality while domain action is pending/failed; terminal & timestamp immutability (`completed_at`, `domain_action_executed_at`, cancellation metadata); deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action, `status_reason`, 24-field `OLD`/`NEW` JSONB snapshots (including exact `TIMESTAMPTZ` matchers), matching `workflow_history`, and 1-to-1 consumption via `campusos_internal.cwf_consumed_events`. |
+| `workflow_tasks` | `SELECT, INSERT, UPDATE` | One open task (`uq_wf_task_one_open_per_instance`); `trg_enforce_wf_task_rules` checks `FOR SHARE` active membership + `FOR SHARE OF mra` `workflow.task.act` + optional `required_domain_permission` + escalation/cancellation/due-date authz + maker-checker (`acted_by_user_id <> requester_user_id`) + `acted_at`/`escalated_at`/`due_at` invariants; deferred `SECURITY DEFINER` `xid8` trigger verifying exact actor, action (`due_date_updated`, decisions, escalation, cancellation), reason, 19-field `OLD`/`NEW` JSONB snapshots (including exact `due_at`, `escalated_at`, `acted_at`), matching `workflow_history`, and 1-to-1 event consumption. |
 | `workflow_history` | `SELECT, INSERT` (append-only) | `created_txid xid8` trigger stamp; `trg_prevent_cwf_wf_hist_mutation` blocks all `UPDATE`/`DELETE`. |
 | `comms_announcements` | `SELECT, INSERT, UPDATE` | `trg_enforce_comms_announcement_rules` enforces attachment reference safety, department-scoped staff restriction (`COMMS_ANNOUNCEMENT_SCOPE_DENIED`), approval gating, and maker-checker self-approval denial. |
 | `comms_announcement_audiences` | `SELECT, INSERT, UPDATE, DELETE` | `trg_enforce_comms_audience_rules` locks parent announcement `FOR SHARE` and rejects mutations once `published` or `archived`. |

@@ -101,18 +101,18 @@ test.describe.serial("Faculty & HR Management Live E2E (FastAPI + PostgreSQL 16)
     await page.locator("#hr-new-fac-spec").fill("Compiler Design");
     await page.getByRole("button", { name: /^Create Employee Record$/i }).click();
 
-    await expect(page.getByText(/Created employee EMP-2026-/i)).toBeVisible();
+    await expect(page.getByText(/Created employee EMP-\d{4}-/i)).toBeVisible();
 
     // Update designation, transfer to ME department, then apply status transition (on_leave)
     await page.locator("#hr-edit-desig").fill("Associate Professor");
     await page.locator("#hr-edit-reason").fill(`Promotion ${suffix}`);
     await page.getByRole("button", { name: /^Save Profile Changes$/i }).click();
-    await expect(page.getByText(/Updated EMP-2026-.* profile\./i)).toBeVisible();
+    await expect(page.getByText(/Updated EMP-\d{4}-.* profile\./i)).toBeVisible();
 
     await page.locator("#hr-tr-dept").selectOption({ label: "ME — Mechanical Engineering" });
     await page.locator("#hr-tr-reason").fill(`Cross-dept assignment ${suffix}`);
     await page.getByRole("button", { name: /^Transfer Department$/i }).click();
-    await expect(page.getByText(/Transferred EMP-2026-.* to/i)).toBeVisible();
+    await expect(page.getByText(/Transferred EMP-\d{4}-.* to/i)).toBeVisible();
 
     await page.locator("#hr-st-target").selectOption("on_leave");
     await page.locator("#hr-st-reason").fill(`Sabbatical leave ${suffix}`);

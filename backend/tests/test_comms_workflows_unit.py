@@ -1,6 +1,7 @@
 """Unit tests for Communication, Workflows & Analytics RBAC, scopes, and schemas."""
 
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +16,7 @@ from app.modules.access.catalog import (
 from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
 from app.modules.comms_workflows.analytics_service import AnalyticsService
 from app.modules.comms_workflows.helpers import (
+    canonical_workflow_timestamp,
     has_cwf_permission,
     resolve_cwf_scope,
     sanitize_domain_action_error,
@@ -182,12 +184,23 @@ def test_cwf_022r_orchestration_sanitization_snapshots_and_analytics_intersectio
     with pytest.raises(ValidationError):
         WorkflowDomainReconcileRequest(action="return_for_correction")  # type: ignore[arg-type]
 
-    # Canonical full snapshots include orchestration & reason provenance fields
+    # Canonical full snapshots include orchestration, actors, and exact UTC timestamps
     inst_id = uuid.uuid4()
     tid = uuid.uuid4()
     def_id = uuid.uuid4()
     req_uid = uuid.uuid4()
+    req_mem_id = uuid.uuid4()
+    upd_uid = uuid.uuid4()
     step_id = uuid.uuid4()
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    ts_exec = datetime(2027, 1, 1, 16, 15, 30, 654321, tzinfo=ist_tz)
+    ts_comp = datetime(2027, 1, 1, 10, 45, 30, 123456, tzinfo=UTC)
+    assert canonical_workflow_timestamp(None) is None
+    assert canonical_workflow_timestamp(ts_exec) == "2027-01-01T10:45:30.654321+00:00"
+    assert (
+        canonical_workflow_timestamp(datetime(2027, 1, 1, 10, 45, 0)) == "2027-01-01T10:45:00+00:00"
+    )
+
     inst = WorkflowInstance(
         id=inst_id,
         tenant_id=tid,
@@ -198,23 +211,36 @@ def test_cwf_022r_orchestration_sanitization_snapshots_and_analytics_intersectio
         entity_type="research_proposal",
         entity_id=uuid.uuid4(),
         title="Grant Approval",
-        status="in_progress",
+        summary="Research grant proposal summary",
+        status="approved",
         current_step_order=1,
         requester_user_id=req_uid,
-        requester_membership_id=uuid.uuid4(),
+        requester_membership_id=req_mem_id,
+        completed_at=ts_comp,
+        updated_by_user_id=upd_uid,
         status_reason="Submitted by coordinator",
-        domain_action_status="failed_retryable",
+        domain_action_status="succeeded",
         domain_action_type="research_proposal.approved",
         domain_action_idempotency_key="cwf:test:1",
         domain_action_attempt_count=2,
-        domain_action_last_error="[RESEARCH_INVALID_TRANSITION] Submit first.",
+        domain_action_last_error=None,
+        domain_action_executed_at=ts_exec,
     )
     isnap = workflow_instance_audit_snapshot(inst)
-    assert isnap["domain_action_status"] == "failed_retryable"
+    assert isnap["domain_action_status"] == "succeeded"
     assert isnap["domain_action_attempt_count"] == 2
     assert isnap["status_reason"] == "Submitted by coordinator"
-    assert isnap["completed_at_set"] is False
+    assert isnap["summary"] == "Research grant proposal summary"
+    assert isnap["requester_membership_id"] == str(req_mem_id)
+    assert isnap["updated_by_user_id"] == str(upd_uid)
+    assert isnap["cancelled_by_user_id"] is None
+    assert isnap["completed_at"] == "2027-01-01T10:45:30.123456+00:00"
+    assert isnap["domain_action_executed_at"] == "2027-01-01T10:45:30.654321+00:00"
+    assert "completed_at_set" not in isnap
 
+    ts_due = datetime(2027, 1, 3, 12, 0, 0, 500000, tzinfo=UTC)
+    ts_esc = datetime(2027, 1, 1, 11, 0, 0, 100000, tzinfo=UTC)
+    ts_act = datetime(2027, 1, 1, 11, 30, 0, 200000, tzinfo=UTC)
     task = WorkflowTask(
         id=uuid.uuid4(),
         tenant_id=tid,
@@ -223,12 +249,23 @@ def test_cwf_022r_orchestration_sanitization_snapshots_and_analytics_intersectio
         step_order=1,
         assignment_type="department_role",
         assigned_role_key="department_head",
-        status="pending",
-        decision_reason="Waiting",
+        status="approved",
+        due_at=ts_due,
+        escalated_at=ts_esc,
+        acted_by_user_id=upd_uid,
+        acted_at=ts_act,
+        decision_reason="Approved",
+        created_by_user_id=req_uid,
+        updated_by_user_id=upd_uid,
     )
     tsnap = workflow_task_audit_snapshot(task)
     assert tsnap["instance_id"] == str(inst_id)
-    assert tsnap["decision_reason"] == "Waiting"
+    assert tsnap["decision_reason"] == "Approved"
+    assert tsnap["due_at"] == "2027-01-03T12:00:00.500000+00:00"
+    assert tsnap["escalated_at"] == "2027-01-01T11:00:00.100000+00:00"
+    assert tsnap["acted_at"] == "2027-01-01T11:30:00.200000+00:00"
+    assert tsnap["created_by_user_id"] == str(req_uid)
+    assert tsnap["updated_by_user_id"] == str(upd_uid)
 
     # Cross-department analytics domain intersection never widens beyond domain permission scope
     dept_cs = uuid.uuid4()

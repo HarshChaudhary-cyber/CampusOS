@@ -7,7 +7,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -531,17 +531,22 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                 "entity_id": str(entity_req_id),
                 "department_id": None,
                 "title": "Test Req",
+                "summary": None,
                 "status": "in_progress",
                 "current_step_order": 1,
                 "requester_user_id": str(world["admin"]),
-                "completed_at_set": False,
+                "requester_membership_id": str(world["mem_admin"]),
+                "completed_at": None,
                 "cancelled_reason": None,
+                "cancelled_by_user_id": None,
+                "updated_by_user_id": str(world["admin"]),
                 "status_reason": None,
                 "domain_action_status": "not_required",
                 "domain_action_type": None,
                 "domain_action_idempotency_key": None,
                 "domain_action_attempt_count": 0,
                 "domain_action_last_error": None,
+                "domain_action_executed_at": None,
             }
         )
         task_snap = json.dumps(
@@ -555,11 +560,16 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
                 "assigned_user_id": None,
                 "required_domain_permission": None,
                 "status": "pending",
+                "due_at": None,
+                "escalated_at": None,
                 "escalated_to_role_key": None,
                 "escalation_reason": None,
                 "acted_by_user_id": None,
+                "acted_at": None,
                 "decision_comment": None,
                 "decision_reason": None,
+                "created_by_user_id": str(world["admin"]),
+                "updated_by_user_id": str(world["admin"]),
             }
         )
         async with app_db.tenant_session(
@@ -723,7 +733,9 @@ async def test_cwf_rls_grants_direct_sql_triggers_and_migration_roundtrip() -> N
             )
             assert cnt == 0
 
-        # 3. Migration round-trip 0040 -> 0039 -> 0040 (preserves existing data) -> 0038 -> 0040
+        # 3. Migration round-trip 0041 -> 0040 -> 0041, 0041 -> 0039 -> 0041, 0041 -> 0038 -> head
+        _run_alembic(migration_url, "downgrade", "20261230_0040")
+        _run_alembic(migration_url, "upgrade", "head")
         _run_alembic(migration_url, "downgrade", "20261230_0039")
         async with mig_db.unscoped_session() as s:
             await s.execute(
@@ -1320,12 +1332,16 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             eid: uuid.UUID,
             status_val: str = "in_progress",
             step: int = 1,
-            completed: bool = False,
+            completed_at: datetime | None = None,
             cancelled_reason: str | None = None,
+            cancelled_by: uuid.UUID | None = None,
+            updated_by: uuid.UUID | None = None,
             status_reason: str | None = None,
             etype: str = "institutional_request",
             dom_status: str = "not_required",
+            dom_executed_at: datetime | None = None,
         ) -> str:
+            upd = updated_by or world["admin"]
             return json.dumps(
                 {
                     "instance_code": code,
@@ -1336,17 +1352,26 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                     "entity_id": str(eid),
                     "department_id": str(world["dept_cs"]),
                     "title": "Adversarial Inst",
+                    "summary": None,
                     "status": status_val,
                     "current_step_order": step,
                     "requester_user_id": str(world["admin"]),
-                    "completed_at_set": completed,
+                    "requester_membership_id": str(world["mem_admin"]),
+                    "completed_at": completed_at.astimezone(UTC).isoformat()
+                    if completed_at
+                    else None,
                     "cancelled_reason": cancelled_reason,
+                    "cancelled_by_user_id": str(cancelled_by) if cancelled_by else None,
+                    "updated_by_user_id": str(upd),
                     "status_reason": status_reason,
                     "domain_action_status": dom_status,
                     "domain_action_type": None,
                     "domain_action_idempotency_key": None,
                     "domain_action_attempt_count": 0,
                     "domain_action_last_error": None,
+                    "domain_action_executed_at": dom_executed_at.astimezone(UTC).isoformat()
+                    if dom_executed_at
+                    else None,
                 }
             )
 
@@ -1358,10 +1383,17 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             rkey: str,
             assigned_dept: uuid.UUID | None = None,
             status_val: str = "pending",
+            due_at: datetime | None = None,
+            escalated_at: datetime | None = None,
             acted_by: uuid.UUID | None = None,
+            acted_at: datetime | None = None,
             comment: str | None = None,
             reason: str | None = None,
+            created_by: uuid.UUID | None = None,
+            updated_by: uuid.UUID | None = None,
         ) -> str:
+            cby = created_by or world["admin"]
+            uby = updated_by or world["admin"]
             return json.dumps(
                 {
                     "instance_id": str(iid),
@@ -1373,11 +1405,18 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                     "assigned_user_id": None,
                     "required_domain_permission": None,
                     "status": status_val,
+                    "due_at": due_at.astimezone(UTC).isoformat() if due_at else None,
+                    "escalated_at": escalated_at.astimezone(UTC).isoformat()
+                    if escalated_at
+                    else None,
                     "escalated_to_role_key": None,
                     "escalation_reason": None,
                     "acted_by_user_id": str(acted_by) if acted_by else None,
+                    "acted_at": acted_at.astimezone(UTC).isoformat() if acted_at else None,
                     "decision_comment": comment,
                     "decision_reason": reason,
+                    "created_by_user_id": str(cby),
+                    "updated_by_user_id": str(uby),
                 }
             )
 
@@ -1494,6 +1533,7 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                 )
 
         # Helper to run adversarial step-1 update attempts cleanly
+        ts_step1 = datetime(2027, 1, 1, 10, 5, 0, 111111, tzinfo=UTC)
         snap_t1_ok = _task_snap(
             iid,
             sid=s1_id,
@@ -1502,10 +1542,17 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             assigned_dept=world["dept_cs"],
             status_val="approved",
             acted_by=world["hod_cs"],
+            acted_at=ts_step1,
             reason="OK",
+            updated_by=world["hod_cs"],
         )
         snap_i_step2 = _inst_snap(
-            iid, code="WFI-2026-990001", eid=req_eid, step=2, status_reason="OK"
+            iid,
+            code="WFI-2026-990001",
+            eid=req_eid,
+            step=2,
+            updated_by=world["hod_cs"],
+            status_reason="OK",
         )
 
         _omit = object()
@@ -1526,10 +1573,10 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                 await sa.execute(
                     text(
                         "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
-                        "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                        "updated_by_user_id = :hod, acted_at = :ts, decision_reason = 'OK' "
                         "WHERE id = :tid"
                     ),
-                    {"hod": world["hod_cs"], "tid": t1_id},
+                    {"hod": world["hod_cs"], "tid": t1_id, "ts": ts_step1},
                 )
                 await sa.execute(
                     text(
@@ -1637,10 +1684,10 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                 await sa.execute(
                     text(
                         "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
-                        "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                        "updated_by_user_id = :hod, acted_at = :ts1, decision_reason = 'OK' "
                         "WHERE id = :tid"
                     ),
-                    {"hod": world["hod_cs"], "tid": t1_id},
+                    {"hod": world["hod_cs"], "tid": t1_id, "ts1": ts_step1},
                 )
                 await sa.execute(
                     text(
@@ -1765,17 +1812,22 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
                             "entity_id": str(prop_eid),
                             "department_id": None,
                             "title": "Ext Final Guard",
+                            "summary": None,
                             "status": "in_progress",
                             "current_step_order": 1,
                             "requester_user_id": str(world["admin"]),
-                            "completed_at_set": False,
+                            "requester_membership_id": str(world["mem_admin"]),
+                            "completed_at": None,
                             "cancelled_reason": None,
+                            "cancelled_by_user_id": None,
+                            "updated_by_user_id": str(world["admin"]),
                             "status_reason": None,
                             "domain_action_status": "pending",
                             "domain_action_type": None,
                             "domain_action_idempotency_key": None,
                             "domain_action_attempt_count": 0,
                             "domain_action_last_error": None,
+                            "domain_action_executed_at": None,
                         }
                     ),
                     "st": _task_snap(ext_iid, sid=s1_id, step=1, rkey="department_head"),
@@ -1795,7 +1847,15 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
         # Two updates to `iid` fail if only 1 audit exists, and succeed cleanly when BOTH
         # distinct exact audit+history rows exist, even after a rolled-back SAVEPOINT!
         t2_id = uuid.uuid4()
-        snap_t2_0 = _task_snap(iid, sid=s2_id, step=2, rkey="registrar")
+        ts_step2 = datetime(2027, 1, 1, 10, 10, 0, 222222, tzinfo=UTC)
+        snap_t2_0 = _task_snap(
+            iid,
+            sid=s2_id,
+            step=2,
+            rkey="registrar",
+            created_by=world["hod_cs"],
+            updated_by=world["hod_cs"],
+        )
         snap_t2_ok = _task_snap(
             iid,
             sid=s2_id,
@@ -1803,7 +1863,10 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             rkey="registrar",
             status_val="approved",
             acted_by=world["reg"],
+            acted_at=ts_step2,
             reason="Final OK",
+            created_by=world["hod_cs"],
+            updated_by=world["reg"],
         )
         snap_i_final = _inst_snap(
             iid,
@@ -1811,7 +1874,8 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             eid=req_eid,
             status_val="approved",
             step=2,
-            completed=True,
+            completed_at=ts_step2,
+            updated_by=world["reg"],
             status_reason="Final OK",
         )
         async with app_db.tenant_session(ctx_a) as sa:
@@ -1820,10 +1884,10 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             await sa.execute(
                 text(
                     "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
-                    "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                    "updated_by_user_id = :hod, acted_at = :ts1, decision_reason = 'OK' "
                     "WHERE id = :tid"
                 ),
-                {"hod": world["hod_cs"], "tid": t1_id},
+                {"hod": world["hod_cs"], "tid": t1_id, "ts1": ts_step1},
             )
             await sa.execute(text("ROLLBACK TO SAVEPOINT sp_adv"))
 
@@ -1831,10 +1895,10 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             await sa.execute(
                 text(
                     "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
-                    "updated_by_user_id = :hod, acted_at = now(), decision_reason = 'OK' "
+                    "updated_by_user_id = :hod, acted_at = :ts1, decision_reason = 'OK' "
                     "WHERE id = :tid"
                 ),
-                {"hod": world["hod_cs"], "tid": t1_id},
+                {"hod": world["hod_cs"], "tid": t1_id, "ts1": ts_step1},
             )
             await sa.execute(
                 text(
@@ -1881,17 +1945,17 @@ async def test_cwf_022r_workflow_audit_provenance_adversarial() -> None:
             await sa.execute(
                 text(
                     "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :reg, "
-                    "updated_by_user_id = :reg, acted_at = now(), decision_reason = 'Final OK' "
+                    "updated_by_user_id = :reg, acted_at = :ts2, decision_reason = 'Final OK' "
                     "WHERE id = :t2"
                 ),
-                {"reg": world["reg"], "t2": t2_id},
+                {"reg": world["reg"], "t2": t2_id, "ts2": ts_step2},
             )
             await sa.execute(
                 text(
-                    "UPDATE workflow_instances SET status = 'approved', completed_at = now(), "
+                    "UPDATE workflow_instances SET status = 'approved', completed_at = :ts2, "
                     "status_reason = 'Final OK', updated_by_user_id = :reg WHERE id = :iid"
                 ),
-                {"reg": world["reg"], "iid": iid},
+                {"reg": world["reg"], "iid": iid, "ts2": ts_step2},
             )
             await sa.execute(
                 text(
@@ -2734,3 +2798,917 @@ async def test_cwf_022r_department_scoped_analytics_correctness() -> None:
             assert cs_s["announcements"]["metrics"]["total_reads"] == 1
             assert me_s["announcements"]["metrics"]["published_count"] == 1
             assert me_s["announcements"]["metrics"]["total_reads"] == 1
+
+
+async def test_cwf_022s_timestamp_audit_provenance_adversarial() -> None:
+    """Direct-SQL adversarial verification for CAMPUSOS-022S exact timestamp audit provenance."""
+    async with _cwf_env() as (_app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        ctx_a = TenantContext(tenant_id=world["tenant_a"], tenant_slug="alpha", source="test")
+
+        def_id = uuid.uuid4()
+        step_id = uuid.uuid4()
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_definitions "
+                    "(id, tenant_id, definition_key, version_number, name, target_domain, status, "
+                    "require_maker_checker, sla_hours, created_by_user_id, updated_by_user_id) "
+                    "VALUES (:id, :ta, 'ts-adv-wf', 1, 'Timestamp Adv WF', 'general', 'draft', "
+                    "true, 24, :adm, :adm)"
+                ),
+                {"id": def_id, "ta": world["tenant_a"], "adm": world["admin"]},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_steps "
+                    "(id, tenant_id, definition_id, step_order, step_key, name, assignment_type, "
+                    "assigned_role_key, assigned_department_id) "
+                    "VALUES (:sid, :ta, :did, 1, 'dept', 'HOD Approval', 'department_role', "
+                    "'department_head', :dcs)"
+                ),
+                {
+                    "sid": step_id,
+                    "ta": world["tenant_a"],
+                    "did": def_id,
+                    "dcs": world["dept_cs"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "UPDATE workflow_definitions SET status = 'active', updated_by_user_id = :adm "
+                    "WHERE id = :did"
+                ),
+                {"adm": world["admin"], "did": def_id},
+            )
+
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        ts_due_0 = datetime(2027, 1, 5, 9, 0, 0, 123456, tzinfo=UTC)
+        ts_due_1 = datetime(2027, 1, 6, 15, 30, 0, 654321, tzinfo=UTC)
+        ts_esc = datetime(2027, 1, 2, 10, 15, 30, 111222, tzinfo=UTC)
+        ts_act = datetime(2027, 1, 2, 11, 20, 40, 333444, tzinfo=UTC)
+        ts_wrong = datetime(2027, 1, 2, 11, 20, 40, 333445, tzinfo=UTC)
+
+        def _snap_inst(
+            eid: uuid.UUID,
+            *,
+            code: str,
+            etype: str = "institutional_request",
+            status_val: str = "in_progress",
+            completed_at: object = None,
+            updated_by: uuid.UUID | None = None,
+            cancelled_by: uuid.UUID | None = None,
+            cancelled_reason: str | None = None,
+            status_reason: str | None = None,
+            dom_status: str = "not_required",
+            dom_type: str | None = None,
+            dom_executed_at: object = None,
+            omit_keys: tuple[str, ...] = (),
+        ) -> str:
+            def _ser(v: object) -> object:
+                if isinstance(v, datetime):
+                    return v.astimezone(UTC).isoformat()
+                return v
+
+            payload: dict[str, object] = {
+                "instance_code": code,
+                "definition_id": str(def_id),
+                "definition_version": 1,
+                "target_domain": "general",
+                "entity_type": etype,
+                "entity_id": str(eid),
+                "department_id": str(world["dept_cs"]),
+                "title": "Timestamp Guarded WF",
+                "summary": None,
+                "status": status_val,
+                "current_step_order": 1,
+                "requester_user_id": str(world["admin"]),
+                "requester_membership_id": str(world["mem_admin"]),
+                "completed_at": _ser(completed_at),
+                "cancelled_reason": cancelled_reason,
+                "cancelled_by_user_id": str(cancelled_by) if cancelled_by else None,
+                "updated_by_user_id": str(updated_by or world["admin"]),
+                "status_reason": status_reason,
+                "domain_action_status": dom_status,
+                "domain_action_type": dom_type,
+                "domain_action_idempotency_key": None,
+                "domain_action_attempt_count": 0,
+                "domain_action_last_error": None,
+                "domain_action_executed_at": _ser(dom_executed_at),
+            }
+            for k in omit_keys:
+                payload.pop(k, None)
+            return json.dumps(payload)
+
+        def _snap_task(
+            iid: uuid.UUID,
+            *,
+            status_val: str = "pending",
+            due_at: object = ts_due_0,
+            escalated_at: object = None,
+            escalated_to: str | None = None,
+            esc_reason: str | None = None,
+            acted_by: uuid.UUID | None = None,
+            acted_at: object = None,
+            reason: str | None = None,
+            updated_by: uuid.UUID | None = None,
+            omit_keys: tuple[str, ...] = (),
+        ) -> str:
+            def _ser(v: object) -> object:
+                if isinstance(v, datetime):
+                    return v.astimezone(UTC).isoformat()
+                return v
+
+            payload: dict[str, object] = {
+                "instance_id": str(iid),
+                "step_id": str(step_id),
+                "step_order": 1,
+                "assignment_type": "department_role",
+                "assigned_role_key": "department_head",
+                "assigned_department_id": str(world["dept_cs"]),
+                "assigned_user_id": None,
+                "required_domain_permission": None,
+                "status": status_val,
+                "due_at": _ser(due_at),
+                "escalated_at": _ser(escalated_at),
+                "escalated_to_role_key": escalated_to,
+                "escalation_reason": esc_reason,
+                "acted_by_user_id": str(acted_by) if acted_by else None,
+                "acted_at": _ser(acted_at),
+                "decision_comment": None,
+                "decision_reason": reason,
+                "created_by_user_id": str(world["admin"]),
+                "updated_by_user_id": str(updated_by or world["admin"]),
+            }
+            for k in omit_keys:
+                payload.pop(k, None)
+            return json.dumps(payload)
+
+        async def _seed_open_pair(
+            *, code: str, etype: str = "institutional_request", dom_status: str = "not_required"
+        ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+            iid = uuid.uuid4()
+            tid = uuid.uuid4()
+            eid = uuid.uuid4()
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_instances "
+                        "(id, tenant_id, instance_code, definition_id, definition_version, "
+                        "target_domain, entity_type, entity_id, department_id, title, status, "
+                        "current_step_order, requester_user_id, requester_membership_id, "
+                        "updated_by_user_id, domain_action_status) "
+                        "VALUES (:iid, :ta, :cd, :did, 1, 'general', :et, :eid, :dcs, "
+                        "'Timestamp Guarded WF', 'in_progress', 1, :req, :rmem, :req, :ds)"
+                    ),
+                    {
+                        "iid": iid,
+                        "ta": world["tenant_a"],
+                        "cd": code,
+                        "did": def_id,
+                        "et": etype,
+                        "eid": eid,
+                        "dcs": world["dept_cs"],
+                        "req": world["admin"],
+                        "rmem": world["mem_admin"],
+                        "ds": dom_status,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_tasks "
+                        "(id, tenant_id, instance_id, step_id, step_order, assignment_type, "
+                        "assigned_role_key, assigned_department_id, status, due_at, "
+                        "created_by_user_id, updated_by_user_id) "
+                        "VALUES (:tid, :ta, :iid, :sid, 1, 'department_role', "
+                        "'department_head', :dcs, 'pending', :due, :req, :req)"
+                    ),
+                    {
+                        "tid": tid,
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "sid": step_id,
+                        "dcs": world["dept_cs"],
+                        "due": ts_due_0,
+                        "req": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history "
+                        "(id, tenant_id, instance_id, task_id, event_type, to_status, "
+                        "step_order, actor_user_id) VALUES "
+                        "(:hid, :ta, :iid, :tid, 'started', 'in_progress', 1, :req)"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "tid": tid,
+                        "req": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:a1, :ta, 'workflow_instance', :iid, 'workflow_instance.started', "
+                        ":req, NULL, CAST(:si AS jsonb)), "
+                        "(:a2, :ta, 'workflow_task', :tid, 'workflow_task.assigned', :req, "
+                        "NULL, CAST(:st AS jsonb))"
+                    ),
+                    {
+                        "a1": uuid.uuid4(),
+                        "a2": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "tid": tid,
+                        "req": world["admin"],
+                        "si": _snap_inst(eid, code=code, etype=et, dom_status=dom_status)
+                        if (et := etype)
+                        else "",
+                        "st": _snap_task(iid),
+                    },
+                )
+            return iid, tid, eid
+
+        iid, tid, eid = await _seed_open_pair(code="WFI-2027-000101")
+        inst_prev = _snap_inst(eid, code="WFI-2027-000101")
+        task_prev = _snap_task(iid)
+
+        # Attack 1 & 2: Approve workflow with wrong/forged historical completed_at
+        # (including 1-microsecond drift, NULL, wrong JSON types, malformed & naive strings)
+        for bad_ts in (
+            ts_wrong,
+            None,
+            True,
+            1735689600,
+            {"ts": ts_act.isoformat()},
+            "2027-01-02",
+            "2027-01-02T11:20:40",
+            "2027-02-30T11:20:40+00:00",
+            "not-a-timestamp",
+        ):
+            with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'approved', "
+                            "acted_by_user_id = :hod, updated_by_user_id = :hod, "
+                            "acted_at = :tact, decision_reason = 'OK' WHERE id = :tid"
+                        ),
+                        {"hod": world["hod_cs"], "tact": ts_act, "tid": tid},
+                    )
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_instances SET status = 'approved', "
+                            "completed_at = :tact, status_reason = 'OK', "
+                            "updated_by_user_id = :hod WHERE id = :iid"
+                        ),
+                        {"tact": ts_act, "hod": world["hod_cs"], "iid": iid},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                            "event_type, from_status, to_status, step_order, actor_user_id, "
+                            "reason) VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', "
+                            "'approved', 1, :hod, 'OK')"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "tid": tid,
+                            "hod": world["hod_cs"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO comms_workflow_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                            "reason, previous_snapshot, new_snapshot) VALUES "
+                            "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, "
+                            "'OK', CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                            "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                            ":hod, 'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                        ),
+                        {
+                            "e1": uuid.uuid4(),
+                            "e2": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "tid": tid,
+                            "iid": iid,
+                            "hod": world["hod_cs"],
+                            "tp": task_prev,
+                            "tn": _snap_task(
+                                iid,
+                                status_val="approved",
+                                acted_by=world["hod_cs"],
+                                acted_at=ts_act,
+                                reason="OK",
+                                updated_by=world["hod_cs"],
+                            ),
+                            "ip": inst_prev,
+                            "inw": _snap_inst(
+                                eid,
+                                code="WFI-2027-000101",
+                                status_val="approved",
+                                completed_at=bad_ts,
+                                updated_by=world["hod_cs"],
+                                status_reason="OK",
+                            ),
+                        },
+                    )
+
+        # Attack 4 & 8 & 9: Approve task with wrong acted_at, missing acted_at/due_at keys,
+        # or mismatched updated_by_user_id in snapshot -> WF_TASK_MISSING_AUDIT
+        bad_task_snaps = (
+            _snap_task(
+                iid,
+                status_val="approved",
+                acted_by=world["hod_cs"],
+                acted_at=ts_wrong,
+                reason="OK",
+                updated_by=world["hod_cs"],
+            ),
+            _snap_task(
+                iid,
+                status_val="approved",
+                acted_by=world["hod_cs"],
+                acted_at=ts_act,
+                reason="OK",
+                updated_by=world["hod_cs"],
+                omit_keys=("acted_at",),
+            ),
+            _snap_task(
+                iid,
+                status_val="approved",
+                acted_by=world["hod_cs"],
+                acted_at=ts_act,
+                reason="OK",
+                updated_by=world["hod_cs"],
+                omit_keys=("due_at",),
+            ),
+            _snap_task(
+                iid,
+                status_val="approved",
+                acted_by=world["hod_cs"],
+                acted_at=ts_act,
+                reason="OK",
+                updated_by=world["reg"],
+            ),
+        )
+        for idx, bad_tn in enumerate(bad_task_snaps):
+            with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'approved', "
+                            "acted_by_user_id = :hod, updated_by_user_id = :hod, "
+                            "acted_at = :tact, decision_reason = 'OK' WHERE id = :tid"
+                        ),
+                        {"hod": world["hod_cs"], "tact": ts_act, "tid": tid},
+                    )
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_instances SET status = 'approved', "
+                            "completed_at = :tact, status_reason = 'OK', "
+                            "updated_by_user_id = :hod WHERE id = :iid"
+                        ),
+                        {"tact": ts_act, "hod": world["hod_cs"], "iid": iid},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                            "event_type, from_status, to_status, step_order, actor_user_id, "
+                            "reason) VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', "
+                            "'approved', 1, :hod, 'OK')"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "tid": tid,
+                            "hod": world["hod_cs"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO comms_workflow_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                            "reason, previous_snapshot, new_snapshot) VALUES "
+                            "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, "
+                            "'OK', CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                            "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                            ":hod, 'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                        ),
+                        {
+                            "e1": uuid.uuid4(),
+                            "e2": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "tid": tid,
+                            "iid": iid,
+                            "hod": world["hod_cs"],
+                            "tp": (_snap_task(iid, due_at=ts_due_1) if idx == 0 else task_prev),
+                            "tn": bad_tn,
+                            "ip": inst_prev,
+                            "inw": _snap_inst(
+                                eid,
+                                code="WFI-2027-000101",
+                                status_val="approved",
+                                completed_at=ts_act,
+                                updated_by=world["hod_cs"],
+                                status_reason="OK",
+                            ),
+                        },
+                    )
+
+        # Attack 8 & 9 on instance: missing completed_at / domain_action_executed_at key
+        for bad_inst_new in (
+            _snap_inst(
+                eid,
+                code="WFI-2027-000101",
+                status_val="approved",
+                completed_at=ts_act,
+                updated_by=world["hod_cs"],
+                status_reason="OK",
+                omit_keys=("completed_at",),
+            ),
+            _snap_inst(
+                eid,
+                code="WFI-2027-000101",
+                status_val="approved",
+                completed_at=ts_act,
+                updated_by=world["hod_cs"],
+                status_reason="OK",
+                omit_keys=("domain_action_executed_at",),
+            ),
+        ):
+            with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+                async with app_db.tenant_session(ctx_a) as sa:
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_tasks SET status = 'approved', "
+                            "acted_by_user_id = :hod, updated_by_user_id = :hod, "
+                            "acted_at = :tact, decision_reason = 'OK' WHERE id = :tid"
+                        ),
+                        {"hod": world["hod_cs"], "tact": ts_act, "tid": tid},
+                    )
+                    await sa.execute(
+                        text(
+                            "UPDATE workflow_instances SET status = 'approved', "
+                            "completed_at = :tact, status_reason = 'OK', "
+                            "updated_by_user_id = :hod WHERE id = :iid"
+                        ),
+                        {"tact": ts_act, "hod": world["hod_cs"], "iid": iid},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                            "event_type, from_status, to_status, step_order, actor_user_id, "
+                            "reason) VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', "
+                            "'approved', 1, :hod, 'OK')"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "iid": iid,
+                            "tid": tid,
+                            "hod": world["hod_cs"],
+                        },
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO comms_workflow_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                            "reason, previous_snapshot, new_snapshot) VALUES "
+                            "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, "
+                            "'OK', CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                            "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                            ":hod, 'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                        ),
+                        {
+                            "e1": uuid.uuid4(),
+                            "e2": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "tid": tid,
+                            "iid": iid,
+                            "hod": world["hod_cs"],
+                            "tp": task_prev,
+                            "tn": _snap_task(
+                                iid,
+                                status_val="approved",
+                                acted_by=world["hod_cs"],
+                                acted_at=ts_act,
+                                reason="OK",
+                                updated_by=world["hod_cs"],
+                            ),
+                            "ip": inst_prev,
+                            "inw": bad_inst_new,
+                        },
+                    )
+
+        # Attack 5: Task due_at changes without exact audit / wrong actor / during approval
+        with pytest.raises(DBAPIError, match="WF_TASK_DUE_DATE_DENIED"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET due_at = :dnew, "
+                        "updated_by_user_id = :stu WHERE id = :tid"
+                    ),
+                    {"dnew": ts_due_1, "stu": world["stu_cs"], "tid": tid},
+                )
+        with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET due_at = :dnew, "
+                        "updated_by_user_id = :adm WHERE id = :tid"
+                    ),
+                    {"dnew": ts_due_1, "adm": world["admin"], "tid": tid},
+                )
+        with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET due_at = :dnew, "
+                        "updated_by_user_id = :adm WHERE id = :tid"
+                    ),
+                    {"dnew": ts_due_1, "adm": world["admin"], "tid": tid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.due_date_updated', "
+                        ":adm, CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                    ),
+                    {
+                        "e1": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": tid,
+                        "adm": world["admin"],
+                        "tp": _snap_task(iid, due_at=ts_due_1),
+                        "tn": _snap_task(iid, due_at=ts_due_1),
+                    },
+                )
+        with pytest.raises(DBAPIError, match="WF_TASK_TIMESTAMP_INVALID"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', due_at = :dnew, "
+                        "acted_by_user_id = :hod, updated_by_user_id = :hod, "
+                        "acted_at = :tact WHERE id = :tid"
+                    ),
+                    {"dnew": ts_due_1, "hod": world["hod_cs"], "tact": ts_act, "tid": tid},
+                )
+
+        # Legitimate due_at update with exact OLD & NEW timestamps (using non-UTC +05:30 offset!)
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET due_at = :dnew, "
+                    "updated_by_user_id = :adm WHERE id = :tid"
+                ),
+                {"dnew": ts_due_1, "adm": world["admin"], "tid": tid},
+            )
+            tn_due_ist = json.loads(_snap_task(iid, due_at=ts_due_1))
+            tn_due_ist["due_at"] = ts_due_1.astimezone(ist_tz).isoformat()
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.due_date_updated', "
+                    ":adm, CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                ),
+                {
+                    "e1": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "tid": tid,
+                    "adm": world["admin"],
+                    "tp": task_prev,
+                    "tn": json.dumps(tn_due_ist),
+                },
+            )
+
+        # Attack 6: Escalation without escalated_at or with wrong escalated_at in audit
+        with pytest.raises(DBAPIError, match="WF_TASK_TIMESTAMP_INVALID"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'escalated', "
+                        "escalated_to_role_key = 'registrar', escalation_reason = 'SLA', "
+                        "updated_by_user_id = :adm WHERE id = :tid"
+                    ),
+                    {"adm": world["admin"], "tid": tid},
+                )
+        task_due_snap = _snap_task(iid, due_at=ts_due_1)
+        with pytest.raises(DBAPIError, match="WF_TASK_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'escalated', "
+                        "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                        "escalation_reason = 'SLA', updated_by_user_id = :adm WHERE id = :tid"
+                    ),
+                    {"tesc": ts_esc, "adm": world["admin"], "tid": tid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                        "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :iid, :tid, 'escalated', 'in_progress', 'in_progress', "
+                        "1, :adm, 'SLA')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": iid,
+                        "tid": tid,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.escalated', :adm, 'SLA', "
+                        "CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                    ),
+                    {
+                        "e1": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": tid,
+                        "adm": world["admin"],
+                        "tp": task_due_snap,
+                        "tn": _snap_task(
+                            iid,
+                            status_val="escalated",
+                            due_at=ts_due_1,
+                            escalated_at=ts_wrong,
+                            escalated_to="registrar",
+                            esc_reason="SLA",
+                        ),
+                    },
+                )
+
+        # Legitimate escalation -> verify prior rollbacks leaked nothing and transition passes!
+        async with app_db.tenant_session(ctx_a) as sa:
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET status = 'escalated', "
+                    "escalated_at = :tesc, escalated_to_role_key = 'registrar', "
+                    "escalation_reason = 'SLA', updated_by_user_id = :adm WHERE id = :tid"
+                ),
+                {"tesc": ts_esc, "adm": world["admin"], "tid": tid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                    "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                    "VALUES (:hid, :ta, :iid, :tid, 'escalated', 'in_progress', 'in_progress', "
+                    "1, :adm, 'SLA')"
+                ),
+                {
+                    "hid": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": iid,
+                    "tid": tid,
+                    "adm": world["admin"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.escalated', :adm, 'SLA', "
+                    "CAST(:tp AS jsonb), CAST(:tn AS jsonb))"
+                ),
+                {
+                    "e1": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "tid": tid,
+                    "adm": world["admin"],
+                    "tp": task_due_snap,
+                    "tn": _snap_task(
+                        iid,
+                        status_val="escalated",
+                        due_at=ts_due_1,
+                        escalated_at=ts_esc,
+                        escalated_to="registrar",
+                        esc_reason="SLA",
+                    ),
+                },
+            )
+
+        # Attack 6b: Mutating historical escalated_at while approving -> WF_TASK_TIMESTAMP_INVALID
+        with pytest.raises(DBAPIError, match="WF_TASK_TIMESTAMP_INVALID"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', escalated_at = :tw, "
+                        "acted_by_user_id = :hod, updated_by_user_id = :hod, acted_at = :tact "
+                        "WHERE id = :tid"
+                    ),
+                    {"tw": ts_wrong, "hod": world["hod_cs"], "tact": ts_act, "tid": tid},
+                )
+
+        # Attack 3 & 10: Domain action execution timestamp provenance & valid final completion
+        ext_iid, ext_tid, ext_eid = await _seed_open_pair(
+            code="WFI-2027-000102", etype="research_proposal", dom_status="pending"
+        )
+        # Missing domain_action_executed_at when succeeded -> WF_INST_TIMESTAMP_INVALID
+        with pytest.raises(DBAPIError, match="WF_INST_TIMESTAMP_INVALID"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_instances SET status = 'approved', completed_at = :tact, "
+                        "domain_action_status = 'succeeded', "
+                        "domain_action_type = 'research_proposal.approved', "
+                        "updated_by_user_id = :hod WHERE id = :iid"
+                    ),
+                    {"tact": ts_act, "hod": world["hod_cs"], "iid": ext_iid},
+                )
+        # Forged domain_action_executed_at mismatch in audit -> WF_MISSING_AUDIT
+        with pytest.raises(DBAPIError, match="WF_MISSING_AUDIT"):
+            async with app_db.tenant_session(ctx_a) as sa:
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                        "updated_by_user_id = :hod, acted_at = :tact, decision_reason = 'OK' "
+                        "WHERE id = :tid"
+                    ),
+                    {"hod": world["hod_cs"], "tact": ts_act, "tid": ext_tid},
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE workflow_instances SET status = 'approved', completed_at = :tact, "
+                        "domain_action_status = 'succeeded', "
+                        "domain_action_type = 'research_proposal.approved', "
+                        "domain_action_executed_at = :tact, status_reason = 'OK', "
+                        "updated_by_user_id = :hod WHERE id = :iid"
+                    ),
+                    {"tact": ts_act, "hod": world["hod_cs"], "iid": ext_iid},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                        "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                        "VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', 'approved', "
+                        "1, :hod, 'OK')"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "iid": ext_iid,
+                        "tid": ext_tid,
+                        "hod": world["hod_cs"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_workflow_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                        "previous_snapshot, new_snapshot) VALUES "
+                        "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, 'OK', "
+                        "CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                        "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                        ":hod, 'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                    ),
+                    {
+                        "e1": uuid.uuid4(),
+                        "e2": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "tid": ext_tid,
+                        "iid": ext_iid,
+                        "hod": world["hod_cs"],
+                        "tp": _snap_task(ext_iid),
+                        "tn": _snap_task(
+                            ext_iid,
+                            status_val="approved",
+                            acted_by=world["hod_cs"],
+                            acted_at=ts_act,
+                            reason="OK",
+                            updated_by=world["hod_cs"],
+                        ),
+                        "ip": _snap_inst(
+                            ext_eid,
+                            code="WFI-2027-000102",
+                            etype="research_proposal",
+                            dom_status="pending",
+                        ),
+                        "inw": _snap_inst(
+                            ext_eid,
+                            code="WFI-2027-000102",
+                            etype="research_proposal",
+                            status_val="approved",
+                            completed_at=ts_act,
+                            updated_by=world["hod_cs"],
+                            status_reason="OK",
+                            dom_status="succeeded",
+                            dom_type="research_proposal.approved",
+                            dom_executed_at=ts_wrong,
+                        ),
+                    },
+                )
+
+        # Verify rejected external TX rolled back completely before valid approval succeeds
+        async with app_db.tenant_session(ctx_a) as sa:
+            row = (
+                await sa.execute(
+                    text(
+                        "SELECT status, completed_at, domain_action_status, "
+                        "domain_action_executed_at FROM workflow_instances WHERE id = :iid"
+                    ),
+                    {"iid": ext_iid},
+                )
+            ).one()
+            assert row.status == "in_progress"
+            assert row.completed_at is None
+            assert row.domain_action_status == "pending"
+            assert row.domain_action_executed_at is None
+
+            await sa.execute(
+                text(
+                    "UPDATE workflow_tasks SET status = 'approved', acted_by_user_id = :hod, "
+                    "updated_by_user_id = :hod, acted_at = :tact, decision_reason = 'OK' "
+                    "WHERE id = :tid"
+                ),
+                {"hod": world["hod_cs"], "tact": ts_act, "tid": ext_tid},
+            )
+            await sa.execute(
+                text(
+                    "UPDATE workflow_instances SET status = 'approved', completed_at = :tact, "
+                    "domain_action_status = 'succeeded', "
+                    "domain_action_type = 'research_proposal.approved', "
+                    "domain_action_executed_at = :tact, status_reason = 'OK', "
+                    "updated_by_user_id = :hod WHERE id = :iid"
+                ),
+                {"tact": ts_act, "hod": world["hod_cs"], "iid": ext_iid},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO workflow_history (id, tenant_id, instance_id, task_id, "
+                    "event_type, from_status, to_status, step_order, actor_user_id, reason) "
+                    "VALUES (:hid, :ta, :iid, :tid, 'approved', 'in_progress', 'approved', "
+                    "1, :hod, 'OK')"
+                ),
+                {
+                    "hid": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "iid": ext_iid,
+                    "tid": ext_tid,
+                    "hod": world["hod_cs"],
+                },
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO comms_workflow_audit_events "
+                    "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                    "previous_snapshot, new_snapshot) VALUES "
+                    "(:e1, :ta, 'workflow_task', :tid, 'workflow_task.approved', :hod, 'OK', "
+                    "CAST(:tp AS jsonb), CAST(:tn AS jsonb)), "
+                    "(:e2, :ta, 'workflow_instance', :iid, 'workflow_instance.approved', "
+                    ":hod, 'OK', CAST(:ip AS jsonb), CAST(:inw AS jsonb))"
+                ),
+                {
+                    "e1": uuid.uuid4(),
+                    "e2": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "tid": ext_tid,
+                    "iid": ext_iid,
+                    "hod": world["hod_cs"],
+                    "tp": _snap_task(ext_iid),
+                    "tn": _snap_task(
+                        ext_iid,
+                        status_val="approved",
+                        acted_by=world["hod_cs"],
+                        acted_at=ts_act,
+                        reason="OK",
+                        updated_by=world["hod_cs"],
+                    ),
+                    "ip": _snap_inst(
+                        ext_eid,
+                        code="WFI-2027-000102",
+                        etype="research_proposal",
+                        dom_status="pending",
+                    ),
+                    "inw": _snap_inst(
+                        ext_eid,
+                        code="WFI-2027-000102",
+                        etype="research_proposal",
+                        status_val="approved",
+                        completed_at=ts_act,
+                        updated_by=world["hod_cs"],
+                        status_reason="OK",
+                        dom_status="succeeded",
+                        dom_type="research_proposal.approved",
+                        dom_executed_at=ts_act,
+                    ),
+                },
+            )

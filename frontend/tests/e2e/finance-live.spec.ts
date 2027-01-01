@@ -341,7 +341,7 @@ test.describe.serial("Finance & Fees Live E2E (FastAPI + PostgreSQL 16)", () => 
     await expect(page.getByText(/Payment verified\. Receipt RCPT-.* issued\./i)).toBeVisible();
 
     await page.getByRole("button", { name: /^Receipts$/i }).click();
-    await expect(page.getByText(/RCPT-2026-/i).first()).toBeVisible();
+    await expect(page.getByText(/RCPT-\d{4}-/i).first()).toBeVisible();
     await logoutViaApi(page);
 
     // 4. Student views own updated fee statement + accessibility scan

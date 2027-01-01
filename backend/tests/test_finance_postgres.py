@@ -829,7 +829,7 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
                         {"u": fin1_id, "pid": pay1["id"]},
                     )
 
-            # Distinct checker fin2_c verifies payment 1 -> partially_paid + receipt RCPT-2026-
+            # Distinct checker fin2_c verifies payment 1 -> partially_paid + receipt
             pay1_ver = (
                 await fin2_c.post(
                     f"/api/v1/finance/payments/{pay1['id']}/verify",
@@ -841,7 +841,9 @@ async def test_finance_rls_invariants_maker_checker_concurrency_and_migrations()
             ).json()
             assert pay1_ver["status"] == "verified"
             assert Decimal(pay1_ver["allocated_amount"]) == Decimal("20000.00")
-            assert pay1_ver["receipt"]["receipt_number"].startswith("RCPT-2026-")
+            assert pay1_ver["receipt"]["receipt_number"].startswith(
+                f"RCPT-{datetime.now(UTC).year}-"
+            )
 
             inv1_after_p1 = (await fin1_c.get(f"/api/v1/finance/invoices/{inv1['id']}")).json()
             assert inv1_after_p1["status"] == "partially_paid"
