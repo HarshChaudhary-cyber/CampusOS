@@ -64,13 +64,76 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
 
   type Dept = { id: string; code: string };
   type Prog = { id: string; code: string };
-  type Yr = { id: string; code: string; status: string };
-  type Tm = { id: string; code: string; status: string };
+  type Yr = { id: string; code: string; name: string; start_date: string; end_date: string; status: string };
+  type Tm = {
+    id: string;
+    academic_year_id: string;
+    code: string;
+    name: string;
+    start_date: string;
+    end_date: string;
+    status: string;
+  };
   type Crs = { id: string; code: string };
   type Off = { id: string; course_code: string; academic_term_id: string; status: string };
   type Sec = { id: string; section_code: string };
   type Rm = { id: string; room_code: string };
-  type Tt = { id: string; name: string; status: string; session_count: number };
+  type Tt = {
+    id: string;
+    academic_term_id: string;
+    department_id: string;
+    program_id: string | null;
+    name: string;
+    version_number: number;
+    status: string;
+    session_count: number;
+  };
+  type TtSession = {
+    id: string;
+    course_section_id: string;
+    course_code: string;
+    section_code: string;
+  };
+
+  const parseIsoDay = (isoDate: string): number => {
+    const [yStr, mStr, dStr] = isoDate.split("-");
+    if (!yStr || !mStr || !dStr) {
+      throw new Error(`Invalid ISO date '${isoDate}'.`);
+    }
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+  };
+  const formatIsoDay = (epochDay: number): string =>
+    new Date(epochDay * 86_400_000).toISOString().slice(0, 10);
+  const findNonOverlappingTermWindow = (
+    year: Yr,
+    existingTerms: Tm[]
+  ): { start_date: string; end_date: string } => {
+    const yearStart = parseIsoDay(year.start_date);
+    const yearEnd = parseIsoDay(year.end_date);
+    const occupied = existingTerms
+      .filter((t) => t.status !== "archived")
+      .map((t) => ({ start: parseIsoDay(t.start_date), end: parseIsoDay(t.end_date) }))
+      .sort((a, b) => a.start - b.start);
+
+    let cursor = yearStart;
+    for (const slot of occupied) {
+      if (slot.start - cursor >= 2) {
+        const end = Math.min(cursor + 30, slot.start - 1);
+        return { start_date: formatIsoDay(cursor), end_date: formatIsoDay(end) };
+      }
+      cursor = Math.max(cursor, slot.end + 1);
+    }
+    if (yearEnd - cursor >= 1) {
+      const end = Math.min(cursor + 30, yearEnd);
+      return { start_date: formatIsoDay(cursor), end_date: formatIsoDay(end) };
+    }
+    throw new Error(
+      `Fixture precondition failed: active academic year '${year.code}' has no non-overlapping term window available for mobile timetable fixtures.`
+    );
+  };
 
   const timetableName = "BTCSE Mobile Fall 2031";
   const course1Code = "MCS401";
@@ -83,61 +146,39 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
   const btcse = progs.items.find((p) => p.code === "BTCSE");
   if (!btcse) throw new Error("BTCSE program missing");
 
-  const existingTts = await apiJson<{ items: Tt[] }>("GET", "/academics/timetables?limit=100");
-  const existingMobileTt = existingTts.items.find(
-    (t) => t.name === timetableName && t.session_count >= 2
-  );
-  if (!existingMobileTt) {
-    const completeActiveYears = async (excludeYearId?: string) => {
-      const freshYears = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
-      for (const activeYr of freshYears.items.filter(
-        (y) => y.status === "active" && y.id !== excludeYearId
-      )) {
-        const terms = await apiJson<{ items: Tm[] }>(
-          "GET",
-          `/academics/terms?academic_year_id=${activeYr.id}&limit=100`
+  const verifyExactTwoSessions = (
+    sessions: TtSession[],
+    expectedSecIds: readonly [string, string] | null,
+    contextLabel: string
+  ) => {
+    if (expectedSecIds) {
+      const sec1Matches = sessions.filter((s) => s.course_section_id === expectedSecIds[0]);
+      const sec2Matches = sessions.filter((s) => s.course_section_id === expectedSecIds[1]);
+      const unexpected = sessions.filter(
+        (s) => s.course_section_id !== expectedSecIds[0] && s.course_section_id !== expectedSecIds[1]
+      );
+      if (sec1Matches.length !== 1 || sec2Matches.length !== 1 || unexpected.length > 0) {
+        throw new Error(
+          `${contextLabel}: expected exact unique sessions for ${course1Code} SEC-A and ${course2Code} SEC-A, found ${sessions.length} total.`
         );
-        for (const tm of terms.items.filter((t) => t.status === "active")) {
-          await apiJson("POST", `/academics/terms/${tm.id}/status`, { status: "completed" });
-        }
-        await apiJson("POST", `/academics/years/${activeYr.id}/status`, { status: "completed" });
       }
-    };
-
-    const years = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
-    let ay = years.items.find((y) => y.code === "AY31M");
-    if (!ay) {
-      await completeActiveYears();
-      ay = await apiJson<Yr>("POST", "/academics/years", {
-        name: "2031-2032 Mobile",
-        code: "AY31M",
-        start_date: "2031-07-01",
-        end_date: "2032-06-30",
-      });
-    }
-    if (ay.status === "draft") {
-      await completeActiveYears(ay.id);
-      ay = await apiJson<Yr>("POST", `/academics/years/${ay.id}/status`, { status: "active" });
+      return;
     }
 
-    const terms = await apiJson<{ items: Tm[] }>(
-      "GET",
-      `/academics/terms?academic_year_id=${ay.id}&limit=100`
+    const c1Matches = sessions.filter(
+      (s) => s.course_code === course1Code && s.section_code === "SEC-A"
     );
-    let term = terms.items.find((t) => t.code === "FALL31M");
-    if (!term) {
-      term = await apiJson<Tm>("POST", "/academics/terms", {
-        academic_year_id: ay.id,
-        name: "Fall 2031 Mobile",
-        code: "FALL31M",
-        start_date: "2031-08-01",
-        end_date: "2031-12-15",
-      });
+    const c2Matches = sessions.filter(
+      (s) => s.course_code === course2Code && s.section_code === "SEC-A"
+    );
+    if (sessions.length !== 2 || c1Matches.length !== 1 || c2Matches.length !== 1) {
+      throw new Error(
+        `${contextLabel}: expected exact unique sessions for ${course1Code} SEC-A and ${course2Code} SEC-A, found ${sessions.length} total.`
+      );
     }
-    if (term.status === "draft") {
-      term = await apiJson<Tm>("POST", `/academics/terms/${term.id}/status`, { status: "active" });
-    }
+  };
 
+  const ensureTermOfferingsAndRoom = async (termId: string) => {
     const courses = await apiJson<{ items: Crs[] }>("GET", "/academics/courses?limit=100");
     const c1 =
       courses.items.find((c) => c.code === course1Code) ??
@@ -172,7 +213,7 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
 
     const offs = await apiJson<{ items: Off[] }>(
       "GET",
-      `/academics/offerings?academic_term_id=${term.id}&limit=100`
+      `/academics/offerings?academic_term_id=${termId}&limit=100`
     );
     const secIds: string[] = [];
     for (const [crs, code] of [
@@ -183,7 +224,7 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
       if (!off) {
         off = await apiJson<Off>("POST", "/academics/offerings", {
           course_id: crs.id,
-          academic_term_id: term.id,
+          academic_term_id: termId,
           program_id: btcse.id,
         });
       }
@@ -200,15 +241,210 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
       }
       secIds.push(sec.id);
     }
+    const [sec1Id, sec2Id] = secIds;
+    if (!sec1Id || !sec2Id) {
+      throw new Error("Expected two mobile course section IDs.");
+    }
+    return { rm, secIds: [sec1Id, sec2Id] as const };
+  };
 
-    const tt =
-      existingTts.items.find((t) => t.name === timetableName) ??
-      (await apiJson<Tt>("POST", "/academics/timetables", {
-        academic_term_id: term.id,
-        department_id: csDept.id,
-        program_id: btcse.id,
-        name: timetableName,
-      }));
+  const resolveActiveYearAndTerm = async (existingTimetables: Tt[]): Promise<Tm> => {
+    const years = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
+    let activeYear = years.items.find((y) => y.status === "active");
+
+    if (!activeYear) {
+      const mobileYear = years.items.find((y) => y.code === "AY31M");
+      if (mobileYear) {
+        if (mobileYear.status !== "draft") {
+          throw new Error(
+            `Fixture precondition failed: no active academic year exists and AY31M is in '${mobileYear.status}' status.`
+          );
+        }
+        activeYear = await apiJson<Yr>("POST", `/academics/years/${mobileYear.id}/status`, {
+          status: "active",
+        });
+      } else {
+        const overlapping = years.items.find(
+          (y) =>
+            y.status !== "archived" && y.start_date <= "2032-06-30" && y.end_date >= "2031-07-01"
+        );
+        if (overlapping) {
+          throw new Error(
+            `Fixture precondition failed: no active academic year exists and fallback window 2031-07-01..2032-06-30 overlaps existing year '${overlapping.code}' (${overlapping.status}).`
+          );
+        }
+        const draftYear = await apiJson<Yr>("POST", "/academics/years", {
+          name: "2031-2032 Mobile",
+          code: "AY31M",
+          start_date: "2031-07-01",
+          end_date: "2032-06-30",
+        });
+        activeYear = await apiJson<Yr>("POST", `/academics/years/${draftYear.id}/status`, {
+          status: "active",
+        });
+      }
+    }
+
+    const terms = await apiJson<{ items: Tm[] }>(
+      "GET",
+      `/academics/terms?academic_year_id=${activeYear.id}&limit=100`
+    );
+    const hasProgTimetableInTerm = (termId: string) =>
+      existingTimetables.some(
+        (t) =>
+          t.academic_term_id === termId &&
+          t.department_id === csDept.id &&
+          t.program_id === btcse.id
+      );
+
+    const activeTerms = terms.items.filter((t) => t.status === "active");
+    const reusableActiveTerm =
+      activeTerms.find(
+        (t) => (t.code === "FALL31M" || t.code.startsWith("MOB")) && !hasProgTimetableInTerm(t.id)
+      ) ?? activeTerms.find((t) => !hasProgTimetableInTerm(t.id));
+    if (reusableActiveTerm) {
+      return reusableActiveTerm;
+    }
+
+    const reusableDraftMobileTerm = terms.items.find(
+      (t) =>
+        t.status === "draft" &&
+        (t.code === "FALL31M" || t.code.startsWith("MOB")) &&
+        !hasProgTimetableInTerm(t.id)
+    );
+    if (reusableDraftMobileTerm) {
+      return apiJson<Tm>("POST", `/academics/terms/${reusableDraftMobileTerm.id}/status`, {
+        status: "active",
+      });
+    }
+
+    const window = findNonOverlappingTermWindow(activeYear, terms.items);
+    const usedCodes = new Set(terms.items.map((t) => t.code.toUpperCase()));
+    const baseCode = activeYear.code === "AY31M" ? "FALL31M" : "MOB31";
+    let termCode = baseCode;
+    let suffix = 1;
+    while (usedCodes.has(termCode.toUpperCase())) {
+      termCode = `${baseCode}_${suffix++}`;
+    }
+
+    const draftTerm = await apiJson<Tm>("POST", "/academics/terms", {
+      academic_year_id: activeYear.id,
+      name: `Mobile Timetable Term (${termCode})`,
+      code: termCode,
+      start_date: window.start_date,
+      end_date: window.end_date,
+    });
+    return apiJson<Tm>("POST", `/academics/terms/${draftTerm.id}/status`, { status: "active" });
+  };
+
+  const existingTts = await apiJson<{ items: Tt[] }>("GET", "/academics/timetables?limit=100");
+  const existingMobileTt = existingTts.items.find((t) => t.name === timetableName);
+
+  if (existingMobileTt) {
+    const ttDetail = await apiJson<Tt>("GET", `/academics/timetables/${existingMobileTt.id}`);
+    const ttSessions = await apiJson<{ items: TtSession[] }>(
+      "GET",
+      `/academics/timetables/${existingMobileTt.id}/sessions`
+    );
+
+    if (ttDetail.status === "archived") {
+      throw new Error(`Mobile timetable "${timetableName}" is archived and cannot be reused.`);
+    }
+
+    if (ttDetail.status === "published") {
+      verifyExactTwoSessions(ttSessions.items, null, `Published timetable "${timetableName}"`);
+      await page.request.post(`${API_BASE}/auth/logout`, { headers: { "X-CSRF-Token": csrf } });
+      return { timetableName, course1Code, course2Code };
+    }
+
+    const { rm, secIds } = await ensureTermOfferingsAndRoom(ttDetail.academic_term_id);
+    const sec1Count = ttSessions.items.filter((s) => s.course_section_id === secIds[0]).length;
+    const sec2Count = ttSessions.items.filter((s) => s.course_section_id === secIds[1]).length;
+    const unexpected = ttSessions.items.filter(
+      (s) => s.course_section_id !== secIds[0] && s.course_section_id !== secIds[1]
+    );
+
+    if (sec1Count > 1 || sec2Count > 1 || unexpected.length > 0) {
+      throw new Error(
+        `Existing mobile timetable "${timetableName}" (${ttDetail.status}) contains duplicate or unexpected sessions (${ttSessions.items.length} total).`
+      );
+    }
+
+    if (ttDetail.status === "draft") {
+      if (sec1Count === 0) {
+        await apiJson("POST", `/academics/timetables/${ttDetail.id}/sessions`, {
+          course_section_id: secIds[0],
+          room_id: rm.id,
+          day_of_week: "tuesday",
+          start_time: "09:00",
+          end_time: "10:00",
+          session_type: "lecture",
+        });
+      }
+      if (sec2Count === 0) {
+        await apiJson("POST", `/academics/timetables/${ttDetail.id}/sessions`, {
+          course_section_id: secIds[1],
+          room_id: rm.id,
+          day_of_week: "tuesday",
+          start_time: "11:00",
+          end_time: "12:00",
+          session_type: "lecture",
+        });
+      }
+      const reconciledSessions = await apiJson<{ items: TtSession[] }>(
+        "GET",
+        `/academics/timetables/${ttDetail.id}/sessions`
+      );
+      verifyExactTwoSessions(
+        reconciledSessions.items,
+        secIds,
+        `Reconciled draft timetable "${timetableName}"`
+      );
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/submit-review`, {});
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/approve`, {});
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/publish`, {});
+    } else if (ttDetail.status === "review") {
+      verifyExactTwoSessions(
+        ttSessions.items,
+        secIds,
+        `Review-stage timetable "${timetableName}"`
+      );
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/approve`, {});
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/publish`, {});
+    } else if (ttDetail.status === "approved") {
+      verifyExactTwoSessions(
+        ttSessions.items,
+        secIds,
+        `Approved-stage timetable "${timetableName}"`
+      );
+      await apiJson("POST", `/academics/timetables/${ttDetail.id}/publish`, {});
+    } else {
+      throw new Error(
+        `Existing mobile timetable "${timetableName}" is in unsupported status '${ttDetail.status}'.`
+      );
+    }
+
+    const finalDetail = await apiJson<Tt>("GET", `/academics/timetables/${ttDetail.id}`);
+    const finalSessions = await apiJson<{ items: TtSession[] }>(
+      "GET",
+      `/academics/timetables/${ttDetail.id}/sessions`
+    );
+    if (finalDetail.status !== "published") {
+      throw new Error(
+        `Mobile timetable "${timetableName}" failed to reach published status (actual: ${finalDetail.status}).`
+      );
+    }
+    verifyExactTwoSessions(finalSessions.items, secIds, `Finalized timetable "${timetableName}"`);
+  } else {
+    const term = await resolveActiveYearAndTerm(existingTts.items);
+    const { rm, secIds } = await ensureTermOfferingsAndRoom(term.id);
+
+    const tt = await apiJson<Tt>("POST", "/academics/timetables", {
+      academic_term_id: term.id,
+      department_id: csDept.id,
+      program_id: btcse.id,
+      name: timetableName,
+    });
     await apiJson("POST", `/academics/timetables/${tt.id}/sessions`, {
       course_section_id: secIds[0],
       room_id: rm.id,
@@ -228,6 +464,18 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
     await apiJson("POST", `/academics/timetables/${tt.id}/submit-review`, {});
     await apiJson("POST", `/academics/timetables/${tt.id}/approve`, {});
     await apiJson("POST", `/academics/timetables/${tt.id}/publish`, {});
+
+    const finalDetail = await apiJson<Tt>("GET", `/academics/timetables/${tt.id}`);
+    const finalSessions = await apiJson<{ items: TtSession[] }>(
+      "GET",
+      `/academics/timetables/${tt.id}/sessions`
+    );
+    if (finalDetail.status !== "published") {
+      throw new Error(
+        `Mobile timetable "${timetableName}" failed to reach published status (actual: ${finalDetail.status}).`
+      );
+    }
+    verifyExactTwoSessions(finalSessions.items, secIds, `Published timetable "${timetableName}"`);
   }
 
   await page.request.post(`${API_BASE}/auth/logout`, { headers: { "X-CSRF-Token": csrf } });
