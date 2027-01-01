@@ -1,5 +1,9 @@
 import { test, expect, Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+import {
+  resolveActiveYearAndTerm,
+  type MobileFixtureTimetable,
+} from "./mobile-timetable-fixture-helper";
 
 const API_BASE = "http://127.0.0.1:8000/api/v1";
 const E2E_PASSWORD = process.env.CAMPUSOS_E2E_PASSWORD || "CampusOSLive2026!";
@@ -64,75 +68,16 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
 
   type Dept = { id: string; code: string };
   type Prog = { id: string; code: string };
-  type Yr = { id: string; code: string; name: string; start_date: string; end_date: string; status: string };
-  type Tm = {
-    id: string;
-    academic_year_id: string;
-    code: string;
-    name: string;
-    start_date: string;
-    end_date: string;
-    status: string;
-  };
   type Crs = { id: string; code: string };
   type Off = { id: string; course_code: string; academic_term_id: string; status: string };
   type Sec = { id: string; section_code: string };
   type Rm = { id: string; room_code: string };
-  type Tt = {
-    id: string;
-    academic_term_id: string;
-    department_id: string;
-    program_id: string | null;
-    name: string;
-    version_number: number;
-    status: string;
-    session_count: number;
-  };
+  type Tt = MobileFixtureTimetable;
   type TtSession = {
     id: string;
     course_section_id: string;
     course_code: string;
     section_code: string;
-  };
-
-  const parseIsoDay = (isoDate: string): number => {
-    const [yStr, mStr, dStr] = isoDate.split("-");
-    if (!yStr || !mStr || !dStr) {
-      throw new Error(`Invalid ISO date '${isoDate}'.`);
-    }
-    const y = Number(yStr);
-    const m = Number(mStr);
-    const d = Number(dStr);
-    return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
-  };
-  const formatIsoDay = (epochDay: number): string =>
-    new Date(epochDay * 86_400_000).toISOString().slice(0, 10);
-  const findNonOverlappingTermWindow = (
-    year: Yr,
-    existingTerms: Tm[]
-  ): { start_date: string; end_date: string } => {
-    const yearStart = parseIsoDay(year.start_date);
-    const yearEnd = parseIsoDay(year.end_date);
-    const occupied = existingTerms
-      .filter((t) => t.status !== "archived")
-      .map((t) => ({ start: parseIsoDay(t.start_date), end: parseIsoDay(t.end_date) }))
-      .sort((a, b) => a.start - b.start);
-
-    let cursor = yearStart;
-    for (const slot of occupied) {
-      if (slot.start - cursor >= 2) {
-        const end = Math.min(cursor + 30, slot.start - 1);
-        return { start_date: formatIsoDay(cursor), end_date: formatIsoDay(end) };
-      }
-      cursor = Math.max(cursor, slot.end + 1);
-    }
-    if (yearEnd - cursor >= 1) {
-      const end = Math.min(cursor + 30, yearEnd);
-      return { start_date: formatIsoDay(cursor), end_date: formatIsoDay(end) };
-    }
-    throw new Error(
-      `Fixture precondition failed: active academic year '${year.code}' has no non-overlapping term window available for mobile timetable fixtures.`
-    );
   };
 
   const timetableName = "BTCSE Mobile Fall 2031";
@@ -248,95 +193,6 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
     return { rm, secIds: [sec1Id, sec2Id] as const };
   };
 
-  const resolveActiveYearAndTerm = async (existingTimetables: Tt[]): Promise<Tm> => {
-    const years = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
-    let activeYear = years.items.find((y) => y.status === "active");
-
-    if (!activeYear) {
-      const mobileYear = years.items.find((y) => y.code === "AY31M");
-      if (mobileYear) {
-        if (mobileYear.status !== "draft") {
-          throw new Error(
-            `Fixture precondition failed: no active academic year exists and AY31M is in '${mobileYear.status}' status.`
-          );
-        }
-        activeYear = await apiJson<Yr>("POST", `/academics/years/${mobileYear.id}/status`, {
-          status: "active",
-        });
-      } else {
-        const overlapping = years.items.find(
-          (y) =>
-            y.status !== "archived" && y.start_date <= "2032-06-30" && y.end_date >= "2031-07-01"
-        );
-        if (overlapping) {
-          throw new Error(
-            `Fixture precondition failed: no active academic year exists and fallback window 2031-07-01..2032-06-30 overlaps existing year '${overlapping.code}' (${overlapping.status}).`
-          );
-        }
-        const draftYear = await apiJson<Yr>("POST", "/academics/years", {
-          name: "2031-2032 Mobile",
-          code: "AY31M",
-          start_date: "2031-07-01",
-          end_date: "2032-06-30",
-        });
-        activeYear = await apiJson<Yr>("POST", `/academics/years/${draftYear.id}/status`, {
-          status: "active",
-        });
-      }
-    }
-
-    const terms = await apiJson<{ items: Tm[] }>(
-      "GET",
-      `/academics/terms?academic_year_id=${activeYear.id}&limit=100`
-    );
-    const hasProgTimetableInTerm = (termId: string) =>
-      existingTimetables.some(
-        (t) =>
-          t.academic_term_id === termId &&
-          t.department_id === csDept.id &&
-          t.program_id === btcse.id
-      );
-
-    const activeTerms = terms.items.filter((t) => t.status === "active");
-    const reusableActiveTerm =
-      activeTerms.find(
-        (t) => (t.code === "FALL31M" || t.code.startsWith("MOB")) && !hasProgTimetableInTerm(t.id)
-      ) ?? activeTerms.find((t) => !hasProgTimetableInTerm(t.id));
-    if (reusableActiveTerm) {
-      return reusableActiveTerm;
-    }
-
-    const reusableDraftMobileTerm = terms.items.find(
-      (t) =>
-        t.status === "draft" &&
-        (t.code === "FALL31M" || t.code.startsWith("MOB")) &&
-        !hasProgTimetableInTerm(t.id)
-    );
-    if (reusableDraftMobileTerm) {
-      return apiJson<Tm>("POST", `/academics/terms/${reusableDraftMobileTerm.id}/status`, {
-        status: "active",
-      });
-    }
-
-    const window = findNonOverlappingTermWindow(activeYear, terms.items);
-    const usedCodes = new Set(terms.items.map((t) => t.code.toUpperCase()));
-    const baseCode = activeYear.code === "AY31M" ? "FALL31M" : "MOB31";
-    let termCode = baseCode;
-    let suffix = 1;
-    while (usedCodes.has(termCode.toUpperCase())) {
-      termCode = `${baseCode}_${suffix++}`;
-    }
-
-    const draftTerm = await apiJson<Tm>("POST", "/academics/terms", {
-      academic_year_id: activeYear.id,
-      name: `Mobile Timetable Term (${termCode})`,
-      code: termCode,
-      start_date: window.start_date,
-      end_date: window.end_date,
-    });
-    return apiJson<Tm>("POST", `/academics/terms/${draftTerm.id}/status`, { status: "active" });
-  };
-
   const existingTts = await apiJson<{ items: Tt[] }>("GET", "/academics/timetables?limit=100");
   const existingMobileTt = existingTts.items.find((t) => t.name === timetableName);
 
@@ -436,7 +292,12 @@ async function ensureMobileTimetableFixtures(page: Page): Promise<{
     }
     verifyExactTwoSessions(finalSessions.items, secIds, `Finalized timetable "${timetableName}"`);
   } else {
-    const term = await resolveActiveYearAndTerm(existingTts.items);
+    const term = await resolveActiveYearAndTerm({
+      apiJson,
+      existingTimetables: existingTts.items,
+      csDeptId: csDept.id,
+      btcseProgramId: btcse.id,
+    });
     const { rm, secIds } = await ensureTermOfferingsAndRoom(term.id);
 
     const tt = await apiJson<Tt>("POST", "/academics/timetables", {
@@ -500,7 +361,10 @@ async function selectOptionByRegex(selectLocator: ReturnType<Page["locator"]>, p
     throw new Error(`No matching option found for pattern ${pattern}`);
   }).toPass({ timeout: 15_000 });
   if (matchedValue) {
-    await selectLocator.selectOption(matchedValue);
+    const currentValue = await selectLocator.inputValue();
+    if (currentValue !== matchedValue) {
+      await selectLocator.selectOption(matchedValue);
+    }
   }
 }
 
