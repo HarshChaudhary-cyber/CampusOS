@@ -1,7 +1,14 @@
 import { test, expect, Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+const API_BASE = "http://127.0.0.1:8000/api/v1";
 const E2E_PASSWORD = process.env.CAMPUSOS_E2E_PASSWORD || "CampusOSLive2026!";
+
+function readCookie(cookies: Array<{ name: string; value: string }>, name: string): string {
+  const found = cookies.find((c) => c.name === name);
+  if (!found) throw new Error(`Missing cookie ${name}`);
+  return found.value;
+}
 
 function isoDateOffset(daysOffset: number): string {
   const now = new Date();
@@ -26,11 +33,205 @@ async function loginAndSelectAlpha(page: Page, email: string, mobile = false) {
     .getAttribute("value");
   expect(alphaOpt).toBeTruthy();
   await instSelect.selectOption(alphaOpt!);
-  if (!mobile) {
+  if (mobile) {
+    await expect(page.getByText(/Alpha University \(/i)).toBeVisible();
+  } else {
     await expect(
       page.getByRole("button", { name: /Current institutional context and role/i })
     ).toContainText(/Alpha University/i);
   }
+}
+
+async function ensureMobileTimetableFixtures(page: Page): Promise<{
+  timetableName: string;
+  course1Code: string;
+  course2Code: string;
+}> {
+  await loginAndSelectAlpha(page, "reg@alpha.edu", true);
+  const cookies = await page.context().cookies();
+  const csrf = readCookie(cookies, "campusos_csrf");
+  const apiJson = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
+    const res = await page.request.fetch(`${API_BASE}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      data: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok()) {
+      throw new Error(`Mobile fixture API ${method} ${path} failed (${res.status()}): ${await res.text()}`);
+    }
+    return (await res.json()) as T;
+  };
+
+  type Dept = { id: string; code: string };
+  type Prog = { id: string; code: string };
+  type Yr = { id: string; code: string; status: string };
+  type Tm = { id: string; code: string; status: string };
+  type Crs = { id: string; code: string };
+  type Off = { id: string; course_code: string; academic_term_id: string; status: string };
+  type Sec = { id: string; section_code: string };
+  type Rm = { id: string; room_code: string };
+  type Tt = { id: string; name: string; status: string; session_count: number };
+
+  const timetableName = "BTCSE Mobile Fall 2031";
+  const course1Code = "MCS401";
+  const course2Code = "MCS402";
+
+  const depts = await apiJson<{ items: Dept[] }>("GET", "/departments");
+  const csDept = depts.items.find((d) => d.code === "CS");
+  if (!csDept) throw new Error("CS department missing");
+  const progs = await apiJson<{ items: Prog[] }>("GET", "/academics/programs?limit=100");
+  const btcse = progs.items.find((p) => p.code === "BTCSE");
+  if (!btcse) throw new Error("BTCSE program missing");
+
+  const existingTts = await apiJson<{ items: Tt[] }>("GET", "/academics/timetables?limit=100");
+  const existingMobileTt = existingTts.items.find(
+    (t) => t.name === timetableName && t.session_count >= 2
+  );
+  if (!existingMobileTt) {
+    const completeActiveYears = async (excludeYearId?: string) => {
+      const freshYears = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
+      for (const activeYr of freshYears.items.filter(
+        (y) => y.status === "active" && y.id !== excludeYearId
+      )) {
+        const terms = await apiJson<{ items: Tm[] }>(
+          "GET",
+          `/academics/terms?academic_year_id=${activeYr.id}&limit=100`
+        );
+        for (const tm of terms.items.filter((t) => t.status === "active")) {
+          await apiJson("POST", `/academics/terms/${tm.id}/status`, { status: "completed" });
+        }
+        await apiJson("POST", `/academics/years/${activeYr.id}/status`, { status: "completed" });
+      }
+    };
+
+    const years = await apiJson<{ items: Yr[] }>("GET", "/academics/years?limit=100");
+    let ay = years.items.find((y) => y.code === "AY31M");
+    if (!ay) {
+      await completeActiveYears();
+      ay = await apiJson<Yr>("POST", "/academics/years", {
+        name: "2031-2032 Mobile",
+        code: "AY31M",
+        start_date: "2031-07-01",
+        end_date: "2032-06-30",
+      });
+    }
+    if (ay.status === "draft") {
+      await completeActiveYears(ay.id);
+      ay = await apiJson<Yr>("POST", `/academics/years/${ay.id}/status`, { status: "active" });
+    }
+
+    const terms = await apiJson<{ items: Tm[] }>(
+      "GET",
+      `/academics/terms?academic_year_id=${ay.id}&limit=100`
+    );
+    let term = terms.items.find((t) => t.code === "FALL31M");
+    if (!term) {
+      term = await apiJson<Tm>("POST", "/academics/terms", {
+        academic_year_id: ay.id,
+        name: "Fall 2031 Mobile",
+        code: "FALL31M",
+        start_date: "2031-08-01",
+        end_date: "2031-12-15",
+      });
+    }
+    if (term.status === "draft") {
+      term = await apiJson<Tm>("POST", `/academics/terms/${term.id}/status`, { status: "active" });
+    }
+
+    const courses = await apiJson<{ items: Crs[] }>("GET", "/academics/courses?limit=100");
+    const c1 =
+      courses.items.find((c) => c.code === course1Code) ??
+      (await apiJson<Crs>("POST", "/academics/courses", {
+        department_id: csDept.id,
+        code: course1Code,
+        title: "Mobile Distributed Systems",
+        credits: 4,
+        course_type: "core",
+      }));
+    const c2 =
+      courses.items.find((c) => c.code === course2Code) ??
+      (await apiJson<Crs>("POST", "/academics/courses", {
+        department_id: csDept.id,
+        code: course2Code,
+        title: "Mobile Compiler Design",
+        credits: 4,
+        course_type: "core",
+      }));
+
+    const rooms = await apiJson<{ items: Rm[] }>("GET", "/academics/rooms?limit=100");
+    const rm =
+      rooms.items.find((r) => r.room_code === "MCS-101") ??
+      (await apiJson<Rm>("POST", "/academics/rooms", {
+        room_code: "MCS-101",
+        room_name: "Mobile CS Hall 101",
+        building: "CS Block",
+        capacity: 60,
+        room_type: "lecture_hall",
+        department_id: csDept.id,
+      }));
+
+    const offs = await apiJson<{ items: Off[] }>(
+      "GET",
+      `/academics/offerings?academic_term_id=${term.id}&limit=100`
+    );
+    const secIds: string[] = [];
+    for (const [crs, code] of [
+      [c1, course1Code],
+      [c2, course2Code],
+    ] as const) {
+      let off = offs.items.find((o) => o.course_code === code);
+      if (!off) {
+        off = await apiJson<Off>("POST", "/academics/offerings", {
+          course_id: crs.id,
+          academic_term_id: term.id,
+          program_id: btcse.id,
+        });
+      }
+      const secs = await apiJson<{ items: Sec[] }>("GET", `/academics/offerings/${off.id}/sections`);
+      const sec =
+        secs.items.find((s) => s.section_code === "SEC-A") ??
+        (await apiJson<Sec>("POST", `/academics/offerings/${off.id}/sections`, {
+          section_code: "SEC-A",
+          section_name: `${code} Section A`,
+          max_capacity: 40,
+        }));
+      if (off.status === "draft") {
+        await apiJson("POST", `/academics/offerings/${off.id}/status`, { status: "open" });
+      }
+      secIds.push(sec.id);
+    }
+
+    const tt =
+      existingTts.items.find((t) => t.name === timetableName) ??
+      (await apiJson<Tt>("POST", "/academics/timetables", {
+        academic_term_id: term.id,
+        department_id: csDept.id,
+        program_id: btcse.id,
+        name: timetableName,
+      }));
+    await apiJson("POST", `/academics/timetables/${tt.id}/sessions`, {
+      course_section_id: secIds[0],
+      room_id: rm.id,
+      day_of_week: "tuesday",
+      start_time: "09:00",
+      end_time: "10:00",
+      session_type: "lecture",
+    });
+    await apiJson("POST", `/academics/timetables/${tt.id}/sessions`, {
+      course_section_id: secIds[1],
+      room_id: rm.id,
+      day_of_week: "tuesday",
+      start_time: "11:00",
+      end_time: "12:00",
+      session_type: "lecture",
+    });
+    await apiJson("POST", `/academics/timetables/${tt.id}/submit-review`, {});
+    await apiJson("POST", `/academics/timetables/${tt.id}/approve`, {});
+    await apiJson("POST", `/academics/timetables/${tt.id}/publish`, {});
+  }
+
+  await page.request.post(`${API_BASE}/auth/logout`, { headers: { "X-CSRF-Token": csrf } });
+  return { timetableName, course1Code, course2Code };
 }
 
 async function selectOptionByRegex(selectLocator: ReturnType<Page["locator"]>, pattern: RegExp) {
@@ -55,12 +256,12 @@ async function selectOptionByRegex(selectLocator: ReturnType<Page["locator"]>, p
   }
 }
 
-test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16)", () => {
+test.describe("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16)", () => {
   test("rooms -> draft timetable -> room/faculty/student conflicts -> resolve -> review/approve/publish -> immutability -> v2 & mobile", async ({
     page,
     browserName,
   }, testInfo) => {
-    test.setTimeout(90_000);
+    test.setTimeout(180_000);
     const consoleErrors: string[] = [];
     const serverErrors: string[] = [];
     let allowExpected4xx = false;
@@ -93,15 +294,21 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
     const isMobile = testInfo.project.name.includes("mobile");
 
     if (isMobile) {
+      const mobFix = await ensureMobileTimetableFixtures(page);
       await loginAndSelectAlpha(page, "hod.cs@alpha.edu", true);
       await expect(page.getByText(/Alpha University \(department_head\)/i)).toBeVisible();
       await page.getByRole("button", { name: /^Modules$/i }).click();
       await page.getByRole("button", { name: /Academic Management \(M3\)/i }).click();
 
       await page.getByRole("tab", { name: /^Timetables & Rooms$/i }).click();
-      await page.getByRole("tab", { name: /Schedule Builder/i }).click();
-      await expect(page.getByText("CS401 (SEC-A)").last()).toBeVisible();
-      await expect(page.getByText("CS402 (SEC-A)").last()).toBeVisible();
+      await page.getByRole("tab", { name: /Timetables & Versions/i }).click();
+      const mobCard = page
+        .locator("div", { hasText: mobFix.timetableName })
+        .filter({ has: page.getByRole("button", { name: /View Schedule|Open Builder/i }) })
+        .last();
+      await mobCard.getByRole("button", { name: /View Schedule|Open Builder/i }).click();
+      await expect(page.getByText(`${mobFix.course1Code} (SEC-A)`).last()).toBeVisible();
+      await expect(page.getByText(`${mobFix.course2Code} (SEC-A)`).last()).toBeVisible();
 
       const mobileA11y = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
       expect(mobileA11y.violations).toEqual([]);
@@ -193,7 +400,9 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
       await page.getByLabel("Course title").fill(title);
       await page.getByLabel("Course credits").fill("4");
       await page.getByRole("button", { name: /Create Course/i }).click();
-      await expect(page.locator("span", { hasText: code }).first()).toBeVisible();
+      await expect(
+        page.locator("span").filter({ hasText: new RegExp(`^${code}$`) }).first()
+      ).toBeVisible();
     }
 
     await page.getByRole("tab", { name: /^Curriculum$/i }).click();
@@ -359,7 +568,7 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
     await page.getByLabel("Capacity").fill("200");
     await page.getByLabel("Room Department").selectOption("");
     await page.getByRole("button", { name: /Create Room/i }).click();
-    await expect(page.locator("span", { hasText: "AUD-1" }).first()).toBeVisible();
+    await expect(page.locator("span").filter({ hasText: /^AUD-1$/ }).first()).toBeVisible();
 
     // Create ME timetable (for cross-department HOD boundary test later) + BTCSE Fall 2030 draft timetable
     await page.getByRole("tab", { name: /Timetables & Versions/i }).click();
@@ -455,14 +664,22 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
       .click();
     await expect(page.getByText(/Submitted "BTCSE Fall 2030" v1 for review/i)).toBeVisible();
 
-    await page.getByRole("button", { name: /Approve Timetable/i }).first().click();
+    const btcseApproveCard = page
+      .locator("div", { hasText: "BTCSE Fall 2030" })
+      .filter({ has: page.getByRole("button", { name: /Approve Timetable/i }) })
+      .last();
+    await btcseApproveCard.getByRole("button", { name: /Approve Timetable/i }).click();
     await page
       .getByRole("alertdialog", { name: /Confirm timetable action/i })
       .getByRole("button", { name: /^Confirm Action$/i })
       .click();
     await expect(page.getByText(/Approved "BTCSE Fall 2030" v1/i)).toBeVisible();
 
-    await page.getByRole("button", { name: /Publish Timetable/i }).first().click();
+    const btcsePublishCard = page
+      .locator("div", { hasText: "BTCSE Fall 2030" })
+      .filter({ has: page.getByRole("button", { name: /Publish Timetable/i }) })
+      .last();
+    await btcsePublishCard.getByRole("button", { name: /Publish Timetable/i }).click();
     await page
       .getByRole("alertdialog", { name: /Confirm timetable action/i })
       .getByRole("button", { name: /^Confirm Action$/i })
@@ -470,13 +687,21 @@ test.describe.serial("Academics Timetables & Scheduling (FastAPI + PostgreSQL 16
     await expect(page.getByText(/Published "BTCSE Fall 2030" v1 \(immutable\)/i)).toBeVisible();
 
     // Verify published timetable view shows immutability banner & cannot be edited
-    await page.getByRole("button", { name: /View Schedule/i }).first().click();
+    const btcsePublishedViewCard = page
+      .locator("div", { hasText: "BTCSE Fall 2030" })
+      .filter({ has: page.getByRole("button", { name: /View Schedule/i }) })
+      .last();
+    await btcsePublishedViewCard.getByRole("button", { name: /View Schedule/i }).click();
     await expect(page.getByText(/Published timetable version is immutable/i)).toBeVisible();
     await expect(page.getByRole("button", { name: /Edit session CS401/i })).toHaveCount(0);
 
     // Fork new draft version v2 from v1
     await page.getByRole("tab", { name: /Timetables & Versions/i }).click();
-    await page.getByRole("button", { name: /New Draft Version/i }).first().click();
+    const btcseForkCard = page
+      .locator("div", { hasText: "BTCSE Fall 2030" })
+      .filter({ has: page.getByRole("button", { name: /New Draft Version/i }) })
+      .last();
+    await btcseForkCard.getByRole("button", { name: /New Draft Version/i }).click();
     await page
       .getByRole("alertdialog", { name: /Confirm timetable action/i })
       .getByRole("button", { name: /^Confirm Action$/i })

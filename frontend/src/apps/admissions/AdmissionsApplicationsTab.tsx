@@ -258,8 +258,8 @@ export function AdmissionsApplicationsTab({
       confirmLabel: "Submit Application",
       run: async () => {
         await submitApplication(selectedDetail.id);
-        onSuccess(`Application ${selectedDetail.application_number} submitted for review.`);
         await reloadDetailAndList(selectedDetail.id);
+        onSuccess(`Application ${selectedDetail.application_number} submitted for review.`);
       },
     });
   };
@@ -272,8 +272,8 @@ export function AdmissionsApplicationsTab({
       confirmLabel: "Move to Under Review",
       run: async () => {
         await reviewApplication(selectedDetail.id, reviewNotes.trim() || null);
-        onSuccess(`Application ${selectedDetail.application_number} is now Under Review.`);
         await reloadDetailAndList(selectedDetail.id);
+        onSuccess(`Application ${selectedDetail.application_number} is now Under Review.`);
       },
     });
   };
@@ -289,8 +289,8 @@ export function AdmissionsApplicationsTab({
           decision: "approved",
           notes: decisionNotes.trim() || null,
         });
-        onSuccess(`Application ${selectedDetail.application_number} approved.`);
         await reloadDetailAndList(selectedDetail.id);
+        onSuccess(`Application ${selectedDetail.application_number} approved.`);
       },
     });
   };
@@ -312,8 +312,8 @@ export function AdmissionsApplicationsTab({
           decision: "rejected",
           notes: decisionNotes.trim(),
         });
-        onSuccess(`Application ${selectedDetail.application_number} rejected.`);
         await reloadDetailAndList(selectedDetail.id);
+        onSuccess(`Application ${selectedDetail.application_number} rejected.`);
       },
     });
   };
@@ -332,8 +332,8 @@ export function AdmissionsApplicationsTab({
       destructive: true,
       run: async () => {
         await withdrawApplication(selectedDetail.id, withdrawReason.trim());
-        onSuccess(`Application ${selectedDetail.application_number} withdrawn.`);
         await reloadDetailAndList(selectedDetail.id);
+        onSuccess(`Application ${selectedDetail.application_number} withdrawn.`);
       },
     });
   };
@@ -353,10 +353,10 @@ export function AdmissionsApplicationsTab({
             institutional_email: convertInstitutionalEmail.trim() || undefined,
             notes: convertNotes.trim() || undefined,
           });
+          await reloadDetailAndList(selectedDetail.id);
           onSuccess(
             `Created student record ${created.student_number} from application ${selectedDetail.application_number}.`
           );
-          await reloadDetailAndList(selectedDetail.id);
         } catch (err) {
           onError(formatSisApiError(err, "Unable to convert application to student record."));
         }

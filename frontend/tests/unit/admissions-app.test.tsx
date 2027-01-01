@@ -616,4 +616,178 @@ describe("AdmissionsApp unit tests", () => {
     expect(await screen.findByText(/Institutional Access Denied/i)).toBeInTheDocument();
     expect(screen.queryByText("ALPHA99")).not.toBeInTheDocument();
   });
+
+  it("defers approval status banner until detail reload finishes so Convert to Student Record is immediately enabled", async () => {
+    let appStatus: "under_review" | "approved" = "under_review";
+    let releaseReload!: () => void;
+    let blockReload = false;
+
+    const makeDetail = () => ({
+      id: APP_ID,
+      tenant_id: TENANT_ALPHA,
+      cycle_id: CYCLE_ID,
+      cycle_code: "ALPHA99",
+      cycle_name: "Alpha Intake",
+      applicant_id: APPLICANT_ID,
+      applicant_name: "Kabir Sen",
+      applicant_email: "kabir@example.org",
+      program_id: PROG_ID,
+      program_code: "BTCSE",
+      program_name: "B.Tech CS",
+      department_id: DEPT_ID,
+      department_name: "Computer Science",
+      application_number: "ADM-ALPHA99-000001",
+      status: appStatus,
+      submitted_data: {},
+      submitted_at: "2027-01-01T09:00:00Z",
+      reviewed_by_user_id: USER_ID,
+      reviewed_at: "2027-01-01T09:30:00Z",
+      review_notes: "Verified",
+      decided_by_user_id: appStatus === "approved" ? USER_ID : null,
+      decided_at: appStatus === "approved" ? "2027-01-01T10:00:00Z" : null,
+      decision_notes: appStatus === "approved" ? "Approved" : null,
+      withdrawn_at: null,
+      withdrawal_reason: null,
+      converted_student_id: null,
+      converted_student_number: null,
+      converted_at: null,
+      created_by_user_id: OTHER_USER_ID,
+      submitted_by_user_id: OTHER_USER_ID,
+      created_at: "2027-01-01T08:00:00Z",
+      updated_at: "2027-01-01T09:30:00Z",
+      status_history: [],
+    });
+
+    const fetchMock = stubPolicyAndMe(
+      {
+        id: USER_ID,
+        email: "hod.cs@alpha.edu",
+        full_name: "HOD CS",
+        status: "active",
+        tenant_id: TENANT_ALPHA,
+        tenant_slug: "alpha-u",
+        tenant_name: "Alpha University",
+        membership_status: "active",
+        active_membership_id: "mem-alpha",
+        active_roles: [
+          { role_key: "department_head", scope_type: "DEPARTMENT", scope_id: DEPT_ID },
+        ],
+        effective_permissions: [
+          "institution.view",
+          "admissions.cycle.view",
+          "admissions.application.view",
+          "admissions.application.review",
+          "admissions.application.decide",
+          "sis.student.convert",
+        ],
+        platform_permissions: [],
+      },
+      async (url, init) => {
+        if (url.includes("/admissions/cycles/") && !url.endsWith("/cycles")) {
+          return jsonResponse({
+            id: CYCLE_ID,
+            tenant_id: TENANT_ALPHA,
+            academic_year_id: null,
+            academic_year_code: null,
+            academic_year_name: null,
+            name: "Alpha Intake",
+            code: "ALPHA99",
+            start_date: "2027-03-01",
+            end_date: "2027-06-30",
+            application_open_date: "2027-01-01",
+            application_close_date: "2027-04-30",
+            status: "open",
+            form_schema: { fields: [] },
+            programs: [
+              {
+                id: "cp-1",
+                program_id: PROG_ID,
+                program_code: "BTCSE",
+                program_name: "B.Tech CS",
+                department_id: DEPT_ID,
+                intake_capacity: 60,
+                is_active: true,
+              },
+            ],
+            created_at: "2027-01-01T00:00:00Z",
+            updated_at: "2027-01-01T00:00:00Z",
+          });
+        }
+        if (url.includes("/admissions/cycles")) {
+          return jsonResponse({ tenant_id: TENANT_ALPHA, items: [], total: 0, limit: 10, offset: 0 });
+        }
+        if (url.endsWith(`/admissions/applications/${APP_ID}/decision`) && init?.method === "POST") {
+          appStatus = "approved";
+          blockReload = true;
+          return jsonResponse(makeDetail());
+        }
+        if (url.endsWith(`/admissions/applications/${APP_ID}`)) {
+          if (blockReload) {
+            await new Promise<void>((resolve) => {
+              releaseReload = resolve;
+            });
+            blockReload = false;
+          }
+          return jsonResponse(makeDetail());
+        }
+        if (url.includes("/admissions/applications")) {
+          return jsonResponse({
+            tenant_id: TENANT_ALPHA,
+            items: [
+              {
+                id: APP_ID,
+                tenant_id: TENANT_ALPHA,
+                cycle_id: CYCLE_ID,
+                cycle_code: "ALPHA99",
+                applicant_id: APPLICANT_ID,
+                applicant_name: "Kabir Sen",
+                applicant_email: "kabir@example.org",
+                program_id: PROG_ID,
+                program_code: "BTCSE",
+                program_name: "B.Tech CS",
+                department_id: DEPT_ID,
+                application_number: "ADM-ALPHA99-000001",
+                status: appStatus,
+                submitted_at: "2027-01-01T09:00:00Z",
+                decided_at: appStatus === "approved" ? "2027-01-01T10:00:00Z" : null,
+                converted_student_id: null,
+                converted_student_number: null,
+                created_at: "2027-01-01T08:00:00Z",
+              },
+            ],
+            total: 1,
+            limit: 10,
+            offset: 0,
+          });
+        }
+        return jsonResponse({ detail: "Not found" }, 404);
+      }
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <AuthProvider>
+        <AdmissionsApp />
+      </AuthProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("tab", { name: /^Applications$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Inspect$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Approve Application/i }));
+
+    const dialog = await screen.findByRole("alertdialog", {
+      name: /Approve ADM-ALPHA99-000001/i,
+    });
+    fireEvent.click(dialog.querySelector("button")!);
+
+    await waitFor(() => expect(releaseReload).toBeTypeOf("function"));
+    // While detail reload is still in flight, success banner must NOT render prematurely
+    expect(screen.queryByText(/ADM-ALPHA99-000001 approved/i)).not.toBeInTheDocument();
+
+    releaseReload();
+
+    expect(await screen.findByText(/ADM-ALPHA99-000001 approved/i)).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Convert to Student Record/i })).toBeEnabled();
+  });
 });

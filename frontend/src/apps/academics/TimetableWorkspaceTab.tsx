@@ -323,8 +323,8 @@ export function TimetableWorkspaceTab({
   }, [loadSelectedTimetable]);
 
   useEffect(() => {
+    setSessSectionOptions([]);
     if (!tenantId || !sessOfferingId) {
-      setSessSectionOptions([]);
       setSessSectionId("");
       return;
     }
@@ -1137,7 +1137,11 @@ export function TimetableWorkspaceTab({
                       <select
                         aria-label="Session Course Offering"
                         value={sessOfferingId}
-                        onChange={(e) => setSessOfferingId(e.target.value)}
+                        onChange={(e) => {
+                          setSessOfferingId(e.target.value);
+                          setSessSectionOptions([]);
+                          setSessSectionId("");
+                        }}
                         className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--campus-border)] bg-[var(--campus-surface)] text-xs"
                       >
                         <option value="">Select offering...</option>

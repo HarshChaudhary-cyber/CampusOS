@@ -275,8 +275,8 @@ export function AdmissionsCyclesTab({
       run: async () => {
         const updated = await transitionAdmissionCycleStatus(cycle.id, target);
         setSelectedCycle(updated);
-        onSuccess(`Admission cycle ${updated.code} transitioned to ${CYCLE_STATUS_LABELS[target]}.`);
         await onReload();
+        onSuccess(`Admission cycle ${updated.code} transitioned to ${CYCLE_STATUS_LABELS[target]}.`);
       },
     });
   };
