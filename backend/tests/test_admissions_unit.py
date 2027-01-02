@@ -278,3 +278,177 @@ def test_shared_application_window_inclusive_boundaries() -> None:
         )
     assert after_exc.value.status_code == 409
     assert after_exc.value.code == "APPLICATION_WINDOW_CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_admissions_application_flows_use_single_tenant_transaction() -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.core.errors import CampusOSError
+    from app.core.tenancy import TenantContext
+    from app.modules.admissions.schemas import (
+        ApplicationReviewRequest,
+        ApplicationUpdateDraftRequest,
+        ApplicationWithdrawRequest,
+    )
+    from app.modules.admissions.service import AdmissionsService
+
+    class _FakeScalarResult:
+        def __init__(self, *, scalar=None, row=None) -> None:
+            self._scalar = scalar
+            self._row = row
+
+        def scalar_one_or_none(self):
+            return self._scalar
+
+        def scalar_one(self):
+            return self._scalar
+
+        def one_or_none(self):
+            return self._row
+
+    class _CountingDbManager:
+        def __init__(self, results: list[_FakeScalarResult]) -> None:
+            self.tenant_tx_count = 0
+            self.unscoped_tx_count = 0
+            self._results = list(results)
+
+        @asynccontextmanager
+        async def tenant_session(self, _tenant_ctx):
+            self.tenant_tx_count += 1
+            mgr = self
+
+            class _FakeSession:
+                async def execute(self, *_args, **_kwargs):
+                    return mgr._results.pop(0) if mgr._results else _FakeScalarResult()
+
+                def add(self, _obj) -> None:
+                    return None
+
+                async def flush(self) -> None:
+                    return None
+
+            yield _FakeSession()
+
+        @asynccontextmanager
+        async def unscoped_session(self):
+            self.unscoped_tx_count += 1
+
+            class _AuditSession:
+                async def execute(self, *_args, **_kwargs):
+                    return _FakeScalarResult()
+
+                def add(self, _obj) -> None:
+                    return None
+
+            yield _AuditSession()
+
+    tenant_id = uuid4()
+    dept_cs = uuid4()
+    dept_me = uuid4()
+    cycle_id = uuid4()
+    app_id = uuid4()
+    prog_id = uuid4()
+    applicant_id = uuid4()
+    tenant_ctx = TenantContext(tenant_id=tenant_id, tenant_slug="alpha", source="test")
+    me_hod = _identity(
+        RoleKey.DEPARTMENT_HEAD,
+        scope=PermissionScope.DEPARTMENT,
+        scope_id=dept_me,
+        tenant_id=tenant_id,
+    )
+
+    # create_application unauthorized dept fails inside a single tenant_session
+    db_create = _CountingDbManager(
+        [_FakeScalarResult(scalar=SimpleNamespace(id=prog_id, department_id=dept_cs))]
+    )
+    with pytest.raises(CampusOSError) as exc_info:
+        await AdmissionsService(db_create).create_application(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            payload=ApplicationCreateRequest(
+                cycle_id=cycle_id,
+                applicant_id=applicant_id,
+                program_id=prog_id,
+                submitted_data={},
+            ),
+        )
+    assert exc_info.value.status_code == 403
+    assert db_create.tenant_tx_count == 1
+    assert db_create.unscoped_tx_count == 1
+
+    # update_application_draft unauthorized dept fails inside a single tenant_session
+    db_upd = _CountingDbManager([_FakeScalarResult(row=(cycle_id, dept_cs))])
+    with pytest.raises(CampusOSError) as exc_info:
+        await AdmissionsService(db_upd).update_application_draft(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            application_id=app_id,
+            payload=ApplicationUpdateDraftRequest(submitted_data={}),
+        )
+    assert exc_info.value.status_code == 403
+    assert db_upd.tenant_tx_count == 1
+
+    # submit/review/decide/withdraw each open 1 tenant_session
+    for call_coro in (
+        lambda mgr: AdmissionsService(mgr).submit_application(  # type: ignore[arg-type]
+            identity=me_hod, tenant_ctx=tenant_ctx, application_id=app_id
+        ),
+    ):
+        mgr = _CountingDbManager([_FakeScalarResult(row=(cycle_id, dept_cs))])
+        with pytest.raises(CampusOSError) as exc_info:
+            await call_coro(mgr)
+        assert exc_info.value.status_code == 403
+        assert mgr.tenant_tx_count == 1
+
+    fake_app = SimpleNamespace(
+        id=app_id,
+        status="submitted",
+        created_by_user_id=uuid4(),
+        submitted_by_user_id=uuid4(),
+    )
+    fake_cycle = SimpleNamespace(id=cycle_id)
+    for fn in (
+        lambda svc: svc.review_application(
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            application_id=app_id,
+            payload=ApplicationReviewRequest(notes="chk"),
+        ),
+        lambda svc: svc.decide_application(
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            application_id=app_id,
+            payload=ApplicationDecisionRequest(decision="approved", notes="chk"),
+        ),
+        lambda svc: svc.withdraw_application(
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            application_id=app_id,
+            payload=ApplicationWithdrawRequest(reason="applicant requested"),
+        ),
+    ):
+        mgr = _CountingDbManager([_FakeScalarResult(row=(fake_app, fake_cycle, dept_cs))])
+        with pytest.raises(CampusOSError) as exc_info:
+            await fn(AdmissionsService(mgr))  # type: ignore[arg-type]
+        assert exc_info.value.status_code == 403
+        assert mgr.tenant_tx_count == 1
+
+    # decide_application with an injected session opens 0 tenant_sessions
+    mgr_ext = _CountingDbManager([])
+
+    class _ExternalSession:
+        async def execute(self, *_args, **_kwargs):
+            return _FakeScalarResult(row=(fake_app, fake_cycle, dept_cs))
+
+    with pytest.raises(CampusOSError) as exc_info:
+        await AdmissionsService(mgr_ext).decide_application(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            application_id=app_id,
+            payload=ApplicationDecisionRequest(decision="approved", notes="chk"),
+            session=_ExternalSession(),  # type: ignore[arg-type]
+        )
+    assert exc_info.value.status_code == 403
+    assert mgr_ext.tenant_tx_count == 0

@@ -342,3 +342,148 @@ def test_resolve_session_utc_interval_and_cross_timezone_overlaps() -> None:
     rid = uuid.UUID("22222222-2222-2222-2222-222222222222")
     assert _advisory_lock_key("room", tid, rid) == _advisory_lock_key("room", tid, rid)
     assert _advisory_lock_key("room", tid, rid) != _advisory_lock_key("invig", tid, rid)
+
+
+@pytest.mark.asyncio
+async def test_transition_examination_blocks_workflow_gated_targets() -> None:
+    from contextlib import asynccontextmanager
+
+    from app.core.errors import CampusOSError
+    from app.core.tenancy import TenantContext
+    from app.modules.examinations.schemas import ExaminationTransitionRequest
+    from app.modules.examinations.service import (
+        _ALLOWED_EXAM_TRANSITIONS,
+        ExaminationManagementService,
+    )
+
+    # Generic transition map must not allow direct entry into verified/approved/published
+    assert "verified" not in _ALLOWED_EXAM_TRANSITIONS["marks_entry"]
+    assert "approved" not in _ALLOWED_EXAM_TRANSITIONS["verified"]
+    assert "published" not in _ALLOWED_EXAM_TRANSITIONS["approved"]
+    assert _ALLOWED_EXAM_TRANSITIONS["published"] == {"archived"}
+
+    tenant_id = uuid.uuid4()
+    dept_cs = uuid.uuid4()
+    exam_id = uuid.uuid4()
+    tenant_ctx = TenantContext(tenant_id=tenant_id, tenant_slug="alpha", source="test")
+    controller = UserIdentity(
+        user_id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        email="ctrl@alpha.edu",
+        membership_status="active",
+        roles=(
+            RoleBinding(
+                role=RoleKey.EXAM_CONTROLLER,
+                scope_type=PermissionScope.INSTITUTION,
+                scope_id=None,
+            ),
+        ),
+    )
+    faculty = UserIdentity(
+        user_id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        email="fac@alpha.edu",
+        membership_status="active",
+        roles=(
+            RoleBinding(
+                role=RoleKey.FACULTY,
+                scope_type=PermissionScope.DEPARTMENT,
+                scope_id=dept_cs,
+            ),
+        ),
+    )
+
+    def _make_exam(st: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=exam_id,
+            tenant_id=tenant_id,
+            cycle_id=uuid.uuid4(),
+            department_id=dept_cs,
+            course_id=uuid.uuid4(),
+            course_section_id=uuid.uuid4(),
+            primary_examiner_user_id=None,
+            status=st,
+            updated_by_user_id=None,
+        )
+
+    class _FakeExecResult:
+        def __init__(self, scalar=None) -> None:
+            self._scalar = scalar
+
+        def scalar_one_or_none(self):
+            return self._scalar
+
+    class _FakeDbMgr:
+        def __init__(self, exam_obj: SimpleNamespace, *, extra_scalar=None) -> None:
+            self.exam = exam_obj
+            self.extra = extra_scalar
+
+        @asynccontextmanager
+        async def tenant_session(self, _tenant_ctx):
+            mgr = self
+
+            class _FakeSession:
+                def __init__(self) -> None:
+                    self._calls = 0
+
+                async def execute(self, *_args, **_kwargs):
+                    self._calls += 1
+                    if self._calls == 1:
+                        return _FakeExecResult(mgr.exam)
+                    return _FakeExecResult(mgr.extra)
+
+                def add(self, _obj) -> None:
+                    return None
+
+            yield _FakeSession()
+
+        @asynccontextmanager
+        async def unscoped_session(self):
+            class _AuditSession:
+                async def execute(self, *_args, **_kwargs):
+                    return _FakeExecResult()
+
+                def add(self, _obj) -> None:
+                    return None
+
+            yield _AuditSession()
+
+    for current_status, target_status, expected_code in (
+        ("marks_entry", "verified", "EXAM_VERIFICATION_WORKFLOW_REQUIRED"),
+        ("verified", "approved", "EXAM_APPROVAL_WORKFLOW_REQUIRED"),
+        ("approved", "published", "EXAM_PUBLICATION_WORKFLOW_REQUIRED"),
+    ):
+        svc = ExaminationManagementService(_FakeDbMgr(_make_exam(current_status)))  # type: ignore[arg-type]
+        with pytest.raises(CampusOSError) as exc_info:
+            await svc.transition_examination(
+                identity=controller,
+                tenant_ctx=tenant_ctx,
+                examination_id=exam_id,
+                payload=ExaminationTransitionRequest(target_status=target_status),  # type: ignore[arg-type]
+            )
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == expected_code
+
+        # Unauthorized actor is still denied with 403 before lifecycle errors
+        with pytest.raises(CampusOSError) as auth_exc:
+            await svc.transition_examination(
+                identity=faculty,
+                tenant_ctx=tenant_ctx,
+                examination_id=exam_id,
+                payload=ExaminationTransitionRequest(target_status=target_status),  # type: ignore[arg-type]
+            )
+        assert auth_exc.value.status_code == 403
+
+    # Reopening marks entry from verified is blocked when approved/published results exist
+    svc_reopen = ExaminationManagementService(
+        _FakeDbMgr(_make_exam("verified"), extra_scalar=uuid.uuid4())  # type: ignore[arg-type]
+    )
+    with pytest.raises(CampusOSError) as reopen_exc:
+        await svc_reopen.transition_examination(
+            identity=controller,
+            tenant_ctx=tenant_ctx,
+            examination_id=exam_id,
+            payload=ExaminationTransitionRequest(target_status="marks_entry"),
+        )
+    assert reopen_exc.value.status_code == 409
+    assert reopen_exc.value.code == "INVALID_EXAM_TRANSITION"

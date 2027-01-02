@@ -106,9 +106,9 @@ _ALLOWED_EXAM_TRANSITIONS: dict[str, set[str]] = {
     "draft": {"scheduled", "active", "archived"},
     "scheduled": {"draft", "active", "archived"},
     "active": {"marks_entry", "archived"},
-    "marks_entry": {"active", "verified"},
-    "verified": {"marks_entry", "approved"},
-    "approved": {"published", "archived"},
+    "marks_entry": {"active"},
+    "verified": {"marks_entry"},
+    "approved": {"archived"},
     "published": {"archived"},
     "archived": set(),
 }
@@ -1751,6 +1751,61 @@ class ExaminationManagementService:
                 exam=exam,
                 db_manager=self._db_manager,
             )
+
+            if payload.target_status == "verified":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="EXAM_VERIFICATION_WORKFLOW_REQUIRED",
+                    title="Marks Verification Workflow Required",
+                    detail=(
+                        "Examination cannot transition to 'verified' via generic lifecycle "
+                        "transition; use the authoritative marks verification endpoint."
+                    ),
+                )
+            if payload.target_status == "approved":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="EXAM_APPROVAL_WORKFLOW_REQUIRED",
+                    title="Result Approval Workflow Required",
+                    detail=(
+                        "Examination cannot transition to 'approved' via generic lifecycle "
+                        "transition; use the authoritative result approval workflow."
+                    ),
+                )
+            if payload.target_status == "published":
+                raise CampusOSError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="EXAM_PUBLICATION_WORKFLOW_REQUIRED",
+                    title="Result Publication Workflow Required",
+                    detail=(
+                        "Examination cannot transition to 'published' via generic lifecycle "
+                        "transition; use the authoritative result publication endpoint."
+                    ),
+                )
+
+            if exam.status == "verified" and payload.target_status == "marks_entry":
+                decided_result_exists = (
+                    await db.execute(
+                        select(ExaminationResult.id)
+                        .where(
+                            ExaminationResult.tenant_id == tenant_ctx.tenant_id,
+                            ExaminationResult.examination_id == exam.id,
+                            (ExaminationResult.approval_status.in_(("approved", "withheld")))
+                            | ExaminationResult.is_published.is_(True),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if decided_result_exists is not None:
+                    raise CampusOSError(
+                        status_code=status.HTTP_409_CONFLICT,
+                        code="INVALID_EXAM_TRANSITION",
+                        title="Invalid Examination Lifecycle Transition",
+                        detail=(
+                            "Cannot reopen marks entry after candidate results have been "
+                            "approved, withheld, or published."
+                        ),
+                    )
 
             allowed = _ALLOWED_EXAM_TRANSITIONS.get(exam.status, set())
             if payload.target_status not in allowed:

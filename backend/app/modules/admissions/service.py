@@ -1438,15 +1438,15 @@ class AdmissionsService:
                 tenant_id=tenant_ctx.tenant_id,
                 application_id=application_id,
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.view",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
-        return detail
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.view",
+                department_id=dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
+            )
+            return detail
 
     async def create_application(
         self,
@@ -1472,18 +1472,17 @@ class AdmissionsService:
                     detail="Program not found in this university.",
                 )
             dept_id = program.department_id
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.create",
+                department_id=dept_id,
+                resource_type="program",
+                resource_id=str(payload.program_id),
+            )
 
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.create",
-            department_id=dept_id,
-            resource_type="program",
-            resource_id=str(payload.program_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            # Lock parent cycle first so concurrent close/window edits cannot race past checks
+            # Lock parent cycle within the same transaction so close/window/program checks
+            # and number allocation are atomic.
             cycle_row = (
                 await db.execute(
                     select(AdmissionCycle)
@@ -1501,6 +1500,32 @@ class AdmissionsService:
                     title="Admission Cycle Not Found",
                     detail="Admission cycle not found in this university.",
                 )
+
+            current_dept_id = (
+                await db.execute(
+                    select(Program.department_id).where(
+                        Program.tenant_id == tenant_ctx.tenant_id,
+                        Program.id == payload.program_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if current_dept_id is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="PROGRAM_NOT_FOUND",
+                    title="Program Not Found",
+                    detail="Program not found in this university.",
+                )
+            if current_dept_id != dept_id:
+                await self._assert_department_scope(
+                    identity=identity,
+                    tenant_ctx=tenant_ctx,
+                    permission="admissions.application.create",
+                    department_id=current_dept_id,
+                    resource_type="program",
+                    resource_id=str(payload.program_id),
+                )
+
             if cycle_row.status != "open":
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1703,40 +1728,59 @@ class AdmissionsService:
         payload: ApplicationUpdateDraftRequest,
     ) -> ApplicationDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, _, dept_id = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
-            )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.create",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            # Maintain hierarchical lock order: lock cycle before application
-            cycle_id = (
+            pre_row = (
                 await db.execute(
-                    select(Application.cycle_id).where(
+                    select(Application.cycle_id, Program.department_id)
+                    .join(
+                        Program,
+                        (Program.tenant_id == Application.tenant_id)
+                        & (Program.id == Application.program_id),
+                    )
+                    .where(
                         Application.tenant_id == tenant_ctx.tenant_id,
                         Application.id == application_id,
                     )
                 )
-            ).scalar_one_or_none()
-            if cycle_id is not None:
-                await db.execute(
-                    select(AdmissionCycle)
-                    .where(
-                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
-                        AdmissionCycle.id == cycle_id,
-                    )
-                    .with_for_update()
+            ).one_or_none()
+            if pre_row is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="APPLICATION_NOT_FOUND",
+                    title="Application Not Found",
+                    detail="Application not found in this university.",
                 )
-            app_obj, cycle, _ = await self._lock_application_with_dept(
+            pre_cycle_id, pre_dept_id = pre_row
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.create",
+                department_id=pre_dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
+            )
+
+            # Maintain hierarchical lock order within the same transaction: lock cycle
+            # before locking application.
+            await db.execute(
+                select(AdmissionCycle)
+                .where(
+                    AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
+                    AdmissionCycle.id == pre_cycle_id,
+                )
+                .with_for_update()
+            )
+            app_obj, cycle, dept_id = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
+            if dept_id != pre_dept_id:
+                await self._assert_department_scope(
+                    identity=identity,
+                    tenant_ctx=tenant_ctx,
+                    permission="admissions.application.create",
+                    department_id=dept_id,
+                    resource_type="application",
+                    resource_id=str(application_id),
+                )
             if app_obj.status != "draft":
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1797,39 +1841,59 @@ class AdmissionsService:
         application_id: UUID,
     ) -> ApplicationDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, _, dept_id = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
-            )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.create",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            cycle_id = (
+            pre_row = (
                 await db.execute(
-                    select(Application.cycle_id).where(
+                    select(Application.cycle_id, Program.department_id)
+                    .join(
+                        Program,
+                        (Program.tenant_id == Application.tenant_id)
+                        & (Program.id == Application.program_id),
+                    )
+                    .where(
                         Application.tenant_id == tenant_ctx.tenant_id,
                         Application.id == application_id,
                     )
                 )
-            ).scalar_one_or_none()
-            if cycle_id is not None:
-                await db.execute(
-                    select(AdmissionCycle)
-                    .where(
-                        AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
-                        AdmissionCycle.id == cycle_id,
-                    )
-                    .with_for_update()
+            ).one_or_none()
+            if pre_row is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="APPLICATION_NOT_FOUND",
+                    title="Application Not Found",
+                    detail="Application not found in this university.",
                 )
-            app_obj, cycle, _ = await self._lock_application_with_dept(
+            pre_cycle_id, pre_dept_id = pre_row
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.create",
+                department_id=pre_dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
+            )
+
+            # Maintain hierarchical lock order within the same transaction: lock cycle
+            # before locking application.
+            await db.execute(
+                select(AdmissionCycle)
+                .where(
+                    AdmissionCycle.tenant_id == tenant_ctx.tenant_id,
+                    AdmissionCycle.id == pre_cycle_id,
+                )
+                .with_for_update()
+            )
+            app_obj, cycle, dept_id = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
+            if dept_id != pre_dept_id:
+                await self._assert_department_scope(
+                    identity=identity,
+                    tenant_ctx=tenant_ctx,
+                    permission="admissions.application.create",
+                    department_id=dept_id,
+                    resource_type="application",
+                    resource_id=str(application_id),
+                )
             if "submitted" not in _ALLOWED_APPLICATION_TRANSITIONS[app_obj.status]:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -1907,21 +1971,16 @@ class AdmissionsService:
         payload: ApplicationReviewRequest,
     ) -> ApplicationDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, _, dept_id = await self._lock_application_with_dept(
+            app_obj, _, dept_id = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.review",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            app_obj, _, _ = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.review",
+                department_id=dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
             )
             if "under_review" not in _ALLOWED_APPLICATION_TRANSITIONS[app_obj.status]:
                 raise CampusOSError(
@@ -1975,11 +2034,11 @@ class AdmissionsService:
         payload: ApplicationDecisionRequest,
         session: AsyncSession | None = None,
     ) -> ApplicationDetailItem:
-        if session is None:
-            async with self._db.tenant_session(tenant_ctx) as pre_db:
-                _, _, dept_id = await self._lock_application_with_dept(
-                    pre_db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
-                )
+        cm = nullcontext(session) if session is not None else self._db.tenant_session(tenant_ctx)
+        async with cm as db:
+            app_obj, _, dept_id = await self._lock_application_with_dept(
+                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
+            )
             await self._assert_department_scope(
                 identity=identity,
                 tenant_ctx=tenant_ctx,
@@ -1988,21 +2047,6 @@ class AdmissionsService:
                 resource_type="application",
                 resource_id=str(application_id),
             )
-
-        cm = nullcontext(session) if session is not None else self._db.tenant_session(tenant_ctx)
-        async with cm as db:
-            app_obj, _, dept_id = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
-            )
-            if session is not None:
-                await self._assert_department_scope(
-                    identity=identity,
-                    tenant_ctx=tenant_ctx,
-                    permission="admissions.application.decide",
-                    department_id=dept_id,
-                    resource_type="application",
-                    resource_id=str(application_id),
-                )
             if payload.decision not in _ALLOWED_APPLICATION_TRANSITIONS[app_obj.status]:
                 raise CampusOSError(
                     status_code=status.HTTP_409_CONFLICT,
@@ -2077,21 +2121,16 @@ class AdmissionsService:
         payload: ApplicationWithdrawRequest,
     ) -> ApplicationDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, _, dept_id = await self._lock_application_with_dept(
+            app_obj, _, dept_id = await self._lock_application_with_dept(
                 db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="admissions.application.create",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(application_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            app_obj, _, _ = await self._lock_application_with_dept(
-                db, tenant_id=tenant_ctx.tenant_id, application_id=application_id
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="admissions.application.create",
+                department_id=dept_id,
+                resource_type="application",
+                resource_id=str(application_id),
             )
             converted_student = (
                 await db.execute(

@@ -4131,3 +4131,521 @@ async def test_exam_0018_decimal_snapshot_parser_and_migration() -> None:
     finally:
         await app_db.dispose()
         await mig_db.dispose()
+
+async def test_examination_transition_cannot_bypass_marks_approval_or_publication() -> None:
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=2,
+            DB_MAX_OVERFLOW=0,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=6,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=6,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+
+        async with mig_db.unscoped_session() as s_trunc:
+            await s_trunc.execute(
+                text(
+                    "TRUNCATE TABLE examination_audit_events, examination_results, "
+                    "examination_marks, examination_seating, examination_candidates, "
+                    "examination_sessions, examination_assessment_components, examinations, "
+                    "examination_cycles, course_registrations, course_sections, "
+                    "course_offerings, courses, program_curricula, programs, "
+                    "academic_terms, academic_years, student_academic_associations, students, "
+                    "student_number_counters, application_status_history, applications, "
+                    "applicants, admission_cycle_programs, admission_cycles, "
+                    "authz_audit_events, membership_role_assignments, membership_invitations, "
+                    "institutional_memberships, departments, platform_role_assignments, "
+                    "auth_audit_events, user_sessions, user_credentials, users, "
+                    "tenant_settings, tenant_profiles, tenants CASCADE;"
+                )
+            )
+            roles = {
+                str(k): v
+                for k, v in (await s_trunc.execute(text("SELECT key, id FROM roles"))).all()
+            }
+            tenant_a = uuid.uuid4()
+            dept_cs = uuid.uuid4()
+            ctrl_id, hod_id, fac_id, stu_user_id = (
+                uuid.uuid4(),
+                uuid.uuid4(),
+                uuid.uuid4(),
+                uuid.uuid4(),
+            )
+            ctrl_mem, hod_mem, fac_mem, stu_mem = (
+                uuid.uuid4(),
+                uuid.uuid4(),
+                uuid.uuid4(),
+                uuid.uuid4(),
+            )
+            await s_trunc.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) "
+                    "VALUES (:ta, 'Exam Guard Univ', 'exam-guard', 'IN', 'active')"
+                ),
+                {"ta": tenant_a},
+            )
+            for uid, em, fn in (
+                (ctrl_id, "ctrl.guard@exam.edu", "Controller Guard"),
+                (hod_id, "hod.guard@exam.edu", "HOD Guard"),
+                (fac_id, "fac.guard@exam.edu", "Faculty Guard"),
+                (stu_user_id, "stu.guard@exam.edu", "Student Guard"),
+            ):
+                await s_trunc.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, :em, :fn, 'active', true)"
+                    ),
+                    {"uid": uid, "em": em, "fn": fn},
+                )
+
+        year_a, term_a, prog_cs = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        course_id, off_id, sec_id, sec2_id = (
+            uuid.uuid4(),
+            uuid.uuid4(),
+            uuid.uuid4(),
+            uuid.uuid4(),
+        )
+        stu_id = uuid.uuid4()
+        now = datetime.now(UTC)
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="exam-guard", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) "
+                    "VALUES (:dcs, :ta, 'CS', 'Computer Science', 'active')"
+                ),
+                {"dcs": dept_cs, "ta": tenant_a},
+            )
+            for mid, uid, rk, stype, scid in (
+                (ctrl_mem, ctrl_id, "exam_controller", "INSTITUTION", None),
+                (hod_mem, hod_id, "department_head", "DEPARTMENT", dept_cs),
+                (fac_mem, fac_id, "faculty", "DEPARTMENT", dept_cs),
+                (stu_mem, stu_user_id, "student", "SELF", stu_user_id),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": tenant_a, "uid": uid, "now": now},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:rid, :ta, :mid, :role_id, :stype, :scid)"
+                    ),
+                    {
+                        "rid": uuid.uuid4(),
+                        "ta": tenant_a,
+                        "mid": mid,
+                        "role_id": roles[rk],
+                        "stype": stype,
+                        "scid": scid,
+                    },
+                )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) "
+                    "VALUES (:yid, :ta, 'AY 2027', 'AY27', '2027-01-01', '2027-12-31', 'active')"
+                ),
+                {"yid": year_a, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES "
+                    "(:tid, :ta, :yid, 'Fall 2027', 'F27', '2027-08-01', '2027-12-31', 'active')"
+                ),
+                {"tid": term_a, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) "
+                    "VALUES (:pid, :ta, :dcs, 'B.Tech CS', 'BTCS', 'undergraduate', 8, 'active')"
+                ),
+                {"pid": prog_cs, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO courses "
+                    "(id, tenant_id, department_id, code, title, credits, course_type, status) "
+                    "VALUES "
+                    "(:cid, :ta, :dcs, 'CS460', 'Distributed Systems', 4.0, 'core', 'active')"
+                ),
+                {"cid": course_id, "ta": tenant_a, "dcs": dept_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_offerings "
+                    "(id, tenant_id, course_id, department_id, academic_year_id, "
+                    "academic_term_id, program_id, status) "
+                    "VALUES (:oid, :ta, :cid, :dcs, :yid, :tid, :pid, 'open')"
+                ),
+                {
+                    "oid": off_id,
+                    "ta": tenant_a,
+                    "cid": course_id,
+                    "dcs": dept_cs,
+                    "yid": year_a,
+                    "tid": term_a,
+                    "pid": prog_cs,
+                },
+            )
+            for sid, scode in ((sec_id, "SEC-G1"), (sec2_id, "SEC-G2")):
+                await s.execute(
+                    text(
+                        "INSERT INTO course_sections "
+                        "(id, tenant_id, offering_id, section_code, section_name, max_capacity, "
+                        "current_enrollment, status) "
+                        "VALUES (:sid, :ta, :oid, :sc, :sn, 30, 1, 'open')"
+                    ),
+                    {"sid": sid, "ta": tenant_a, "oid": off_id, "sc": scode, "sn": scode},
+                )
+            adm_cyc_id, adm_ap_id, adm_app_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, form_schema, "
+                    "application_seq) VALUES "
+                    "(:cy, :ta, :yid, 'Adm Guard', 'ADMG', '2027-01-01', '2027-07-31', "
+                    "'2027-01-01', '2027-07-31', 'closed', '{\"fields\": []}'::jsonb, 1)"
+                ),
+                {"cy": adm_cyc_id, "ta": tenant_a, "yid": year_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity) "
+                    "VALUES (:id, :ta, :cy, :pid, 100)"
+                ),
+                {"id": uuid.uuid4(), "ta": tenant_a, "cy": adm_cyc_id, "pid": prog_cs},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applicants "
+                    "(id, tenant_id, full_name, normalized_email, status) "
+                    "VALUES (:ap, :ta, 'Student Guard', 'stu.guard@exam.edu', 'active')"
+                ),
+                {"ap": adm_ap_id, "ta": tenant_a},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO applications "
+                    "(id, tenant_id, cycle_id, applicant_id, program_id, application_number, "
+                    "status, submitted_data) VALUES "
+                    "(:aid, :ta, :cy, :ap, :pid, 'ADM-G-1', 'approved', '{}'::jsonb)"
+                ),
+                {
+                    "aid": adm_app_id,
+                    "ta": tenant_a,
+                    "cy": adm_cyc_id,
+                    "ap": adm_ap_id,
+                    "pid": prog_cs,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO students "
+                    "(id, tenant_id, student_number, admission_application_id, applicant_id, "
+                    "user_id, status, enrolled_at) VALUES "
+                    "(:sid, :ta, 'STU-2027-000099', :aid, :ap, :uid, 'enrolled', :now)"
+                ),
+                {
+                    "sid": stu_id,
+                    "ta": tenant_a,
+                    "aid": adm_app_id,
+                    "ap": adm_ap_id,
+                    "uid": stu_user_id,
+                    "now": now,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO course_registrations "
+                    "(id, tenant_id, student_id, offering_id, section_id, status, registered_at) "
+                    "VALUES (:rg, :ta, :sid, :oid, :sec, 'registered', :now)"
+                ),
+                {
+                    "rg": uuid.uuid4(),
+                    "ta": tenant_a,
+                    "sid": stu_id,
+                    "oid": off_id,
+                    "sec": sec_id,
+                    "now": now,
+                },
+            )
+
+        for uid, s_tok, c_tok, mem_id in (
+            (ctrl_id, "tg-ctrl", "cg-ctrl", ctrl_mem),
+            (hod_id, "tg-hod", "cg-hod", hod_mem),
+            (fac_id, "tg-fac", "cg-fac", fac_mem),
+            (stu_user_id, "tg-stu", "cg-stu", stu_mem),
+        ):
+            await _bootstrap_session(
+                mig_db,
+                user_id=uid,
+                tenant_id=tenant_a,
+                membership_id=mem_id,
+                session_token=s_tok,
+                csrf_token=c_tok,
+            )
+
+        async with (
+            app.router.lifespan_context(app),
+            _auth_client(app, session_token="tg-ctrl", csrf_token="cg-ctrl") as c_ctrl,
+            _auth_client(app, session_token="tg-hod", csrf_token="cg-hod") as c_hod,
+            _auth_client(app, session_token="tg-fac", csrf_token="cg-fac") as c_fac,
+            _auth_client(app, session_token="tg-stu", csrf_token="cg-stu") as c_stu,
+        ):
+            cyc_resp = await c_ctrl.post(
+                "/api/v1/examinations/cycles",
+                json={
+                    "academic_year_id": str(year_a),
+                    "academic_term_id": str(term_a),
+                    "name": "Guard Cycle 27",
+                    "code": "GRD-27",
+                    "exam_type": "end_term",
+                    "start_date": "2027-12-01",
+                    "end_date": "2027-12-20",
+                    "allow_self_approval": False,
+                },
+            )
+            assert cyc_resp.status_code == 201, cyc_resp.text
+            cyc_id = cyc_resp.json()["id"]
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/cycles/{cyc_id}/transition",
+                    json={"target_status": "open"},
+                )
+            ).status_code == 200
+
+            ex_resp = await c_ctrl.post(
+                "/api/v1/examinations",
+                json={
+                    "cycle_id": cyc_id,
+                    "course_section_id": str(sec_id),
+                    "code": "CS460-END",
+                    "title": "Distributed Systems Final",
+                    "category": "written",
+                    "max_marks": 100,
+                    "passing_marks": 40,
+                    "duration_minutes": 180,
+                    "primary_examiner_user_id": str(fac_id),
+                    "components": [
+                        {
+                            "code": "TH",
+                            "name": "Theory",
+                            "component_type": "theory",
+                            "max_marks": 100,
+                            "passing_marks": 40,
+                            "display_order": 1,
+                        }
+                    ],
+                },
+            )
+            assert ex_resp.status_code == 201, ex_resp.text
+            ex_id = ex_resp.json()["id"]
+            comp_id = ex_resp.json()["components"][0]["id"]
+
+            # Valid operational transitions: draft -> scheduled -> active -> marks_entry
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "scheduled"},
+                )
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "active"},
+                )
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "marks_entry"},
+                )
+            ).status_code == 200
+
+            # Generic transition cannot bypass marks verification
+            bypass_ver = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/transition",
+                json={"target_status": "verified"},
+            )
+            assert bypass_ver.status_code == 409
+            assert bypass_ver.json()["code"] == "EXAM_VERIFICATION_WORKFLOW_REQUIRED"
+            ex_check = await c_ctrl.get(f"/api/v1/examinations/{ex_id}")
+            assert ex_check.json()["status"] == "marks_entry"
+
+            # Evaluate candidates -> enter marks -> verify marks cleanly
+            cand_id = (
+                await c_ctrl.post(
+                    f"/api/v1/examinations/{ex_id}/candidates/evaluate",
+                    json={"default_eligible_if_registered": True},
+                )
+            ).json()["items"][0]["id"]
+            assert (
+                await c_fac.put(
+                    f"/api/v1/examinations/{ex_id}/marks",
+                    json={
+                        "submit_for_verification": True,
+                        "entries": [
+                            {
+                                "candidate_id": cand_id,
+                                "component_id": comp_id,
+                                "attendance_status": "present",
+                                "marks_obtained": "78.00",
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/marks/verify", json={})
+            ).status_code == 200
+            ver_check = await c_ctrl.get(f"/api/v1/examinations/{ex_id}")
+            assert ver_check.json()["status"] == "verified"
+
+            # Unauthorized faculty denied 403; controller/HOD blocked 409 bypassing /results/approve
+            assert (
+                await c_fac.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "approved"},
+                )
+            ).status_code == 403
+            bypass_app = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/transition",
+                json={"target_status": "approved"},
+            )
+            assert bypass_app.status_code == 409
+            assert bypass_app.json()["code"] == "EXAM_APPROVAL_WORKFLOW_REQUIRED"
+
+            # Calculate & approve via authoritative workflow (HOD approves marks entered by faculty)
+            assert (
+                await c_ctrl.post(f"/api/v1/examinations/{ex_id}/results/calculate", json={})
+            ).status_code == 200
+            # Even after results are calculated, generic /transition to 'approved' is forbidden
+            assert (
+                await c_hod.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "approved"},
+                )
+            ).status_code == 409
+
+            app_resp = await c_hod.post(
+                f"/api/v1/examinations/{ex_id}/results/approve",
+                json={"notes": "Approved by CS HOD"},
+            )
+            assert app_resp.status_code == 200, app_resp.text
+            app_check = await c_ctrl.get(f"/api/v1/examinations/{ex_id}")
+            assert app_check.json()["status"] == "approved"
+
+            # Generic transition cannot bypass /results/publish
+            assert (
+                await c_hod.post(
+                    f"/api/v1/examinations/{ex_id}/transition",
+                    json={"target_status": "published"},
+                )
+            ).status_code == 403
+            bypass_pub = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/transition",
+                json={"target_status": "published"},
+            )
+            assert bypass_pub.status_code == 409
+            assert bypass_pub.json()["code"] == "EXAM_PUBLICATION_WORKFLOW_REQUIRED"
+            assert (await c_stu.get("/api/v1/examinations/my/results")).json()["total"] == 0
+
+            # Authoritative publish succeeds -> student sees result -> valid archive succeeds
+            pub_resp = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/results/publish",
+                json={"notes": "Official result publication"},
+            )
+            assert pub_resp.status_code == 200, pub_resp.text
+            pub_check = await c_ctrl.get(f"/api/v1/examinations/{ex_id}")
+            assert pub_check.json()["status"] == "published"
+            assert (await c_stu.get("/api/v1/examinations/my/results")).json()["total"] == 1
+
+            arch_resp = await c_ctrl.post(
+                f"/api/v1/examinations/{ex_id}/transition",
+                json={"target_status": "archived"},
+            )
+            assert arch_resp.status_code == 200
+            assert arch_resp.json()["status"] == "archived"
+
+            # Concurrent operational transitions serialize cleanly: 1 wins (200), 1 conflicts (409)
+            ex2_resp = await c_ctrl.post(
+                "/api/v1/examinations",
+                json={
+                    "cycle_id": cyc_id,
+                    "course_section_id": str(sec2_id),
+                    "code": "CS460-LAB",
+                    "title": "Distributed Systems Lab",
+                    "category": "practical",
+                    "max_marks": 50,
+                    "passing_marks": 20,
+                    "duration_minutes": 120,
+                    "components": [
+                        {
+                            "code": "PR",
+                            "name": "Practical",
+                            "component_type": "practical",
+                            "max_marks": 50,
+                            "passing_marks": 20,
+                            "display_order": 1,
+                        }
+                    ],
+                },
+            )
+            assert ex2_resp.status_code == 201
+            ex2_id = ex2_resp.json()["id"]
+            r1, r2 = await asyncio.gather(
+                c_ctrl.post(
+                    f"/api/v1/examinations/{ex2_id}/transition",
+                    json={"target_status": "scheduled"},
+                ),
+                c_ctrl.post(
+                    f"/api/v1/examinations/{ex2_id}/transition",
+                    json={"target_status": "archived"},
+                ),
+            )
+            assert sorted((r1.status_code, r2.status_code)) == [200, 409]
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()

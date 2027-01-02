@@ -166,3 +166,125 @@ def test_student_status_transition_matrix() -> None:
     assert "enrolled" in _ALLOWED_STUDENT_TRANSITIONS["on_leave"]
     assert "enrolled" not in _ALLOWED_STUDENT_TRANSITIONS["graduated"]
     assert "enrolled" not in _ALLOWED_STUDENT_TRANSITIONS["withdrawn"]
+
+
+@pytest.mark.asyncio
+async def test_sis_operations_use_single_tenant_transaction() -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.core.errors import CampusOSError
+    from app.core.tenancy import TenantContext
+    from app.modules.sis.service import SisService
+
+    class _FakeScalarResult:
+        def __init__(self, *, scalar=None, row=None) -> None:
+            self._scalar = scalar
+            self._row = row
+
+        def scalar_one_or_none(self):
+            return self._scalar
+
+        def one_or_none(self):
+            return self._row
+
+    class _CountingDbManager:
+        def __init__(self, results: list[_FakeScalarResult]) -> None:
+            self.tenant_tx_count = 0
+            self.unscoped_tx_count = 0
+            self._results = list(results)
+
+        @asynccontextmanager
+        async def tenant_session(self, _tenant_ctx):
+            self.tenant_tx_count += 1
+            mgr = self
+
+            class _FakeSession:
+                async def execute(self, *_args, **_kwargs):
+                    return mgr._results.pop(0) if mgr._results else _FakeScalarResult()
+
+                def add(self, _obj) -> None:
+                    return None
+
+                async def flush(self) -> None:
+                    return None
+
+            yield _FakeSession()
+
+        @asynccontextmanager
+        async def unscoped_session(self):
+            self.unscoped_tx_count += 1
+
+            class _AuditSession:
+                async def execute(self, *_args, **_kwargs):
+                    return _FakeScalarResult()
+
+                def add(self, _obj) -> None:
+                    return None
+
+            yield _AuditSession()
+
+    tenant_id = uuid4()
+    dept_cs = uuid4()
+    dept_me = uuid4()
+    student_id = uuid4()
+    app_id = uuid4()
+    tenant_ctx = TenantContext(tenant_id=tenant_id, tenant_slug="alpha", source="test")
+    me_hod = _identity(
+        RoleKey.DEPARTMENT_HEAD,
+        scope=PermissionScope.DEPARTMENT,
+        scope_id=dept_me,
+        tenant_id=tenant_id,
+    )
+
+    # convert_approved_application uses a single tenant_session
+    mgr_conv = _CountingDbManager(
+        [
+            _FakeScalarResult(
+                row=(
+                    SimpleNamespace(id=app_id, status="approved"),
+                    SimpleNamespace(id=uuid4()),
+                    SimpleNamespace(id=uuid4()),
+                    SimpleNamespace(id=uuid4(), department_id=dept_cs),
+                )
+            )
+        ]
+    )
+    with pytest.raises(CampusOSError) as exc_info:
+        await SisService(mgr_conv).convert_approved_application(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            payload=StudentConvertRequest(application_id=app_id),
+        )
+    assert exc_info.value.status_code == 403
+    assert mgr_conv.tenant_tx_count == 1
+    assert mgr_conv.unscoped_tx_count == 1
+
+    # update_student uses a single tenant_session
+    mgr_upd = _CountingDbManager([_FakeScalarResult(row=(SimpleNamespace(id=student_id), dept_cs))])
+    with pytest.raises(CampusOSError) as exc_info:
+        await SisService(mgr_upd).update_student(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            student_id=student_id,
+            payload=StudentUpdateRequest(preferred_name="Blocked"),
+        )
+    assert exc_info.value.status_code == 403
+    assert mgr_upd.tenant_tx_count == 1
+
+    # update_student_academic_association uses a single tenant_session
+    mgr_assoc = _CountingDbManager(
+        [
+            _FakeScalarResult(scalar=student_id),
+            _FakeScalarResult(scalar=SimpleNamespace(student_id=student_id, department_id=dept_cs)),
+        ]
+    )
+    with pytest.raises(CampusOSError) as exc_info:
+        await SisService(mgr_assoc).update_student_academic_association(  # type: ignore[arg-type]
+            identity=me_hod,
+            tenant_ctx=tenant_ctx,
+            student_id=student_id,
+            payload=StudentAcademicUpdateRequest(notes="Blocked"),
+        )
+    assert exc_info.value.status_code == 403
+    assert mgr_assoc.tenant_tx_count == 1

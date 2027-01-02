@@ -745,3 +745,395 @@ async def test_sis_migration_round_trip() -> None:
         _run_alembic(migration_url, "upgrade", "head")
         await app_db.dispose()
         await mig_db.dispose()
+
+
+async def test_sis_single_tx_locking_concurrency_and_isolation() -> None:
+    runtime_url, migration_url = _require_live_postgres_settings()
+
+    mig_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=migration_url,
+            TEST_MIGRATION_DATABASE_URL=None,
+            DB_POOL_SIZE=2,
+            DB_MAX_OVERFLOW=0,
+        )
+    )
+    app_db = DatabaseManager(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            DB_POOL_SIZE=6,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+    app = create_app(
+        Settings(
+            APP_ENV="test",
+            TEST_DATABASE_URL=runtime_url,
+            TEST_MIGRATION_DATABASE_URL=migration_url,
+            SESSION_SECRET=TEST_SECRET,
+            DB_POOL_SIZE=6,
+            DB_MAX_OVERFLOW=4,
+            DB_STATEMENT_CACHE_SIZE=0,
+        )
+    )
+
+    try:
+        await verify_disposable_connection_pair(mig_db, app_db)
+        _run_alembic(migration_url, "upgrade", "head")
+
+        async with mig_db.unscoped_session() as s:
+            await s.execute(
+                text(
+                    "TRUNCATE TABLE student_academic_associations, students, "
+                    "student_number_counters, application_status_history, applications, "
+                    "applicants, admission_cycle_programs, admission_cycles, "
+                    "program_curricula, courses, programs, academic_terms, academic_years, "
+                    "authz_audit_events, membership_role_assignments, membership_invitations, "
+                    "institutional_memberships, departments, platform_role_assignments, "
+                    "auth_audit_events, user_sessions, user_credentials, users, "
+                    "tenant_settings, tenant_profiles, tenants CASCADE;"
+                )
+            )
+            ta = uuid.uuid4()
+            tb = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                    "(:ta, 'SIS Lock Alpha', 'sis-lock-a', 'IN', 'active'), "
+                    "(:tb, 'SIS Lock Beta', 'sis-lock-b', 'IN', 'active')"
+                ),
+                {"ta": ta, "tb": tb},
+            )
+            reg_a_id, hod_me_id, reg_b_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+            for uid, em, fn in (
+                (reg_a_id, "reg.lock@sis.edu", "Registrar Lock"),
+                (hod_me_id, "hod.me.lock@sis.edu", "HOD ME Lock"),
+                (reg_b_id, "reg.b.lock@sis.edu", "Beta Reg Lock"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, :em, :fn, 'active', true)"
+                    ),
+                    {"uid": uid, "em": em, "fn": fn},
+                )
+            roles = {
+                str(k): v for k, v in (await s.execute(text("SELECT key, id FROM roles"))).all()
+            }
+
+        dept_cs = uuid.uuid4()
+        dept_me = uuid.uuid4()
+        prog_cs = uuid.uuid4()
+        ay_id = uuid.uuid4()
+        term_id = uuid.uuid4()
+        cycle_id = uuid.uuid4()
+        ap1_id, ap2_id = uuid.uuid4(), uuid.uuid4()
+        app1_id, app2_id = uuid.uuid4(), uuid.uuid4()
+        mid_reg_a, mid_hod_me, mid_reg_b = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        now = datetime.now(UTC)
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=ta, tenant_slug="sis-lock-a", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                    "(:dcs, :ta, 'CS', 'Computer Science', 'active'), "
+                    "(:dme, :ta, 'ME', 'Mechanical Engineering', 'active')"
+                ),
+                {"dcs": dept_cs, "dme": dept_me, "ta": ta},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_years "
+                    "(id, tenant_id, name, code, start_date, end_date, status) VALUES "
+                    "(:ay, :ta, 'AY 2027', 'AY27', '2027-07-01', '2028-06-30', 'active')"
+                ),
+                {"ay": ay_id, "ta": ta},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO academic_terms "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, status) "
+                    "VALUES (:tm, :ta, :ay, 'Sem 1', 'S1', '2027-07-15', '2027-12-15', 'active')"
+                ),
+                {"tm": term_id, "ta": ta, "ay": ay_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO programs "
+                    "(id, tenant_id, department_id, name, code, degree_type, "
+                    "duration_semesters, status) VALUES "
+                    "(:pcs, :ta, :dcs, 'B.Tech CSE', 'BTCSE', 'undergraduate', 8, 'active')"
+                ),
+                {"pcs": prog_cs, "ta": ta, "dcs": dept_cs},
+            )
+            for mid, uid, rk, stype, sid in (
+                (mid_reg_a, reg_a_id, "registrar", "INSTITUTION", None),
+                (mid_hod_me, hod_me_id, "department_head", "DEPARTMENT", dept_me),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": ta, "uid": uid, "now": now},
+                )
+                await s.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:aid, :ta, :mid, :rid, :st, :sid)"
+                    ),
+                    {
+                        "aid": uuid.uuid4(),
+                        "ta": ta,
+                        "mid": mid,
+                        "rid": roles[rk],
+                        "st": stype,
+                        "sid": sid,
+                    },
+                )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycles "
+                    "(id, tenant_id, academic_year_id, name, code, start_date, end_date, "
+                    "application_open_date, application_close_date, status, application_seq) "
+                    "VALUES (:cid, :ta, :ay, 'SIS Lock', 'SL27', '2027-01-01', '2027-06-30', "
+                    "'2027-01-10', '2027-03-30', 'open', 2)"
+                ),
+                {"cid": cycle_id, "ta": ta, "ay": ay_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO admission_cycle_programs "
+                    "(id, tenant_id, cycle_id, program_id, intake_capacity, is_active) "
+                    "VALUES (:id1, :ta, :cid, :pcs, 60, true)"
+                ),
+                {"id1": uuid.uuid4(), "ta": ta, "cid": cycle_id, "pcs": prog_cs},
+            )
+            for aid, fn, em in (
+                (ap1_id, "Lock Student 1", "l1@sis.edu"),
+                (ap2_id, "Lock Student 2", "l2@sis.edu"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO applicants "
+                        "(id, tenant_id, full_name, normalized_email, status) "
+                        "VALUES (:aid, :ta, :fn, :em, 'active')"
+                    ),
+                    {"aid": aid, "ta": ta, "fn": fn, "em": em},
+                )
+            for app_id, ap_id, num in (
+                (app1_id, ap1_id, "ADM-SL27-000001"),
+                (app2_id, ap2_id, "ADM-SL27-000002"),
+            ):
+                await s.execute(
+                    text(
+                        "INSERT INTO applications "
+                        "(id, tenant_id, cycle_id, applicant_id, program_id, "
+                        "application_number, submitted_data, status) "
+                        "VALUES (:aid, :ta, :cy, :ap, :pcs, :num, '{}'::jsonb, 'approved')"
+                    ),
+                    {
+                        "aid": app_id,
+                        "ta": ta,
+                        "cy": cycle_id,
+                        "ap": ap_id,
+                        "pcs": prog_cs,
+                        "num": num,
+                    },
+                )
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tb, tenant_slug="sis-lock-b", source="test")
+        ) as s:
+            await s.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:mid, :tb, :uid, 'active', :now, :now)"
+                ),
+                {"mid": mid_reg_b, "tb": tb, "uid": reg_b_id, "now": now},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                    "VALUES (:aid, :tb, :mid, :rid, 'INSTITUTION', NULL)"
+                ),
+                {"aid": uuid.uuid4(), "tb": tb, "mid": mid_reg_b, "rid": roles["registrar"]},
+            )
+
+        await _bootstrap_session(
+            mig_db,
+            user_id=reg_a_id,
+            tenant_id=ta,
+            membership_id=mid_reg_a,
+            session_token="s-lock-reg",
+            csrf_token="c-lock-reg",
+        )
+        await _bootstrap_session(
+            mig_db,
+            user_id=hod_me_id,
+            tenant_id=ta,
+            membership_id=mid_hod_me,
+            session_token="s-lock-me",
+            csrf_token="c-lock-me",
+        )
+        await _bootstrap_session(
+            mig_db,
+            user_id=reg_b_id,
+            tenant_id=tb,
+            membership_id=mid_reg_b,
+            session_token="s-lock-beta",
+            csrf_token="c-lock-beta",
+        )
+
+        async with (
+            app.router.lifespan_context(app),
+            _auth_client(app, session_token="s-lock-reg", csrf_token="c-lock-reg") as reg_client,
+            _auth_client(
+                app, session_token="s-lock-me", csrf_token="c-lock-me"
+            ) as hod_me_client,
+            _auth_client(
+                app, session_token="s-lock-beta", csrf_token="c-lock-beta"
+            ) as beta_client,
+        ):
+        # 1. Held Application FOR UPDATE serializes conversion & prevents wasted sequence
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=ta, tenant_slug="sis-lock-a", source="test")
+            ) as lock_tx:
+                await lock_tx.execute(
+                    text(
+                        "SELECT id FROM applications "
+                        "WHERE tenant_id = :ta AND id = :aid FOR UPDATE"
+                    ),
+                    {"ta": ta, "aid": app1_id},
+                )
+                stu1_id = uuid.uuid4()
+                await lock_tx.execute(
+                    text(
+                        "INSERT INTO student_number_counters (tenant_id, cohort_key, last_seq) "
+                        "VALUES (:ta, '2027', 1) "
+                        "ON CONFLICT (tenant_id, cohort_key) DO UPDATE SET last_seq = "
+                        "student_number_counters.last_seq + 1"
+                    ),
+                    {"ta": ta},
+                )
+                await lock_tx.execute(
+                    text(
+                        "INSERT INTO students "
+                        "(id, tenant_id, student_number, admission_application_id, "
+                        "applicant_id, status, enrolled_at) "
+                        "VALUES (:sid, :ta, 'STU-2027-000001', :app_id, :ap_id, 'enrolled', :now)"
+                    ),
+                    {"sid": stu1_id, "ta": ta, "app_id": app1_id, "ap_id": ap1_id, "now": now},
+                )
+                await lock_tx.execute(
+                    text(
+                        "INSERT INTO student_academic_associations "
+                        "(id, tenant_id, student_id, department_id, program_id, academic_year_id, "
+                        "academic_term_id, cohort_label, academic_status, "
+                        "is_primary, effective_from) "
+                        "VALUES (:id, :ta, :sid, :dcs, :pcs, :ay, :tm, 'AY27', 'active', true, :dt)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": ta,
+                        "sid": stu1_id,
+                        "dcs": dept_cs,
+                        "pcs": prog_cs,
+                        "ay": ay_id,
+                        "tm": term_id,
+                        "dt": now.date(),
+                    },
+                )
+                conv_wait = asyncio.create_task(
+                    reg_client.post(
+                        "/api/v1/sis/students/convert",
+                        json={"application_id": str(app1_id)},
+                    )
+                )
+                await asyncio.sleep(0.15)
+            conv_wait_res = await conv_wait
+            assert conv_wait_res.status_code == 409
+            assert conv_wait_res.json()["code"] == "APPLICATION_ALREADY_CONVERTED"
+
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=ta, tenant_slug="sis-lock-a", source="test")
+            ) as seq_chk:
+                assert (
+                    await seq_chk.execute(
+                        text(
+                            "SELECT last_seq FROM student_number_counters WHERE cohort_key = '2027'"
+                        )
+                    )
+                ).scalar_one() == 1
+
+            # 2. Convert app2 and run concurrent student + academic association updates
+            conv2 = await reg_client.post(
+                "/api/v1/sis/students/convert",
+                json={"application_id": str(app2_id)},
+            )
+            assert conv2.status_code == 201, conv2.text
+            stu2_id = conv2.json()["id"]
+
+            upd_stu_res, upd_assoc_res = await asyncio.gather(
+                reg_client.patch(
+                    f"/api/v1/sis/students/{stu2_id}",
+                    json={"preferred_name": "Concurrent Preferred"},
+                ),
+                reg_client.patch(
+                    f"/api/v1/sis/students/{stu2_id}/academic",
+                    json={"notes": "Concurrent Assoc Note"},
+                ),
+            )
+            assert upd_stu_res.status_code == 200, upd_stu_res.text
+            assert upd_assoc_res.status_code == 200, upd_assoc_res.text
+
+            final_stu = await reg_client.get(f"/api/v1/sis/students/{stu2_id}")
+            assert final_stu.status_code == 200
+            assert final_stu.json()["preferred_name"] == "Concurrent Preferred"
+            assert final_stu.json()["academic_associations"][0]["notes"] == "Concurrent Assoc Note"
+
+            # 3. Single-TX department scope enforcement & cross-tenant isolation
+            assert (
+                await hod_me_client.get(f"/api/v1/sis/students/{stu2_id}")
+            ).status_code == 403
+            assert (
+                await hod_me_client.get(f"/api/v1/sis/students/{stu2_id}/academic")
+            ).status_code == 403
+            assert (
+                await hod_me_client.patch(
+                    f"/api/v1/sis/students/{stu2_id}",
+                    json={"preferred_name": "Denied"},
+                )
+            ).status_code == 403
+            assert (
+                await hod_me_client.patch(
+                    f"/api/v1/sis/students/{stu2_id}/academic",
+                    json={"notes": "Denied"},
+                )
+            ).status_code == 403
+            assert (
+                await hod_me_client.post(
+                    "/api/v1/sis/students/convert",
+                    json={"application_id": str(app1_id)},
+                )
+            ).status_code == 403
+
+            assert (
+                await beta_client.get(f"/api/v1/sis/students/{stu2_id}")
+            ).status_code == 404
+            assert (
+                await beta_client.get(f"/api/v1/sis/students/{stu2_id}/academic")
+            ).status_code == 404
+    finally:
+        await app_db.dispose()
+        await mig_db.dispose()

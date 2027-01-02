@@ -1292,3 +1292,303 @@ async def test_admissions_application_window_boundaries_and_sequence_integrity(
         )
         assert on_close_submit.status_code == 200
         assert on_close_submit.json()["status"] == "submitted"
+
+
+async def test_admissions_single_tx_concurrency_locking_and_isolation(
+    admissions_app_and_dbs: tuple[object, DatabaseManager, DatabaseManager],
+) -> None:
+    app, migrator_db, app_db = admissions_app_and_dbs
+
+    tenant_a = uuid.uuid4()
+    tenant_b = uuid.uuid4()
+    dept_cs = uuid.uuid4()
+    dept_me = uuid.uuid4()
+    prog_cs = uuid.uuid4()
+    today = date.today()
+
+    async with migrator_db.unscoped_session() as mig:
+        await mig.execute(
+            text(
+                "INSERT INTO tenants (id, name, slug, country_code, status) VALUES "
+                "(:ta, 'Uni Lock Alpha', 'lock-alpha', 'IN', 'active'), "
+                "(:tb, 'Uni Lock Beta', 'lock-beta', 'IN', 'active')"
+            ),
+            {"ta": tenant_a, "tb": tenant_b},
+        )
+
+    async with app_db.tenant_session(
+        TenantContext(tenant_id=tenant_a, tenant_slug="lock-alpha", source="test")
+    ) as seed_a:
+        await seed_a.execute(
+            text(
+                "INSERT INTO departments (id, tenant_id, code, name, status) VALUES "
+                "(:dcs, :ta, 'CS', 'Computer Science', 'active'), "
+                "(:dme, :ta, 'ME', 'Mechanical Engineering', 'active')"
+            ),
+            {"dcs": dept_cs, "dme": dept_me, "ta": tenant_a},
+        )
+        await seed_a.execute(
+            text(
+                "INSERT INTO programs "
+                "(id, tenant_id, department_id, name, code, degree_type, duration_semesters, "
+                "status) VALUES "
+                "(:pcs, :ta, :dcs, 'B.Tech CSE', 'BTCSE', 'undergraduate', 8, 'active')"
+            ),
+            {"pcs": prog_cs, "ta": tenant_a, "dcs": dept_cs},
+        )
+
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://testserver") as reg_client,
+        AsyncClient(transport=transport, base_url="http://testserver") as hod_cs_client,
+        AsyncClient(transport=transport, base_url="http://testserver") as hod_me_client,
+        AsyncClient(transport=transport, base_url="http://testserver") as beta_client,
+    ):
+        reg_id, reg_csrf = await _register_and_csrf(reg_client, "reg@lock.edu", "Registrar Lock")
+        hod_cs_id, hod_cs_csrf = await _register_and_csrf(
+            hod_cs_client, "hodcs@lock.edu", "HOD CS Lock"
+        )
+        hod_me_id, hod_me_csrf = await _register_and_csrf(
+            hod_me_client, "hodme@lock.edu", "HOD ME Lock"
+        )
+        beta_id, beta_csrf = await _register_and_csrf(beta_client, "reg@betalock.edu", "Beta Reg")
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="lock-alpha", source="test")
+        ) as seed_a:
+            reg_mid = await _provision_active_member(
+                seed_a,
+                tenant_id=tenant_a,
+                user_id=reg_id,
+                role_key="registrar",
+                scope_type="INSTITUTION",
+            )
+            hod_cs_mid = await _provision_active_member(
+                seed_a,
+                tenant_id=tenant_a,
+                user_id=hod_cs_id,
+                role_key="registrar",
+                scope_type="DEPARTMENT",
+                scope_id=dept_cs,
+            )
+            hod_me_mid = await _provision_active_member(
+                seed_a,
+                tenant_id=tenant_a,
+                user_id=hod_me_id,
+                role_key="registrar",
+                scope_type="DEPARTMENT",
+                scope_id=dept_me,
+            )
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_b, tenant_slug="lock-beta", source="test")
+        ) as seed_b:
+            beta_mid = await _provision_active_member(
+                seed_b,
+                tenant_id=tenant_b,
+                user_id=beta_id,
+                role_key="registrar",
+                scope_type="INSTITUTION",
+            )
+
+        reg_csrf = await _select_context(reg_client, reg_csrf, reg_mid)
+        hod_cs_csrf = await _select_context(hod_cs_client, hod_cs_csrf, hod_cs_mid)
+        hod_me_csrf = await _select_context(hod_me_client, hod_me_csrf, hod_me_mid)
+        beta_csrf = await _select_context(beta_client, beta_csrf, beta_mid)
+        assert beta_csrf
+
+        cyc_res = await reg_client.post(
+            "/api/v1/admissions/cycles",
+            headers={"X-CSRF-Token": reg_csrf},
+            json={
+                "name": "Concurrent Lock Cycle",
+                "code": "LOCK27",
+                "start_date": (today - timedelta(days=5)).isoformat(),
+                "end_date": (today + timedelta(days=60)).isoformat(),
+                "application_open_date": (today - timedelta(days=1)).isoformat(),
+                "application_close_date": (today + timedelta(days=10)).isoformat(),
+                "form_schema": {
+                    "fields": [
+                        {
+                            "key": "sop",
+                            "label": "Statement",
+                            "field_type": "text",
+                            "required": True,
+                            "min_length": 3,
+                        }
+                    ]
+                },
+                "programs": [{"program_id": str(prog_cs), "intake_capacity": 50}],
+            },
+        )
+        assert cyc_res.status_code == 201, cyc_res.text
+        cycle_id = UUID(cyc_res.json()["id"])
+
+        assert (
+            await reg_client.post(
+                f"/api/v1/admissions/cycles/{cycle_id}/status",
+                headers={"X-CSRF-Token": reg_csrf},
+                json={"status": "open"},
+            )
+        ).status_code == 200
+
+        app1_res = await reg_client.post(
+            "/api/v1/admissions/applicants",
+            headers={"X-CSRF-Token": reg_csrf},
+            json={"full_name": "Concurrency Applicant", "email": "conc1@lock.edu"},
+        )
+        assert app1_res.status_code == 201
+        applicant_id = app1_res.json()["id"]
+
+        app2_res = await reg_client.post(
+            "/api/v1/admissions/applicants",
+            headers={"X-CSRF-Token": reg_csrf},
+            json={"full_name": "Concurrency Applicant 2", "email": "conc2@lock.edu"},
+        )
+        assert app2_res.status_code == 201
+        applicant2_id = app2_res.json()["id"]
+
+        draft_res = await reg_client.post(
+            "/api/v1/admissions/applications",
+            headers={"X-CSRF-Token": reg_csrf},
+            json={
+                "cycle_id": str(cycle_id),
+                "applicant_id": applicant_id,
+                "program_id": str(prog_cs),
+                "submitted_data": {"sop": "Initial statement"},
+            },
+        )
+        assert draft_res.status_code == 201, draft_res.text
+        app_id = draft_res.json()["id"]
+
+        # 1. Wrong-dept HOD denied cleanly inside single transaction across operations
+        assert (
+            await hod_me_client.post(
+                "/api/v1/admissions/applications",
+                headers={"X-CSRF-Token": hod_me_csrf},
+                json={
+                    "cycle_id": str(cycle_id),
+                    "applicant_id": applicant2_id,
+                    "program_id": str(prog_cs),
+                    "submitted_data": {"sop": "Cross-dept"},
+                },
+            )
+        ).status_code == 403
+        assert (
+            await hod_me_client.patch(
+                f"/api/v1/admissions/applications/{app_id}",
+                headers={"X-CSRF-Token": hod_me_csrf},
+                json={"submitted_data": {"sop": "Blocked edit"}},
+            )
+        ).status_code == 403
+        assert (
+            await hod_me_client.post(
+                f"/api/v1/admissions/applications/{app_id}/submit",
+                headers={"X-CSRF-Token": hod_me_csrf},
+            )
+        ).status_code == 403
+        assert (
+            await hod_me_client.post(
+                f"/api/v1/admissions/applications/{app_id}/withdraw",
+                headers={"X-CSRF-Token": hod_me_csrf},
+                json={"reason": "Unauthorized"},
+            )
+        ).status_code == 403
+
+        # 2. Concurrent draft edit vs submit serialize safely without inconsistent state
+        edit_res, submit_res = await asyncio.gather(
+            reg_client.patch(
+                f"/api/v1/admissions/applications/{app_id}",
+                headers={"X-CSRF-Token": reg_csrf},
+                json={"submitted_data": {"sop": "Updated concurrent statement"}},
+            ),
+            reg_client.post(
+                f"/api/v1/admissions/applications/{app_id}/submit",
+                headers={"X-CSRF-Token": reg_csrf},
+            ),
+        )
+        assert submit_res.status_code == 200
+        assert edit_res.status_code in (200, 409)
+        if edit_res.status_code == 409:
+            assert edit_res.json()["code"] == "APPLICATION_NOT_EDITABLE"
+
+        # 3. Wrong-dept HOD denied on review & decide; maker-checker blocks creator/submitter;
+        # CS HOD succeeds; Tenant Beta sees 404
+        assert (
+            await hod_me_client.post(
+                f"/api/v1/admissions/applications/{app_id}/review",
+                headers={"X-CSRF-Token": hod_me_csrf},
+                json={"notes": "Wrong dept"},
+            )
+        ).status_code == 403
+        assert (
+            await hod_cs_client.post(
+                f"/api/v1/admissions/applications/{app_id}/review",
+                headers={"X-CSRF-Token": hod_cs_csrf},
+                json={"notes": "CS dept review"},
+            )
+        ).status_code == 200
+        assert (
+            await hod_me_client.post(
+                f"/api/v1/admissions/applications/{app_id}/decision",
+                headers={"X-CSRF-Token": hod_me_csrf},
+                json={"decision": "approved", "notes": "Wrong dept"},
+            )
+        ).status_code == 403
+        self_dec = await reg_client.post(
+            f"/api/v1/admissions/applications/{app_id}/decision",
+            headers={"X-CSRF-Token": reg_csrf},
+            json={"decision": "approved", "notes": "Self approve attempt"},
+        )
+        assert self_dec.status_code == 403
+        assert self_dec.json()["code"] == "MAKER_CHECKER_VIOLATION"
+
+        assert (
+            await beta_client.get(f"/api/v1/admissions/applications/{app_id}")
+        ).status_code == 404
+
+        cs_dec = await hod_cs_client.post(
+            f"/api/v1/admissions/applications/{app_id}/decision",
+            headers={"X-CSRF-Token": hod_cs_csrf},
+            json={"decision": "approved", "notes": "CS HOD approved"},
+        )
+        assert cs_dec.status_code == 200
+        assert cs_dec.json()["status"] == "approved"
+
+        # 4. Cycle close lock serializes create_application in single transaction
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="lock-alpha", source="test")
+        ) as lock_tx:
+            await lock_tx.execute(
+                text(
+                    "UPDATE admission_cycles SET status = 'closed' "
+                    "WHERE tenant_id = :tid AND id = :cid"
+                ),
+                {"tid": tenant_a, "cid": cycle_id},
+            )
+            create_task = asyncio.create_task(
+                hod_cs_client.post(
+                    "/api/v1/admissions/applications",
+                    headers={"X-CSRF-Token": hod_cs_csrf},
+                    json={
+                        "cycle_id": str(cycle_id),
+                        "applicant_id": applicant2_id,
+                        "program_id": str(prog_cs),
+                        "submitted_data": {"sop": "Concurrent create attempt"},
+                    },
+                )
+            )
+            await asyncio.sleep(0.15)
+        create_resp = await create_task
+        assert create_resp.status_code == 409
+        assert create_resp.json()["code"] == "ADMISSION_CYCLE_NOT_OPEN"
+
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a, tenant_slug="lock-alpha", source="test")
+        ) as seq_chk:
+            assert (
+                await seq_chk.execute(
+                    text("SELECT application_seq FROM admission_cycles WHERE id = :cid"),
+                    {"cid": cycle_id},
+                )
+            ).scalar_one() == 1

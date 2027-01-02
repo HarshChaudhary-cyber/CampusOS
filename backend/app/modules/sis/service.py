@@ -578,15 +578,15 @@ class SisService:
             detail, dept_id = await self._load_student_detail(
                 db, tenant_id=tenant_ctx.tenant_id, student_id=student_id
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="sis.student.view",
-            department_id=dept_id,
-            resource_type="student",
-            resource_id=str(student_id),
-        )
-        return detail
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="sis.student.view",
+                department_id=dept_id,
+                resource_type="student",
+                resource_id=str(student_id),
+            )
+            return detail
 
     async def get_student_academic_associations(
         self,
@@ -599,15 +599,14 @@ class SisService:
             _, dept_id = await self._load_student_detail(
                 db, tenant_id=tenant_ctx.tenant_id, student_id=student_id
             )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="sis.academic.view",
-            department_id=dept_id,
-            resource_type="student",
-            resource_id=str(student_id),
-        )
-        async with self._db.tenant_session(tenant_ctx) as db:
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="sis.academic.view",
+                department_id=dept_id,
+                resource_type="student",
+                resource_id=str(student_id),
+            )
             return await self._load_associations(
                 db, tenant_id=tenant_ctx.tenant_id, student_id=student_id
             )
@@ -619,41 +618,7 @@ class SisService:
         tenant_ctx: TenantContext,
         payload: StudentConvertRequest,
     ) -> StudentDetailItem:
-        # 1. Read application + program department first so unauthorized scoped actors fail cleanly
-        async with self._db.tenant_session(tenant_ctx) as db:
-            pre_row = (
-                await db.execute(
-                    select(Application.id, Program.department_id)
-                    .join(
-                        Program,
-                        (Program.tenant_id == Application.tenant_id)
-                        & (Program.id == Application.program_id),
-                    )
-                    .where(
-                        Application.tenant_id == tenant_ctx.tenant_id,
-                        Application.id == payload.application_id,
-                    )
-                )
-            ).one_or_none()
-            if pre_row is None:
-                raise CampusOSError(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    code="APPLICATION_NOT_FOUND",
-                    title="Application Not Found",
-                    detail="Admission application not found in this university.",
-                )
-            dept_id = pre_row[1]
-
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="sis.student.convert",
-            department_id=dept_id,
-            resource_type="application",
-            resource_id=str(payload.application_id),
-        )
-
-        # 2. Single ACID transaction: lock application, check status & uniqueness,
+        # Single ACID transaction: lock application, enforce scope, check status & uniqueness,
         # allocate student number atomically, create student + academic association + audit.
         async with self._db.tenant_session(tenant_ctx) as db:
             locked = (
@@ -689,6 +654,14 @@ class SisService:
                     detail="Admission application not found in this university.",
                 )
             app_obj, cycle_obj, applicant_obj, program_obj = locked
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="sis.student.convert",
+                department_id=program_obj.department_id,
+                resource_type="application",
+                resource_id=str(payload.application_id),
+            )
 
             existing_student = (
                 await db.execute(
@@ -867,33 +840,35 @@ class SisService:
         payload: StudentUpdateRequest,
     ) -> StudentDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, dept_id = await self._load_student_detail(
-                db, tenant_id=tenant_ctx.tenant_id, student_id=student_id
-            )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="sis.student.manage",
-            department_id=dept_id,
-            resource_type="student",
-            resource_id=str(student_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
-            student_obj = (
+            locked = (
                 await db.execute(
-                    select(Student)
+                    select(Student, StudentAcademicAssociation.department_id)
+                    .join(
+                        StudentAcademicAssociation,
+                        (StudentAcademicAssociation.tenant_id == Student.tenant_id)
+                        & (StudentAcademicAssociation.student_id == Student.id)
+                        & (StudentAcademicAssociation.is_primary.is_(True)),
+                    )
                     .where(Student.tenant_id == tenant_ctx.tenant_id, Student.id == student_id)
-                    .with_for_update()
+                    .with_for_update(of=Student)
                 )
-            ).scalar_one_or_none()
-            if student_obj is None:
+            ).one_or_none()
+            if locked is None:
                 raise CampusOSError(
                     status_code=status.HTTP_404_NOT_FOUND,
                     code="STUDENT_NOT_FOUND",
                     title="Student Not Found",
                     detail="Student record not found in this university.",
                 )
+            student_obj, dept_id = locked
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="sis.student.manage",
+                department_id=dept_id,
+                resource_type="student",
+                resource_id=str(student_id),
+            )
 
             changed_fields: list[str] = []
             if payload.status is not None:
@@ -955,19 +930,20 @@ class SisService:
         payload: StudentAcademicUpdateRequest,
     ) -> StudentDetailItem:
         async with self._db.tenant_session(tenant_ctx) as db:
-            _, dept_id = await self._load_student_detail(
-                db, tenant_id=tenant_ctx.tenant_id, student_id=student_id
-            )
-        await self._assert_department_scope(
-            identity=identity,
-            tenant_ctx=tenant_ctx,
-            permission="sis.academic.manage",
-            department_id=dept_id,
-            resource_type="student",
-            resource_id=str(student_id),
-        )
-
-        async with self._db.tenant_session(tenant_ctx) as db:
+            student_exists = (
+                await db.execute(
+                    select(Student.id)
+                    .where(Student.tenant_id == tenant_ctx.tenant_id, Student.id == student_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if student_exists is None:
+                raise CampusOSError(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="STUDENT_NOT_FOUND",
+                    title="Student Not Found",
+                    detail="Student record not found in this university.",
+                )
             assoc = (
                 await db.execute(
                     select(StudentAcademicAssociation)
@@ -986,6 +962,14 @@ class SisService:
                     title="Academic Association Not Found",
                     detail="Primary academic association not found for this student.",
                 )
+            await self._assert_department_scope(
+                identity=identity,
+                tenant_ctx=tenant_ctx,
+                permission="sis.academic.manage",
+                department_id=assoc.department_id,
+                resource_type="student",
+                resource_id=str(student_id),
+            )
 
             next_year_id = (
                 payload.academic_year_id
