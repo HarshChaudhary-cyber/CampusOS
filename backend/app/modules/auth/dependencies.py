@@ -89,8 +89,16 @@ async def require_authenticated_session(
     request: Request,
 ) -> AuthenticatedSessionContext:
     settings: Settings = request.app.state.settings
-    db_manager = get_db_manager_required(request)
     raw_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
+    if not raw_token:
+        raise CampusOSError(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code="AUTHENTICATION_REQUIRED",
+            title="Authentication Required",
+            detail="A valid authenticated session is required.",
+            error_type="https://campusos.in/errors/authentication-required",
+        )
+    db_manager = get_db_manager_required(request)
 
     async with db_manager.unscoped_session() as db_session:
         service = AuthService(db_session, settings)

@@ -676,3 +676,236 @@ async def test_membership_rbac_scopes_rls_and_auditing_against_postgres(
         assert "authz.denied" in actions
         assert hod_raw_token not in audit_res.text
         assert "StrongPassword2026!" not in audit_res.text
+
+
+async def test_tenant_settings_put_csrf_and_rbac_against_postgres(
+    rbac_app_and_dbs: tuple[object, DatabaseManager, DatabaseManager],
+) -> None:
+    """
+    Verify PUT /api/v1/tenants/current/settings/{setting_key} enforces CSRF tokens,
+    session authentication, tenant context matching, and `institution.manage` RBAC
+    while rejected requests never mutate `tenant_settings` and GET stays intact.
+    """
+    app, migrator_db, app_db = rbac_app_and_dbs
+
+    tenant_a_id = uuid.uuid4()
+    tenant_b_id = uuid.uuid4()
+    async with migrator_db.unscoped_session() as mig:
+        await mig.execute(
+            text(
+                "INSERT INTO tenants (id, slug, name, country_code, status) "
+                "VALUES (:ta, 'alpha-csrf', 'Alpha CSRF Univ', 'IN', 'active'), "
+                "       (:tb, 'beta-csrf', 'Beta CSRF Univ', 'IN', 'active')"
+            ),
+            {"ta": tenant_a_id, "tb": tenant_b_id},
+        )
+
+    async with (
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anon_client,
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as admin_client,
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as hod_client,
+    ):
+        admin_uid, admin_csrf = await _register_and_csrf(
+            admin_client, "admin@alpha-csrf.edu", "Alpha Admin"
+        )
+        hod_uid, hod_csrf = await _register_and_csrf(
+            hod_client, "hod@alpha-csrf.edu", "Alpha HOD"
+        )
+
+        admin_mem_id = uuid.uuid4()
+        hod_mem_id = uuid.uuid4()
+        dept_cs_id = uuid.uuid4()
+        async with app_db.tenant_session(
+            TenantContext(tenant_id=tenant_a_id, tenant_slug="alpha-csrf", source="test")
+        ) as mig:
+            await mig.execute(
+                text(
+                    "INSERT INTO departments (id, tenant_id, code, name, status) "
+                    "VALUES (:did, :ta, 'CS', 'Computer Science', 'active')"
+                ),
+                {"did": dept_cs_id, "ta": tenant_a_id},
+            )
+            await mig.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status) VALUES "
+                    "(:ma, :ta, :ua, 'active'), "
+                    "(:mh, :ta, :uh, 'active')"
+                ),
+                {
+                    "ma": admin_mem_id,
+                    "mh": hod_mem_id,
+                    "ta": tenant_a_id,
+                    "ua": admin_uid,
+                    "uh": hod_uid,
+                },
+            )
+            await mig.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) VALUES "
+                    "(:ra, :ta, :ma, :r_admin, 'INSTITUTION', NULL), "
+                    "(:rh, :ta, :mh, :r_hod, 'DEPARTMENT', :did)"
+                ),
+                {
+                    "ra": uuid.uuid4(),
+                    "rh": uuid.uuid4(),
+                    "ta": tenant_a_id,
+                    "ma": admin_mem_id,
+                    "mh": hod_mem_id,
+                    "r_admin": ROLE_BY_KEY[RoleKey.UNIVERSITY_ADMIN].id,
+                    "r_hod": ROLE_BY_KEY[RoleKey.DEPARTMENT_HEAD].id,
+                    "did": dept_cs_id,
+                },
+            )
+
+        assert (
+            await admin_client.post(
+                "/api/v1/memberships/select-context",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"membership_id": str(admin_mem_id)},
+            )
+        ).status_code == 200
+        assert (
+            await hod_client.post(
+                "/api/v1/memberships/select-context",
+                headers={"X-CSRF-Token": hod_csrf},
+                json={"membership_id": str(hod_mem_id)},
+            )
+        ).status_code == 200
+
+        async def _db_setting_value(tid: UUID, key: str) -> object | None:
+            async with app_db.tenant_session(
+                TenantContext(tenant_id=tid, tenant_slug="test", source="test")
+            ) as s:
+                row = (
+                    await s.execute(
+                        text(
+                            "SELECT setting_value FROM tenant_settings "
+                            "WHERE tenant_id = :tid AND setting_key = :key"
+                        ),
+                        {"tid": tid, "key": key},
+                    )
+                ).one_or_none()
+                return row[0] if row is not None else None
+
+        setting_key = "theme.default"
+
+        # 1. Unauthenticated request rejected (401), no DB write
+        res_unauth = await anon_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            json={"setting_value": "hijacked"},
+        )
+        assert res_unauth.status_code == 401
+        assert res_unauth.json()["code"] == "AUTHENTICATION_REQUIRED"
+        assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 2. Missing X-CSRF-Token header rejected (403), no DB write
+        res_missing_hdr = await admin_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            json={"setting_value": "no_header"},
+        )
+        assert res_missing_hdr.status_code == 403
+        assert res_missing_hdr.json()["code"] == "CSRF_TOKEN_MISSING"
+        assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 3. Missing CSRF cookie (header present) rejected (403), no DB write
+        admin_session_cookie = admin_client.cookies.get("campusos_session")
+        assert admin_session_cookie
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            cookies={"campusos_session": admin_session_cookie},
+        ) as no_csrf_cookie_client:
+            res_missing_cookie = await no_csrf_cookie_client.put(
+                f"/api/v1/tenants/current/settings/{setting_key}",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"setting_value": "no_cookie"},
+            )
+            assert res_missing_cookie.status_code == 403
+            assert res_missing_cookie.json()["code"] == "CSRF_TOKEN_MISSING"
+            assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 4. Invalid CSRF token (matching cookie+header, wrong token vs DB) rejected (403), no write
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            cookies={
+                "campusos_session": admin_session_cookie,
+                "campusos_csrf": "forged-csrf-token",
+            },
+        ) as forged_csrf_client:
+            res_invalid_csrf = await forged_csrf_client.put(
+                f"/api/v1/tenants/current/settings/{setting_key}",
+                headers={"X-CSRF-Token": "forged-csrf-token"},
+                json={"setting_value": "forged"},
+            )
+            assert res_invalid_csrf.status_code == 403
+            assert res_invalid_csrf.json()["code"] == "CSRF_TOKEN_INVALID"
+            assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 5. Mismatched CSRF token (valid session/cookie + wrong/other user's header) rejected (403)
+        res_mismatch_csrf = await admin_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            headers={"X-CSRF-Token": hod_csrf},
+            json={"setting_value": "mismatched"},
+        )
+        assert res_mismatch_csrf.status_code == 403
+        assert res_mismatch_csrf.json()["code"] == "CSRF_TOKEN_MISMATCH"
+        assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 6. Authenticated HOD without `institution.manage` rejected even with valid CSRF (403)
+        res_forbidden = await hod_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            headers={"X-CSRF-Token": hod_csrf},
+            json={"setting_value": "hod_override"},
+        )
+        assert res_forbidden.status_code == 403
+        assert res_forbidden.json()["code"] == "AUTHORIZATION_DENIED"
+        assert await _db_setting_value(tenant_a_id, setting_key) is None
+
+        # 7. Tenant header mismatch rejected even with valid admin session & valid CSRF (403)
+        res_tenant_mismatch = await admin_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            headers={"X-CSRF-Token": admin_csrf, "X-Tenant-ID": str(tenant_b_id)},
+            json={"setting_value": "cross_tenant"},
+        )
+        assert res_tenant_mismatch.status_code == 403
+        assert res_tenant_mismatch.json()["code"] == "TENANT_MISMATCH"
+        assert await _db_setting_value(tenant_a_id, setting_key) is None
+        assert await _db_setting_value(tenant_b_id, setting_key) is None
+
+        # 8. Legitimate admin with valid CSRF succeeds (200) and persists value
+        res_ok = await admin_client.put(
+            f"/api/v1/tenants/current/settings/{setting_key}",
+            headers={"X-CSRF-Token": admin_csrf, "X-Tenant-ID": str(tenant_a_id)},
+            json={"setting_value": "dark", "is_sensitive": False},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["setting_key"] == setting_key
+        assert res_ok.json()["setting_value"] == "dark"
+        assert await _db_setting_value(tenant_a_id, setting_key) == "dark"
+
+        # 9. Subsequent invalid CSRF/unauthorized overwrite attempts preserve existing setting value
+        assert (
+            await admin_client.put(
+                f"/api/v1/tenants/current/settings/{setting_key}",
+                json={"setting_value": "tampered"},
+            )
+        ).status_code == 403
+        assert (
+            await hod_client.put(
+                f"/api/v1/tenants/current/settings/{setting_key}",
+                headers={"X-CSRF-Token": hod_csrf},
+                json={"setting_value": "tampered"},
+            )
+        ).status_code == 403
+        assert await _db_setting_value(tenant_a_id, setting_key) == "dark"
+
+        # 10. Read-only GET requires no X-CSRF-Token and returns persisted setting
+        get_res = await admin_client.get("/api/v1/tenants/current/settings")
+        assert get_res.status_code == 200
+        assert any(
+            item["setting_key"] == setting_key and item["setting_value"] == "dark"
+            for item in get_res.json()["items"]
+        )

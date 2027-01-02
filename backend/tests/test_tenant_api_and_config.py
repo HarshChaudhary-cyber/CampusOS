@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -61,7 +62,7 @@ async def test_verified_identity_still_rejects_mismatched_x_tenant_id() -> None:
     session_tid = uuid.uuid4()
     other_tid = uuid.uuid4()
 
-    app = create_app(Settings(APP_ENV="test"))
+    app = create_app(Settings(APP_ENV="test", DATABASE_URL=None, TEST_DATABASE_URL=None))
     app.dependency_overrides[get_current_identity] = lambda: UserIdentity(
         user_id=uuid.uuid4(),
         tenant_id=session_tid,
@@ -76,6 +77,84 @@ async def test_verified_identity_still_rejects_mismatched_x_tenant_id() -> None:
         res = await client.get(
             "/api/v1/tenants/current/settings",
             headers={"X-Tenant-ID": str(other_tid)},
+        )
+        assert res.status_code == 403
+        assert res.json()["code"] == "TENANT_MISMATCH"
+
+async def test_put_tenant_setting_does_not_accept_get_current_identity_override() -> None:
+    """
+    Ensure PUT /tenants/current/settings/{setting_key} no longer relies on
+    `get_current_identity` and requires CSRF-protected session validation.
+    """
+    from app.api.v1.tenants import get_current_identity
+    from app.core.security import PermissionScope, RoleBinding, RoleKey, UserIdentity
+
+    session_tid = uuid.uuid4()
+    app = create_app(Settings(APP_ENV="test", DATABASE_URL=None, TEST_DATABASE_URL=None))
+    app.dependency_overrides[get_current_identity] = lambda: UserIdentity(
+        user_id=uuid.uuid4(),
+        tenant_id=session_tid,
+        email="admin@sample.edu",
+        roles=(RoleBinding(role=RoleKey.UNIVERSITY_ADMIN, scope_type=PermissionScope.INSTITUTION),),
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        get_res = await client.get("/api/v1/tenants/current/settings")
+        # Reaches DB check (503) because get_current_identity is still honored on GET
+        assert get_res.status_code == 503
+
+        put_res = await client.put(
+            "/api/v1/tenants/current/settings/theme.default",
+            json={"setting_value": "dark"},
+        )
+        assert put_res.status_code == 401
+        assert put_res.json()["code"] == "AUTHENTICATION_REQUIRED"
+
+
+async def test_put_tenant_setting_enforces_tenant_mismatch_even_when_csrf_session_present() -> None:
+    from app.core.security import PermissionScope, RoleBinding, RoleKey, UserIdentity
+    from app.modules.auth.dependencies import (
+        AuthenticatedSessionContext,
+        require_csrf_protected_session,
+    )
+    from app.modules.auth.models import User, UserSession
+
+    session_tid = uuid.uuid4()
+    other_tid = uuid.uuid4()
+    uid = uuid.uuid4()
+    app = create_app(Settings(APP_ENV="test", DATABASE_URL=None, TEST_DATABASE_URL=None))
+    dummy_user = User(id=uid, email="admin@sample.edu", full_name="Admin", status="active")
+    dummy_session = UserSession(
+        id=uuid.uuid4(),
+        user_id=uid,
+        token_hash="h",
+        csrf_token_hash="c",
+        expires_at=datetime.now(UTC),
+    )
+    app.dependency_overrides[require_csrf_protected_session] = lambda: AuthenticatedSessionContext(
+        identity=UserIdentity(
+            user_id=uid,
+            tenant_id=session_tid,
+            email="admin@sample.edu",
+            roles=(
+                RoleBinding(role=RoleKey.UNIVERSITY_ADMIN, scope_type=PermissionScope.INSTITUTION),
+            ),
+        ),
+        user=dummy_user,
+        session=dummy_session,
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        res = await client.put(
+            "/api/v1/tenants/current/settings/theme.default",
+            headers={"X-Tenant-ID": str(other_tid)},
+            json={"setting_value": "dark"},
         )
         assert res.status_code == 403
         assert res.json()["code"] == "TENANT_MISMATCH"

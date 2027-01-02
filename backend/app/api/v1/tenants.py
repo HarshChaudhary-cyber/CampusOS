@@ -8,11 +8,17 @@ from app.core.tenancy import TenantContext, validate_tenant_header_against_sessi
 from app.database.session import DatabaseManager
 from app.modules.access.dependencies import record_authz_denial
 from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
+from app.modules.auth.dependencies import (
+    AuthenticatedSessionContext,
+    require_csrf_protected_session,
+)
 from app.modules.auth.service import AuthService
 from app.modules.tenants.contracts import TenantSettingItem, TenantSettingUpsert
 from app.modules.tenants.service import TenantSettingsService
 
 router = APIRouter(prefix="/tenants", tags=["Tenant Settings (Scoped)"])
+
+_DEP_CSRF_SESSION = Depends(require_csrf_protected_session)
 
 
 class TenantSettingsListResponse(BaseModel):
@@ -118,10 +124,10 @@ async def upsert_current_tenant_setting(
     setting_key: str,
     payload: TenantSettingUpsert,
     request: Request,
-    identity: UserIdentity | None = Depends(get_current_identity),  # noqa: B008
+    auth_ctx: AuthenticatedSessionContext = _DEP_CSRF_SESSION,
     x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
 ) -> TenantSettingItem:
-    verified = require_authenticated_identity(identity)
+    verified = auth_ctx.identity
     tenant_ctx = validate_tenant_header_against_session(
         session_tenant_id=verified.tenant_id,
         untrusted_header_tenant_id=x_tenant_id,
