@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BadgeCheck,
@@ -16,7 +16,7 @@ import {
   Users,
   Wallet,
 } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -133,6 +133,10 @@ function fmtMoney(currency: string, amount: string): string {
 export function FinanceApp() {
   const { user, hasPermission } = useAuth();
   const activeTenantId = user?.tenant_id ?? null;
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const reqSeqRef = useRef(0);
 
   const canViewCats = hasPermission("finance.category.view");
   const canManageCats = hasPermission("finance.category.manage");
@@ -308,7 +312,9 @@ export function FinanceApp() {
   } | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
-    if (!hasAnyAccess) {
+    const seq = ++reqSeqRef.current;
+    const expectedScope = contextKey;
+    if (!activeTenantId || !hasAnyAccess) {
       setLoading(false);
       return;
     }
@@ -319,6 +325,7 @@ export function FinanceApp() {
       if (canViewCats) {
         tasks.push(
           fetchFeeCategories({ limit: 100 }).then((r) => {
+            if (seq !== reqSeqRef.current || scopeKeyRef.current !== expectedScope) return;
             setCategories(r.items);
             if (!fsCategoryId && r.items[0]) setFsCategoryId(r.items[0].id);
             if (!invManualCatId && r.items[0]) setInvManualCatId(r.items[0].id);
@@ -328,6 +335,7 @@ export function FinanceApp() {
       if (canViewStructs) {
         tasks.push(
           fetchFeeStructures({ limit: 100 }).then((r) => {
+            if (seq !== reqSeqRef.current) return;
             setStructures(r.items);
             const firstActive = r.items.find((x) => x.status === "active");
             if (!assignStructId && firstActive) setAssignStructId(firstActive.id);
@@ -336,46 +344,75 @@ export function FinanceApp() {
         );
       }
       if (canViewAssigns) {
-        tasks.push(fetchFeeAssignments({ limit: 150 }).then((r) => setAssignments(r.items)));
+        tasks.push(
+          fetchFeeAssignments({ limit: 150 }).then((r) => {
+            if (seq === reqSeqRef.current) setAssignments(r.items);
+          })
+        );
       }
       if (canViewInvoices) {
-        tasks.push(fetchFeeInvoices({ limit: 150 }).then((r) => setInvoices(r.items)));
+        tasks.push(
+          fetchFeeInvoices({ limit: 150 }).then((r) => {
+            if (seq === reqSeqRef.current) setInvoices(r.items);
+          })
+        );
       }
       if (canViewPayments) {
-        tasks.push(fetchFeePayments({ limit: 150 }).then((r) => setPayments(r.items)));
+        tasks.push(
+          fetchFeePayments({ limit: 150 }).then((r) => {
+            if (seq === reqSeqRef.current) setPayments(r.items);
+          })
+        );
       }
       if (canViewReceipts) {
-        tasks.push(fetchFeeReceipts({ limit: 150 }).then((r) => setReceipts(r.items)));
+        tasks.push(
+          fetchFeeReceipts({ limit: 150 }).then((r) => {
+            if (seq === reqSeqRef.current) setReceipts(r.items);
+          })
+        );
       }
       if (canViewReports) {
         tasks.push(
           fetchFinancePolicy().then((p) => {
+            if (seq !== reqSeqRef.current) return;
             setPolicy(p);
             setPolicyCurrency(p.default_currency);
             setPolicyAllowSelfVerify(p.allow_self_payment_verification);
             setFsCurrency(p.default_currency);
             setPayCurrency(p.default_currency);
           }),
-          fetchFinanceSummaryReport().then(setSummaryReport),
-          fetchFinanceAuditEvents({ limit: 80 }).then((r) => setAuditEvents(r.items))
+          fetchFinanceSummaryReport().then((report) => {
+            if (seq === reqSeqRef.current) setSummaryReport(report);
+          }),
+          fetchFinanceAuditEvents({ limit: 80 }).then((r) => {
+            if (seq === reqSeqRef.current) setAuditEvents(r.items);
+          })
         );
       }
       if (hasPermission("academic.structure.view")) {
         tasks.push(
           fetchAcademicYears({ limit: 50 }).then((r) => {
+            if (seq !== reqSeqRef.current) return;
             setYears(r.items);
             const activeYr = r.items.find((y) => y.status === "active") ?? r.items[0];
             if (!fsYearId && activeYr) setFsYearId(activeYr.id);
           }),
-          fetchAcademicTerms({ limit: 50 }).then((r) => setTerms(r.items))
+          fetchAcademicTerms({ limit: 50 }).then((r) => {
+            if (seq === reqSeqRef.current) setTerms(r.items);
+          })
         );
       }
       if (hasPermission("academic.program.view")) {
-        tasks.push(fetchPrograms({ limit: 100 }).then((r) => setPrograms(r.items)));
+        tasks.push(
+          fetchPrograms({ limit: 100 }).then((r) => {
+            if (seq === reqSeqRef.current) setPrograms(r.items);
+          })
+        );
       }
       if (hasPermission("sis.student.view")) {
         tasks.push(
           fetchStudents({ limit: 100 }).then((r) => {
+            if (seq !== reqSeqRef.current) return;
             setStudents(r.items);
             if (!assignStudentId && r.items[0]) setAssignStudentId(r.items[0].id);
             if (!invStudentId && r.items[0]) setInvStudentId(r.items[0].id);
@@ -385,15 +422,29 @@ export function FinanceApp() {
         );
       }
       if (canViewSelf) {
-        tasks.push(fetchMyFeeStatement().then(setMyStatement).catch(() => setMyStatement(null)));
+        tasks.push(
+          fetchMyFeeStatement()
+            .then((statement) => {
+              if (seq === reqSeqRef.current) setMyStatement(statement);
+            })
+            .catch(() => {
+              if (seq === reqSeqRef.current) setMyStatement(null);
+            })
+        );
       }
       await Promise.all(tasks);
     } catch (err) {
-      setErrorMsg(formatFinanceApiError(err, "Failed to load Finance workspace."));
+      if (seq === reqSeqRef.current) {
+        setErrorMsg(formatFinanceApiError(err, "Failed to load Finance workspace."));
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
+    contextKey,
+    activeTenantId,
     hasAnyAccess,
     canViewCats,
     canViewStructs,
@@ -415,8 +466,14 @@ export function FinanceApp() {
     statementStudentId,
   ]);
 
-  // Reset stale institution state on tenant context switch
+  // Reset stale institution state on tenant/membership context switch
   useEffect(() => {
+    reqSeqRef.current += 1;
+    setYears([]);
+    setTerms([]);
+    setPrograms([]);
+    setStudents([]);
+    setPolicy(null);
     setCategories([]);
     setStructures([]);
     setAssignments([]);
@@ -428,11 +485,27 @@ export function FinanceApp() {
     setSelectedStatement(null);
     setMyStatement(null);
     setBulkPreview(null);
+    setFsCategoryId("");
+    setFsYearId("");
+    setFsTermId("");
+    setFsProgramId("");
+    setAssignStudentId("");
+    setAssignStructId("");
+    setBulkStructId("");
+    setBulkProgramId("");
+    setInvStudentId("");
+    setInvSelectedAssignIds([]);
+    setInvManualCatId("");
+    setActiveActionInvoiceId("");
+    setPayStudentId("");
+    setPayTargetInvId("");
+    setActiveActionPaymentId("");
+    setStatementStudentId("");
     setErrorMsg(null);
     setFeedbackMsg(null);
     setConfirmAction(null);
     loadWorkspaceData().catch(() => {});
-  }, [activeTenantId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [contextKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
     setBusyMsg(label);
@@ -447,6 +520,24 @@ export function FinanceApp() {
       setBusyMsg(null);
     }
   };
+
+  if (!user) {
+    return (
+      <AccessDeniedState
+        title="Sign in required"
+        detail="Sign in to access CampusOS Finance & Fees Management."
+      />
+    );
+  }
+
+  if (!activeTenantId) {
+    return (
+      <EmptyState
+        title="No Active Institution Selected"
+        description="Select an active university in the System Bar to access Finance & Fees."
+      />
+    );
+  }
 
   if (!hasAnyAccess) {
     return (

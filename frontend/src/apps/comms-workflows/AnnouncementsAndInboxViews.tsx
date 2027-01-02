@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { CheckCircle2, Bell, Megaphone, SlidersHorizontal, Archive, Send } from "lucide-react";
 import {
   AnnouncementAudienceScope,
@@ -541,6 +541,15 @@ export function NotificationsTabView({
   const [digestMode, setDigestMode] = useState<NotificationDigestMode>(
     preferences?.digest_mode ?? "immediate"
   );
+
+  useEffect(() => {
+    setAnnEnabled(preferences?.announcements_enabled ?? true);
+    setWfEnabled(preferences?.workflow_tasks_enabled ?? true);
+    setAcadEnabled(preferences?.academics_exams_enabled ?? true);
+    setFinEnabled(preferences?.finance_enabled ?? true);
+    setPsEnabled(preferences?.placement_services_enabled ?? true);
+    setDigestMode(preferences?.digest_mode ?? "immediate");
+  }, [preferences]);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

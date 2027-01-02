@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -30,12 +31,19 @@ import {
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
+export function getInstitutionScopeKey(user: AuthUserResponse | null): string {
+  return `${user?.id ?? "anon"}:${user?.tenant_id ?? "none"}:${user?.active_membership_id ?? "none"}`;
+}
+
 interface AuthContextValue {
   status: AuthStatus;
   user: AuthUserResponse | null;
   memberships: UserMembershipSummary[];
   policy: AuthPolicyResponse | null;
   authError: string | null;
+  isSwitchingInstitution: boolean;
+  switchError: string | null;
+  clearSwitchError: () => void;
   refreshAuth: () => Promise<void>;
   setAuthenticatedUser: (user: AuthUserResponse) => void;
   selectInstitution: (membershipId: string) => Promise<void>;
@@ -54,53 +62,81 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [memberships, setMemberships] = useState<UserMembershipSummary[]>([]);
   const [policy, setPolicy] = useState<AuthPolicyResponse | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isSwitchingInstitution, setIsSwitchingInstitution] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
 
-  const loadMemberships = useCallback(async () => {
+  const authGenerationRef = useRef(0);
+  const pendingSwitchCountRef = useRef(0);
+  const switchQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const clearSwitchError = useCallback(() => {
+    setSwitchError(null);
+  }, []);
+
+  const loadMemberships = useCallback(async (expectedGen?: number) => {
     try {
       const items = await fetchMyMemberships();
+      if (expectedGen !== undefined && expectedGen !== authGenerationRef.current) {
+        return;
+      }
       setMemberships(items);
     } catch {
+      if (expectedGen !== undefined && expectedGen !== authGenerationRef.current) {
+        return;
+      }
       setMemberships([]);
     }
   }, []);
 
-  const refreshAuth = useCallback(async () => {
-    setAuthError(null);
-    const [policyResult, meResult] = await Promise.allSettled([
-      fetchAuthPolicy(),
-      fetchCurrentUser(),
-    ]);
+  const performRefreshAuth = useCallback(
+    async (expectedGen: number) => {
+      setAuthError(null);
+      const [policyResult, meResult] = await Promise.allSettled([
+        fetchAuthPolicy(),
+        fetchCurrentUser(),
+      ]);
 
-    if (policyResult.status === "fulfilled") {
-      setPolicy(policyResult.value);
-    }
-
-    if (meResult.status === "fulfilled") {
-      if (meResult.value) {
-        setUser(meResult.value);
-        setStatus("authenticated");
-        await loadMemberships();
-      } else {
-        setUser(null);
-        setMemberships([]);
-        setStatus("unauthenticated");
+      if (expectedGen !== authGenerationRef.current) {
+        return;
       }
-      return;
-    }
 
-    // Fail closed if the session verification endpoint is unreachable or errored.
-    setUser(null);
-    setMemberships([]);
-    setStatus("unauthenticated");
-    const reason = meResult.reason;
-    if (reason instanceof AuthApiError) {
-      setAuthError(reason.message);
-    } else if (reason instanceof Error) {
-      setAuthError(reason.message);
-    } else {
-      setAuthError("Unable to verify session status.");
-    }
-  }, [loadMemberships]);
+      if (policyResult.status === "fulfilled") {
+        setPolicy(policyResult.value);
+      }
+
+      if (meResult.status === "fulfilled") {
+        if (meResult.value) {
+          setUser(meResult.value);
+          setStatus("authenticated");
+          await loadMemberships(expectedGen);
+        } else {
+          setUser(null);
+          setMemberships([]);
+          setStatus("unauthenticated");
+        }
+        return;
+      }
+
+      // Fail closed if the session verification endpoint is unreachable or errored.
+      setUser(null);
+      setMemberships([]);
+      setStatus("unauthenticated");
+      const reason = meResult.reason;
+      if (reason instanceof AuthApiError) {
+        setAuthError(reason.message);
+      } else if (reason instanceof Error) {
+        setAuthError(reason.message);
+      } else {
+        setAuthError("Unable to verify session status.");
+      }
+    },
+    [loadMemberships]
+  );
+
+  const refreshAuth = useCallback(async () => {
+    const gen = ++authGenerationRef.current;
+    await performRefreshAuth(gen);
+  }, [performRefreshAuth]);
 
   useEffect(() => {
     void refreshAuth();
@@ -108,26 +144,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const setAuthenticatedUser = useCallback(
     (nextUser: AuthUserResponse) => {
+      const gen = ++authGenerationRef.current;
       setUser(nextUser);
       setStatus("authenticated");
       setAuthError(null);
-      void loadMemberships();
+      setSwitchError(null);
+      void loadMemberships(gen);
     },
     [loadMemberships]
   );
 
+  const runContextMutation = useCallback(
+    async (mutation: () => Promise<unknown>, fallbackErrorMessage: string) => {
+      const opGen = ++authGenerationRef.current;
+      pendingSwitchCountRef.current += 1;
+      setIsSwitchingInstitution(true);
+      setSwitchError(null);
+
+      const runTask = async () => {
+        // Older queued switches skip intermediate refresh work once a newer switch is queued,
+        // while serialization preserves backend session ordering.
+        if (opGen !== authGenerationRef.current) {
+          return;
+        }
+        await mutation();
+        if (opGen !== authGenerationRef.current) {
+          return;
+        }
+        await performRefreshAuth(opGen);
+      };
+
+      const queuedTask = switchQueueRef.current.then(runTask, runTask);
+      switchQueueRef.current = queuedTask.catch(() => undefined);
+
+      try {
+        await queuedTask;
+      } catch (err) {
+        if (opGen === authGenerationRef.current) {
+          const message = err instanceof Error ? err.message : fallbackErrorMessage;
+          setSwitchError(message);
+        }
+        throw err;
+      } finally {
+        pendingSwitchCountRef.current = Math.max(0, pendingSwitchCountRef.current - 1);
+        if (pendingSwitchCountRef.current === 0) {
+          setIsSwitchingInstitution(false);
+        }
+      }
+    },
+    [performRefreshAuth]
+  );
+
   const selectInstitution = useCallback(
     async (membershipId: string) => {
-      await selectInstitutionalContext(membershipId);
-      await refreshAuth();
+      await runContextMutation(
+        () => selectInstitutionalContext(membershipId),
+        "Failed to switch institutional context."
+      );
     },
-    [refreshAuth]
+    [runContextMutation]
   );
 
   const clearInstitution = useCallback(async () => {
-    await clearInstitutionalContext();
-    await refreshAuth();
-  }, [refreshAuth]);
+    await runContextMutation(
+      () => clearInstitutionalContext(),
+      "Failed to clear institutional context."
+    );
+  }, [runContextMutation]);
 
   const acceptInvitation = useCallback(
     async (token: string) => {
@@ -150,6 +233,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    authGenerationRef.current += 1;
+    pendingSwitchCountRef.current = 0;
+    setIsSwitchingInstitution(false);
+    setSwitchError(null);
     setStatus("loading");
     try {
       await logoutSession();
@@ -161,6 +248,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logoutAll = useCallback(async () => {
+    authGenerationRef.current += 1;
+    pendingSwitchCountRef.current = 0;
+    setIsSwitchingInstitution(false);
+    setSwitchError(null);
     setStatus("loading");
     try {
       await logoutAllSessions();
@@ -178,6 +269,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       memberships,
       policy,
       authError,
+      isSwitchingInstitution,
+      switchError,
+      clearSwitchError,
       refreshAuth,
       setAuthenticatedUser,
       selectInstitution,
@@ -193,6 +287,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       memberships,
       policy,
       authError,
+      isSwitchingInstitution,
+      switchError,
+      clearSwitchError,
       refreshAuth,
       setAuthenticatedUser,
       selectInstitution,

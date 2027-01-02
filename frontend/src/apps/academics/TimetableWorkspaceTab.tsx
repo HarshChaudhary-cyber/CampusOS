@@ -153,6 +153,8 @@ export function TimetableWorkspaceTab({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingLifecycleConfirm | null>(null);
+  const workspaceSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   // Domain state
   const [timetables, setTimetables] = useState<TimetableItem[]>([]);
@@ -204,6 +206,8 @@ export function TimetableWorkspaceTab({
   const [roomType, setRoomType] = useState<RoomType>("classroom");
 
   useEffect(() => {
+    workspaceSeqRef.current += 1;
+    detailSeqRef.current += 1;
     setTimetables([]);
     selectTimetable("");
     setSelectedDetail(null);
@@ -212,6 +216,17 @@ export function TimetableWorkspaceTab({
     setSelectedRoomAvailability(null);
     setOfferings([]);
     setFacultyList([]);
+    setTtTermId("");
+    setTtDeptId("");
+    setTtProgramId("");
+    setEditingSessionId(null);
+    setSessOfferingId("");
+    setSessSectionOptions([]);
+    setSessSectionId("");
+    setSessFacultyId("");
+    setSessRoomId("");
+    setEditingRoomId(null);
+    setRoomDeptId("");
     setPreviewCheck(null);
     setPendingConfirm(null);
   }, [tenantId, selectTimetable]);
@@ -234,7 +249,11 @@ export function TimetableWorkspaceTab({
   }, [terms, departments, manageableDepartments, ttTermId, ttDeptId, roomDeptId, isInstitutionWide]);
 
   const loadWorkspace = useCallback(async () => {
-    if (!tenantId) return;
+    const seq = ++workspaceSeqRef.current;
+    if (!tenantId) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [ttRes, roomRes, facRes] = await Promise.all([
@@ -244,6 +263,7 @@ export function TimetableWorkspaceTab({
           ? fetchEligibleFaculty().catch(() => ({ tenant_id: tenantId, items: [], total: 0 }))
           : Promise.resolve(null),
       ]);
+      if (seq !== workspaceSeqRef.current) return;
       if (ttRes) {
         setTimetables(ttRes.items);
         const cur = selectedTimetableIdRef.current;
@@ -266,15 +286,20 @@ export function TimetableWorkspaceTab({
         setFacultyList(facRes.items);
       }
     } catch (err) {
-      onErrorRef.current(
-        err instanceof AuthApiError ? err.message : "Failed to load timetable workspace."
-      );
+      if (seq === workspaceSeqRef.current) {
+        onErrorRef.current(
+          err instanceof AuthApiError ? err.message : "Failed to load timetable workspace."
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === workspaceSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [tenantId, canViewTimetables, canViewRooms, selectTimetable]);
 
   const loadSelectedTimetable = useCallback(async () => {
+    const seq = ++detailSeqRef.current;
     const targetId = selectedTimetableIdRef.current || selectedTimetableId;
     if (!tenantId || !targetId || !canViewTimetables) {
       setSelectedDetail(null);
@@ -290,6 +315,7 @@ export function TimetableWorkspaceTab({
           limit: 100,
         }).catch(() => null),
       ]);
+      if (seq !== detailSeqRef.current) return;
       setSelectedDetail(detail);
       setVersions(vers.items);
       setSessEffStart(detail.effective_start_date);
@@ -308,9 +334,11 @@ export function TimetableWorkspaceTab({
         });
       }
     } catch (err) {
-      onErrorRef.current(
-        err instanceof AuthApiError ? err.message : "Failed to load timetable details."
-      );
+      if (seq === detailSeqRef.current) {
+        onErrorRef.current(
+          err instanceof AuthApiError ? err.message : "Failed to load timetable details."
+        );
+      }
     }
   }, [tenantId, selectedTimetableId, canViewTimetables]);
 

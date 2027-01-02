@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Award,
@@ -17,7 +17,7 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -309,6 +309,15 @@ export function ExaminationsApp() {
   const [correctMarksInput, setCorrectMarksInput] = useState<string>("");
   const [correctReasonInput, setCorrectReasonInput] = useState<string>("");
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const hasInstitution = Boolean(user?.tenant_id);
+  const baseSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const seatingSeqRef = useRef(0);
+  const sectionSeqRef = useRef(0);
+
   const selectedExam = useMemo(
     () => exams.find((e) => e.id === selectedExamId) ?? null,
     [exams, selectedExamId]
@@ -322,8 +331,60 @@ export function ExaminationsApp() {
     [sessions, selectedSessionId]
   );
 
+  useEffect(() => {
+    baseSeqRef.current += 1;
+    detailSeqRef.current += 1;
+    seatingSeqRef.current += 1;
+    sectionSeqRef.current += 1;
+    setBusyMessage(null);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    setCycles([]);
+    setSelectedCycleId("");
+    setExams([]);
+    setSelectedExamId("");
+    setYears([]);
+    setTerms([]);
+    setOfferings([]);
+    setSectionsByOffering({});
+    setRooms([]);
+    setFacultyList([]);
+    setSessions([]);
+    setSelectedSessionId("");
+    setConflicts(null);
+    setCandidates([]);
+    setSeatingList([]);
+    setMarks([]);
+    setResults([]);
+    setSummaryReports([]);
+    setAuditEvents([]);
+    setSelfResults(null);
+    setCycleYearId("");
+    setCycleTermId("");
+    setCycleName("");
+    setCycleCode("");
+    setExamOfferingId("");
+    setExamSectionId("");
+    setExamCode("");
+    setExamTitle("");
+    setSessionRoomId("");
+    setSessionInvigId("");
+    setEligDecisionCandId(null);
+    setEligDecisionReason("");
+    setManualSeatCandidateId("");
+    setManualSeatCode("");
+    setCancelSeatId(null);
+    setCancelSeatReason("");
+    setMarkDrafts({});
+    setCorrectResultId(null);
+    setCorrectMarksInput("");
+    setCorrectReasonInput("");
+  }, [contextKey]);
+
   const loadBaseData = useCallback(async () => {
-    if (!hasAnyAccess) {
+    const seq = ++baseSeqRef.current;
+    const expectedScope = contextKey;
+    if (!hasInstitution || !hasAnyAccess) {
       setLoading(false);
       return;
     }
@@ -335,6 +396,7 @@ export function ExaminationsApp() {
       if (canViewCycles) {
         promises.push(
           fetchExamCycles({ limit: 100 }).then((res) => {
+            if (seq !== baseSeqRef.current || scopeKeyRef.current !== expectedScope) return;
             setCycles(res.items);
             setSelectedCycleId((prev) =>
               prev && res.items.some((c) => c.id === prev) ? prev : (res.items[0]?.id ?? "")
@@ -346,6 +408,7 @@ export function ExaminationsApp() {
       if (canViewExams) {
         promises.push(
           fetchExaminations({ limit: 100 }).then((res) => {
+            if (seq !== baseSeqRef.current) return;
             setExams(res.items);
             setSelectedExamId((prev) =>
               prev && res.items.some((e) => e.id === prev) ? prev : (res.items[0]?.id ?? "")
@@ -356,22 +419,31 @@ export function ExaminationsApp() {
 
       if (canViewReports) {
         promises.push(
-          fetchExamSummaryReports().then((res) => setSummaryReports(res.items)),
-          fetchExamAuditEvents().then((res) => setAuditEvents(res.items))
+          fetchExamSummaryReports().then((res) => {
+            if (seq === baseSeqRef.current) setSummaryReports(res.items);
+          }),
+          fetchExamAuditEvents().then((res) => {
+            if (seq === baseSeqRef.current) setAuditEvents(res.items);
+          })
         );
       }
 
       if (canViewSelf) {
         promises.push(
           fetchMyPublishedResults()
-            .then((res) => setSelfResults(res))
-            .catch(() => setSelfResults(null))
+            .then((res) => {
+              if (seq === baseSeqRef.current) setSelfResults(res);
+            })
+            .catch(() => {
+              if (seq === baseSeqRef.current) setSelfResults(null);
+            })
         );
       }
 
       if (canManageCycles && hasPermission("academic.structure.view")) {
         promises.push(
           fetchAcademicYears({ limit: 50 }).then((res) => {
+            if (seq !== baseSeqRef.current) return;
             setYears(res.items);
             const preferredYear =
               res.items.find((y) => y.status === "active") ?? res.items[0];
@@ -380,7 +452,7 @@ export function ExaminationsApp() {
             }
           }),
           fetchAcademicTerms({ limit: 100 }).then((res) => {
-            setTerms(res.items);
+            if (seq === baseSeqRef.current) setTerms(res.items);
           })
         );
       }
@@ -388,6 +460,7 @@ export function ExaminationsApp() {
       if (canManageExams && hasPermission("academic.offering.view")) {
         promises.push(
           fetchCourseOfferings({ limit: 100 }).then((res) => {
+            if (seq !== baseSeqRef.current) return;
             setOfferings(res.items);
             const firstOff = res.items[0];
             if (firstOff) {
@@ -400,6 +473,7 @@ export function ExaminationsApp() {
       if (canManageSchedule && hasPermission("academic.room.view")) {
         promises.push(
           fetchAcademicRooms({ status: "active", limit: 100 }).then((res) => {
+            if (seq !== baseSeqRef.current) return;
             setRooms(res.items);
             const firstRoom = res.items[0];
             if (firstRoom) {
@@ -412,18 +486,28 @@ export function ExaminationsApp() {
       if (canManageSchedule && hasPermission("academic.timetable.view")) {
         promises.push(
           fetchEligibleFaculty()
-            .then((res) => setFacultyList(res.items))
-            .catch(() => setFacultyList([]))
+            .then((res) => {
+              if (seq === baseSeqRef.current) setFacultyList(res.items);
+            })
+            .catch(() => {
+              if (seq === baseSeqRef.current) setFacultyList([]);
+            })
         );
       }
 
       await Promise.all(promises);
     } catch (err) {
-      setErrorMsg(formatExamApiError(err, "Unable to load examination workspace data."));
+      if (seq === baseSeqRef.current) {
+        setErrorMsg(formatExamApiError(err, "Unable to load examination workspace data."));
+      }
     } finally {
-      setLoading(false);
+      if (seq === baseSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
+    contextKey,
+    hasInstitution,
     hasAnyAccess,
     canViewCycles,
     canViewExams,
@@ -437,7 +521,8 @@ export function ExaminationsApp() {
 
   const loadExamDetails = useCallback(
     async (examId: string) => {
-      if (!examId) {
+      const seq = ++detailSeqRef.current;
+      if (!hasInstitution || !examId) {
         setSessions([]);
         setCandidates([]);
         setMarks([]);
@@ -447,27 +532,34 @@ export function ExaminationsApp() {
       try {
         const taskList: Promise<void>[] = [
           fetchExamSessions({ examination_id: examId, limit: 100 }).then((res) => {
+            if (seq !== detailSeqRef.current) return;
             setSessions(res.items);
             setSelectedSessionId((prev) =>
               prev && res.items.some((s) => s.id === prev) ? prev : (res.items[0]?.id ?? "")
             );
           }),
           fetchExamMarks(examId).then((res) => {
-            setMarks(res.items);
+            if (seq === detailSeqRef.current) setMarks(res.items);
           }),
-          fetchExamResults(examId).then((res) => setResults(res.items)),
+          fetchExamResults(examId).then((res) => {
+            if (seq === detailSeqRef.current) setResults(res.items);
+          }),
         ];
         if (canViewCandidates) {
           taskList.push(
-            fetchExamCandidates(examId, { limit: 200 }).then((res) => setCandidates(res.items))
+            fetchExamCandidates(examId, { limit: 200 }).then((res) => {
+              if (seq === detailSeqRef.current) setCandidates(res.items);
+            })
           );
         }
         await Promise.all(taskList);
       } catch (err) {
-        setErrorMsg(formatExamApiError(err, "Unable to load examination details."));
+        if (seq === detailSeqRef.current) {
+          setErrorMsg(formatExamApiError(err, "Unable to load examination details."));
+        }
       }
     },
-    [canViewCandidates]
+    [canViewCandidates, hasInstitution]
   );
 
   useEffect(() => {
@@ -494,7 +586,7 @@ export function ExaminationsApp() {
   }, [cycleYearId, terms, cycleTermId]);
 
   useEffect(() => {
-    if (!examOfferingId) return;
+    if (!hasInstitution || !examOfferingId) return;
     const loaded = sectionsByOffering[examOfferingId];
     if (loaded) {
       if (!loaded.some((s) => s.id === examSectionId)) {
@@ -504,8 +596,10 @@ export function ExaminationsApp() {
       return;
     }
     if (!hasPermission("academic.section.view")) return;
+    const seq = ++sectionSeqRef.current;
     fetchOfferingSections(examOfferingId)
       .then((res) => {
+        if (seq !== sectionSeqRef.current) return;
         setSectionsByOffering((prev) => ({ ...prev, [examOfferingId]: res.items }));
         const firstSec = res.items[0];
         if (firstSec) {
@@ -513,17 +607,22 @@ export function ExaminationsApp() {
         }
       })
       .catch(() => undefined);
-  }, [examOfferingId, sectionsByOffering, examSectionId, hasPermission]);
+  }, [hasInstitution, examOfferingId, sectionsByOffering, examSectionId, hasPermission]);
 
   useEffect(() => {
-    if (!selectedSessionId || !canViewCandidates) {
+    const seq = ++seatingSeqRef.current;
+    if (!hasInstitution || !selectedSessionId || !canViewCandidates) {
       setSeatingList([]);
       return;
     }
     fetchSessionSeating(selectedSessionId)
-      .then((res) => setSeatingList(res.items))
-      .catch(() => setSeatingList([]));
-  }, [selectedSessionId, canViewCandidates]);
+      .then((res) => {
+        if (seq === seatingSeqRef.current) setSeatingList(res.items);
+      })
+      .catch(() => {
+        if (seq === seatingSeqRef.current) setSeatingList([]);
+      });
+  }, [hasInstitution, selectedSessionId, canViewCandidates]);
 
   // Synchronize editable mark draft state whenever candidates, selectedExam, or marks change
   useEffect(() => {
@@ -575,7 +674,25 @@ export function ExaminationsApp() {
     }
   };
 
-  if (!user || !hasAnyAccess) {
+  if (!user) {
+    return (
+      <AccessDeniedState
+        title="Sign in required"
+        detail="Sign in to access CampusOS Examinations."
+      />
+    );
+  }
+
+  if (!hasInstitution) {
+    return (
+      <EmptyState
+        title="No Active Institution Selected"
+        description="Select an active university in the System Bar to access Examinations."
+      />
+    );
+  }
+
+  if (!hasAnyAccess) {
     return (
       <AccessDeniedState
         title="Examinations Access Required"

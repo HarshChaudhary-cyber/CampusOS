@@ -248,6 +248,8 @@ export function AttendanceApp() {
 
   const reqSeqRef = useRef(0);
   const contextKey = `${user?.id ?? "anon"}:${user?.tenant_id ?? "none"}:${user?.active_membership_id ?? "none"}`;
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
 
   const syncDraftsFromSession = useCallback((detail: AttendanceSessionDetailItem) => {
     const nextDrafts: Record<string, { status: AttendanceMarkStatus; remark: string }> = {};
@@ -271,8 +273,12 @@ export function AttendanceApp() {
   }, []);
 
   const loadWorkspace = useCallback(async () => {
-    if (!hasAnyAccess || !user?.tenant_id) return;
     const seq = ++reqSeqRef.current;
+    const expectedScope = contextKey;
+    if (!hasAnyAccess || !user?.tenant_id) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setLoadError(null);
     try {
@@ -306,14 +312,14 @@ export function AttendanceApp() {
         canViewSelf ? fetchStudentSelfAttendance() : Promise.resolve(null),
       ]);
 
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current || scopeKeyRef.current !== expectedScope) return;
       setDepartments(deptsRes);
       setOccurrences(occRes.items);
       setSessions(sessRes.items);
       setSummaries(sumRes);
       setSelfData(selfRes);
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current || scopeKeyRef.current !== expectedScope) return;
       setLoadError(formatAttendanceApiError(err, "Unable to load Attendance workspace."));
     } finally {
       if (seq === reqSeqRef.current) {
@@ -321,6 +327,7 @@ export function AttendanceApp() {
       }
     }
   }, [
+    contextKey,
     hasAnyAccess,
     user?.tenant_id,
     canViewDepartments,
@@ -335,9 +342,23 @@ export function AttendanceApp() {
   ]);
 
   useEffect(() => {
+    reqSeqRef.current += 1;
     setSelectedSession(null);
     setDraftMarks({});
+    setDepartments([]);
+    setOccurrences([]);
+    setSessions([]);
+    setSummaries(null);
+    setSelfData(null);
+    setDepartmentFilter("");
+    setStatusFilter("");
+    setOnlyMine(false);
+    setCorrectionStudentId("");
+    setCorrectionRemark("");
+    setCorrectionReason("");
+    setReopenReason("");
     setConfirmLockPending(false);
+    setLoadError(null);
     setStatusMsg(null);
     setErrorMsg(null);
   }, [contextKey]);

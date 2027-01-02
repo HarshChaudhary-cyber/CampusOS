@@ -125,6 +125,9 @@ export function OfferingsRegistrationTab({
   const [regStatusFilter, setRegStatusFilter] = useState("");
   const [regStudentFilterId, setRegStudentFilterId] = useState("");
   const regLoadSeqRef = useRef(0);
+  const offerSeqRef = useRef(0);
+  const secSeqRef = useRef(0);
+  const studSeqRef = useRef(0);
 
   // Offering Form
   const [createCourseId, setCreateCourseId] = useState("");
@@ -153,6 +156,10 @@ export function OfferingsRegistrationTab({
 
   // Reset tenant-scoped state when institution switches
   useEffect(() => {
+    regLoadSeqRef.current += 1;
+    offerSeqRef.current += 1;
+    secSeqRef.current += 1;
+    studSeqRef.current += 1;
     setOfferings([]);
     setSections([]);
     setRegistrations([]);
@@ -161,9 +168,14 @@ export function OfferingsRegistrationTab({
     setSelectedSectionId("");
     setRegOfferingFilterId("");
     setRegOfferingId("");
+    setRegSectionOptions([]);
     setRegSectionId("");
     setRegStudentId("");
     setRegStudentFilterId("");
+    setCreateCourseId("");
+    setCreateTermId("");
+    setCreateProgramId("");
+    setEditingSectionId(null);
     setPendingAction(null);
   }, [tenantId]);
 
@@ -180,7 +192,11 @@ export function OfferingsRegistrationTab({
   }, [courses, terms, createCourseId, createTermId]);
 
   const loadOfferings = useCallback(async () => {
-    if (!tenantId || !canViewOfferings) return;
+    const seq = ++offerSeqRef.current;
+    if (!tenantId || !canViewOfferings) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const res = await fetchCourseOfferings({
@@ -190,6 +206,7 @@ export function OfferingsRegistrationTab({
         q: searchQuery || undefined,
         limit: 100,
       });
+      if (seq !== offerSeqRef.current) return;
       setOfferings(res.items);
       setSelectedOfferingId((prev) => {
         if (prev && res.items.some((o) => o.id === prev)) return prev;
@@ -201,32 +218,41 @@ export function OfferingsRegistrationTab({
         return firstOpen?.id ?? "";
       });
     } catch (err) {
-      onErrorRef.current(
-        err instanceof AuthApiError ? err.message : "Failed to load course offerings."
-      );
+      if (seq === offerSeqRef.current) {
+        onErrorRef.current(
+          err instanceof AuthApiError ? err.message : "Failed to load course offerings."
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === offerSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [tenantId, canViewOfferings, termFilterId, programFilterId, statusFilter, searchQuery]);
 
   const loadSectionsForSelected = useCallback(async () => {
+    const seq = ++secSeqRef.current;
     if (!tenantId || !selectedOfferingId || !canViewSections) {
       setSections([]);
       return;
     }
     try {
       const res = await fetchOfferingSections(selectedOfferingId);
-      setSections(res.items);
+      if (seq === secSeqRef.current) {
+        setSections(res.items);
+      }
     } catch (err) {
-      onErrorRef.current(
-        err instanceof AuthApiError ? err.message : "Failed to load course sections."
-      );
+      if (seq === secSeqRef.current) {
+        onErrorRef.current(
+          err instanceof AuthApiError ? err.message : "Failed to load course sections."
+        );
+      }
     }
   }, [tenantId, selectedOfferingId, canViewSections]);
 
   const loadRegistrations = useCallback(async () => {
-    if (!tenantId || !canViewRegistrations) return;
     const seq = ++regLoadSeqRef.current;
+    if (!tenantId || !canViewRegistrations) return;
     try {
       const res = await fetchCourseRegistrations({
         offering_id:
@@ -258,9 +284,11 @@ export function OfferingsRegistrationTab({
   ]);
 
   const loadStudentsList = useCallback(async () => {
+    const seq = ++studSeqRef.current;
     if (!tenantId || !canViewStudents) return;
     try {
       const res = await fetchStudents({ limit: 100 });
+      if (seq !== studSeqRef.current) return;
       setStudents(res.items);
       setRegStudentId((prev) => {
         if (prev && res.items.some((s) => s.id === prev)) return prev;

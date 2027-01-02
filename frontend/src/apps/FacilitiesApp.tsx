@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Wrench,
 } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -260,7 +260,15 @@ export function FacilitiesApp() {
     [memberships, activeTenantId]
   );
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const loadSeqRef = useRef(0);
+  const floorSeqRef = useRef(0);
+
   const resetAllState = useCallback(() => {
+    loadSeqRef.current += 1;
+    floorSeqRef.current += 1;
     setSummary(null);
     setCampuses([]);
     setBuildings([]);
@@ -270,23 +278,44 @@ export function FacilitiesApp() {
     setAssets([]);
     setMaintRequests([]);
     setAssignees([]);
+    setDepartments([]);
     setAuditEvents([]);
     setSelectedBuildingId("");
     setSelectedRoom(null);
     setRoomImpact(null);
     setSelectedMaint(null);
+    setRoomSearch("");
+    setRoomStatusFilter("");
+    setAssetSearch("");
+    setMaintStatusFilter("");
+    setMaintAssignedToMe(false);
+    setBldgCampusId("");
+    setRoomFloorId("");
+    setRoomDeptId("");
+    setRoomLinkAcadId("");
+    setLinkTargetAcadId("");
+    setAssetCampusId("");
+    setAssetBuildingId("");
+    setAssetRoomId("");
+    setReqCampusId("");
+    setReqBuildingId("");
+    setReqRoomId("");
+    setReqAssetId("");
+    setTrAssigneeId("");
     setErrorMsg(null);
     setFeedbackMsg(null);
     setConfirmState(null);
   }, []);
 
   const loadFloorsForBuilding = useCallback(async (buildingId: string) => {
-    if (!buildingId) {
+    const seq = ++floorSeqRef.current;
+    if (!activeTenantId || !buildingId) {
       setFloors([]);
       return;
     }
     try {
       const res = await fetchBuildingFloors(buildingId);
+      if (seq !== floorSeqRef.current) return;
       setFloors(res.items);
       const firstFloor = res.items[0];
       if (firstFloor) {
@@ -297,23 +326,39 @@ export function FacilitiesApp() {
         setRoomFloorId("");
       }
     } catch (err) {
-      setErrorMsg(formatFacilitiesApiError(err, "Failed to load floors."));
+      if (seq === floorSeqRef.current) {
+        setErrorMsg(formatFacilitiesApiError(err, "Failed to load floors."));
+      }
     }
-  }, []);
+  }, [activeTenantId]);
 
   const loadAll = useCallback(async () => {
-    if (!activeTenantId || !hasAnyAccess) return;
+    const seq = ++loadSeqRef.current;
+    const expectedScope = contextKey;
+    if (!activeTenantId || !hasAnyAccess) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setErrorMsg(null);
     try {
       const tasks: Promise<void>[] = [];
       if (canViewReports) {
-        tasks.push(fetchFacilitiesSummary().then(setSummary));
-        tasks.push(fetchFacilitiesAuditEvents({ limit: 40 }).then((r) => setAuditEvents(r.items)));
+        tasks.push(
+          fetchFacilitiesSummary().then((res) => {
+            if (seq === loadSeqRef.current && scopeKeyRef.current === expectedScope) setSummary(res);
+          })
+        );
+        tasks.push(
+          fetchFacilitiesAuditEvents({ limit: 40 }).then((r) => {
+            if (seq === loadSeqRef.current) setAuditEvents(r.items);
+          })
+        );
       }
       if (canViewCampuses) {
         tasks.push(
           fetchFacilityCampuses({ limit: 100 }).then((r) => {
+            if (seq !== loadSeqRef.current) return;
             setCampuses(r.items);
             const firstCampus = r.items[0];
             if (firstCampus) {
@@ -328,6 +373,7 @@ export function FacilitiesApp() {
       if (canViewBuildings) {
         tasks.push(
           fetchFacilityBuildings({ limit: 100 }).then((r) => {
+            if (seq !== loadSeqRef.current) return;
             setBuildings(r.items);
             const firstBldg = r.items[0];
             if (firstBldg) {
@@ -347,12 +393,15 @@ export function FacilitiesApp() {
             operational_status: roomStatusFilter,
             q: roomSearch || undefined,
             limit: 100,
-          }).then((r) => setRooms(r.items))
+          }).then((r) => {
+            if (seq === loadSeqRef.current) setRooms(r.items);
+          })
         );
       }
       if (canManageRooms) {
         tasks.push(
           fetchUnlinkedAcademicRooms().then((r) => {
+            if (seq !== loadSeqRef.current) return;
             setUnlinkedAcadRooms(r.items);
             const firstUnlinked = r.items[0];
             if (firstUnlinked) {
@@ -364,9 +413,9 @@ export function FacilitiesApp() {
       }
       if (canViewAssets) {
         tasks.push(
-          fetchFacilityAssets({ q: assetSearch || undefined, limit: 100 }).then((r) =>
-            setAssets(r.items)
-          )
+          fetchFacilityAssets({ q: assetSearch || undefined, limit: 100 }).then((r) => {
+            if (seq === loadSeqRef.current) setAssets(r.items);
+          })
         );
       }
       if (canViewMaint || canCreateMaint) {
@@ -375,12 +424,15 @@ export function FacilitiesApp() {
             status: maintStatusFilter,
             assigned_to_me: maintAssignedToMe || undefined,
             limit: 100,
-          }).then((r) => setMaintRequests(r.items))
+          }).then((r) => {
+            if (seq === loadSeqRef.current) setMaintRequests(r.items);
+          })
         );
       }
       if (canManageMaint) {
         tasks.push(
           fetchMaintenanceAssignees().then((r) => {
+            if (seq !== loadSeqRef.current) return;
             setAssignees(r.items);
             const firstAssignee = r.items[0];
             if (firstAssignee) {
@@ -390,15 +442,24 @@ export function FacilitiesApp() {
         );
       }
       if (hasPermission("department.view")) {
-        tasks.push(fetchDepartments().then(setDepartments));
+        tasks.push(
+          fetchDepartments().then((res) => {
+            if (seq === loadSeqRef.current) setDepartments(res);
+          })
+        );
       }
       await Promise.all(tasks);
     } catch (err) {
-      setErrorMsg(formatFacilitiesApiError(err, "Failed to load Campus Facilities."));
+      if (seq === loadSeqRef.current) {
+        setErrorMsg(formatFacilitiesApiError(err, "Failed to load Campus Facilities."));
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
+    contextKey,
     activeTenantId,
     assetSearch,
     canCreateMaint,
@@ -420,8 +481,11 @@ export function FacilitiesApp() {
 
   useEffect(() => {
     resetAllState();
-    loadAll();
-  }, [activeTenantId, loadAll, resetAllState]);
+  }, [contextKey, resetAllState]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
 
   useEffect(() => {
     if (selectedBuildingId && canViewBuildings) {

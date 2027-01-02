@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -14,7 +14,7 @@ import {
   UserCheck,
   Users,
 } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -232,7 +232,15 @@ export function HRApp() {
   const [fpStatus, setFpStatus] = useState<FacultyStatus>("active");
   const [fpEligibleTeaching, setFpEligibleTeaching] = useState<boolean>(true);
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const loadSeqRef = useRef(0);
+  const empDetailSeqRef = useRef(0);
+
   const resetAllState = useCallback(() => {
+    loadSeqRef.current += 1;
+    empDetailSeqRef.current += 1;
     setDepartments([]);
     setEmployees([]);
     setEmployeesTotal(0);
@@ -243,6 +251,20 @@ export function HRApp() {
     setSummaryReport(null);
     setAuditEvents([]);
     setMyProfile(null);
+    setEmpSearch("");
+    setEmpDeptFilter("");
+    setEmpTypeFilter("");
+    setEmpStatusFilter("");
+    setEmpOffset(0);
+    setFacSearch("");
+    setFacDeptFilter("");
+    setFacStatusFilter("");
+    setNewEmpDeptId("");
+    setNewEmpUserId("");
+    setNewEmpManagerId("");
+    setTransferDeptId("");
+    setFpEmpId("");
+    setFpEditingId(null);
     setErrorMsg(null);
     setFeedbackMsg(null);
     setConfirmState(null);
@@ -262,8 +284,9 @@ export function HRApp() {
   }, []);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const expectedScope = contextKey;
     if (!activeTenantId || !hasAnyAccess) {
-      resetAllState();
       setLoading(false);
       return;
     }
@@ -274,6 +297,7 @@ export function HRApp() {
       if (hasDirectoryAccess && hasPermission("department.view")) {
         tasks.push(
           fetchDepartments().then((items) => {
+            if (seq !== loadSeqRef.current || scopeKeyRef.current !== expectedScope) return;
             setDepartments(items);
             if (!newEmpDeptId && items[0]) setNewEmpDeptId(items[0].id);
           })
@@ -290,12 +314,17 @@ export function HRApp() {
             limit: 25,
             offset: empOffset,
           }).then((res) => {
+            if (seq !== loadSeqRef.current) return;
             setEmployees(res.items);
             setEmployeesTotal(res.total);
           })
         );
         if (canCreateEmp || canManageEmp) {
-          tasks.push(fetchHrLinkableUsers().then((res) => setLinkableUsers(res.items)));
+          tasks.push(
+            fetchHrLinkableUsers().then((res) => {
+              if (seq === loadSeqRef.current) setLinkableUsers(res.items);
+            })
+          );
         }
       }
       if (canViewFac) {
@@ -305,25 +334,44 @@ export function HRApp() {
             department_id: facDeptFilter || undefined,
             faculty_status: facStatusFilter,
             limit: 100,
-          }).then((res) => setFacultyList(res.items))
+          }).then((res) => {
+            if (seq === loadSeqRef.current) setFacultyList(res.items);
+          })
         );
       }
       if (canViewReports) {
-        tasks.push(fetchHrSummaryReport().then(setSummaryReport));
+        tasks.push(
+          fetchHrSummaryReport().then((res) => {
+            if (seq === loadSeqRef.current) setSummaryReport(res);
+          })
+        );
       }
       if (canViewHistory) {
-        tasks.push(fetchHrAuditEvents({ limit: 40 }).then((res) => setAuditEvents(res.items)));
+        tasks.push(
+          fetchHrAuditEvents({ limit: 40 }).then((res) => {
+            if (seq === loadSeqRef.current) setAuditEvents(res.items);
+          })
+        );
       }
       if (canViewSelf) {
-        tasks.push(fetchMyHrProfile().then(setMyProfile));
+        tasks.push(
+          fetchMyHrProfile().then((res) => {
+            if (seq === loadSeqRef.current) setMyProfile(res);
+          })
+        );
       }
       await Promise.all(tasks);
     } catch (err) {
-      setErrorMsg(formatHrApiError(err, "Failed to load HR workspace."));
+      if (seq === loadSeqRef.current) {
+        setErrorMsg(formatHrApiError(err, "Failed to load HR workspace."));
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
+    contextKey,
     activeTenantId,
     canCreateEmp,
     canManageEmp,
@@ -345,28 +393,36 @@ export function HRApp() {
     hasDirectoryAccess,
     hasPermission,
     newEmpDeptId,
-    resetAllState,
   ]);
 
   useEffect(() => {
     resetAllState();
-    loadAll();
-  }, [activeTenantId, loadAll, resetAllState]);
+  }, [contextKey, resetAllState]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
 
   const loadSelectedEmployee = useCallback(
     async (employeeId: string) => {
+      const seq = ++empDetailSeqRef.current;
       try {
         const detail = await fetchHrEmployeeDetail(employeeId);
+        if (seq !== empDetailSeqRef.current) return;
         setSelectedEmployee(detail);
         syncSelectedForms(detail);
         if (canViewHistory) {
           const hist = await fetchHrEmployeeHistory(employeeId);
-          setSelectedEmpHistory(hist.items);
+          if (seq === empDetailSeqRef.current) {
+            setSelectedEmpHistory(hist.items);
+          }
         } else {
           setSelectedEmpHistory([]);
         }
       } catch (err) {
-        setErrorMsg(formatHrApiError(err, "Unable to inspect employee record."));
+        if (seq === empDetailSeqRef.current) {
+          setErrorMsg(formatHrApiError(err, "Unable to inspect employee record."));
+        }
       }
     },
     [canViewHistory, syncSelectedForms]

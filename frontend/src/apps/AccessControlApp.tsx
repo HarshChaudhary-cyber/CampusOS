@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Building2,
   CheckCircle2,
@@ -13,7 +13,7 @@ import {
   UserCheck,
   Users,
 } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import { AuthApiError } from "@/lib/auth-client";
 import {
   approveTenantMember,
@@ -83,6 +83,11 @@ export function AccessControlApp() {
   const [deptCode, setDeptCode] = useState("");
   const [deptName, setDeptName] = useState("");
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const loadSeqRef = useRef(0);
+
   const canViewMembers = hasPermission("membership.view");
   const canInvite = hasPermission("membership.invite");
   const canApprove = hasPermission("membership.approve");
@@ -92,33 +97,68 @@ export function AccessControlApp() {
   const canManageDepts = hasPermission("department.manage");
   const canViewAudit = hasPermission("audit.view");
 
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setMembers([]);
+    setRolesCatalog([]);
+    setDepartments([]);
+    setAuditEvents([]);
+    setDevPreviewToken(null);
+    setAssignMembershipId("");
+    setInvScopeId("");
+    setAssignScopeId("");
+    setErrorMsg(null);
+  }, [contextKey]);
+
   const loadAuthorizedData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const expectedScope = contextKey;
     if (!user?.tenant_id) {
       setMembers([]);
+      setRolesCatalog([]);
       setDepartments([]);
       setAuditEvents([]);
+      setLoadingAdmin(false);
       return;
     }
     setLoadingAdmin(true);
     try {
       const tasks: Promise<void>[] = [];
       if (canViewMembers) {
-        tasks.push(fetchTenantMembers().then((m) => setMembers(m)));
+        tasks.push(
+          fetchTenantMembers().then((m) => {
+            if (seq === loadSeqRef.current && scopeKeyRef.current === expectedScope) setMembers(m);
+          })
+        );
       }
       if (hasPermission("role.view")) {
-        tasks.push(fetchRoleCatalog().then((r) => setRolesCatalog(r)));
+        tasks.push(
+          fetchRoleCatalog().then((r) => {
+            if (seq === loadSeqRef.current) setRolesCatalog(r);
+          })
+        );
       }
       if (canViewDepts) {
-        tasks.push(fetchDepartments().then((d) => setDepartments(d)));
+        tasks.push(
+          fetchDepartments().then((d) => {
+            if (seq === loadSeqRef.current) setDepartments(d);
+          })
+        );
       }
       if (canViewAudit) {
-        tasks.push(fetchTenantAuditEvents().then((a) => setAuditEvents(a)));
+        tasks.push(
+          fetchTenantAuditEvents().then((a) => {
+            if (seq === loadSeqRef.current) setAuditEvents(a);
+          })
+        );
       }
       await Promise.allSettled(tasks);
     } finally {
-      setLoadingAdmin(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingAdmin(false);
+      }
     }
-  }, [user?.tenant_id, canViewMembers, canViewDepts, canViewAudit, hasPermission]);
+  }, [contextKey, user?.tenant_id, canViewMembers, canViewDepts, canViewAudit, hasPermission]);
 
   useEffect(() => {
     void loadAuthorizedData();

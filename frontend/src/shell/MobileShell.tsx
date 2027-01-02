@@ -11,28 +11,20 @@ import {
   isModuleVisibleForPermissions,
 } from "@/apps/registry";
 import { useCampusTheme } from "@/components/ui/ThemeProvider";
+import { InstitutionScopedModuleHost } from "@/components/auth/InstitutionScopedModuleHost";
 import { ModuleIcon } from "@/shell/Dock";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
-import { AcademicsApp } from "@/apps/AcademicsApp";
-import { AdmissionsApp } from "@/apps/AdmissionsApp";
-import { CommsWorkflowsApp } from "@/apps/CommsWorkflowsApp";
-import { AttendanceApp } from "@/apps/AttendanceApp";
-import { ExaminationsApp } from "@/apps/ExaminationsApp";
-import { FinanceApp } from "@/apps/FinanceApp";
-import { HRApp } from "@/apps/HRApp";
-import { FacilitiesApp } from "@/apps/FacilitiesApp";
-import { PlacementApp } from "@/apps/PlacementApp";
-import { ResearchApp } from "@/apps/ResearchApp";
-import { SisApp } from "@/apps/SisApp";
-import { StudentServicesApp } from "@/apps/StudentServicesApp";
-import { EmptyState } from "@/components/ui/StatusStates";
+import { ErrorState } from "@/components/ui/StatusStates";
 
 interface MobileShellProps {
   user: AuthUserResponse | null;
   memberships: UserMembershipSummary[];
   onSelectInstitution: (membershipId: string) => void;
+  isSwitchingInstitution?: boolean;
+  switchError?: string | null;
+  onDismissSwitchError?: () => void;
   persona: DemoPersonaConfig;
   onSelectPersona: (id: DemoPersonaId) => void;
   apiProbe: ApiProbeState;
@@ -46,6 +38,9 @@ export function MobileShell({
   user,
   memberships,
   onSelectInstitution,
+  isSwitchingInstitution = false,
+  switchError = null,
+  onDismissSwitchError,
   persona,
   onSelectPersona,
   apiProbe,
@@ -134,6 +129,15 @@ export function MobileShell({
       </header>
 
       <main className="flex-1 overflow-auto p-3 pb-20">
+        {switchError && (
+          <div className="mb-3">
+            <ErrorState
+              title="Institution Switch Failed"
+              detail={switchError}
+              onRetry={onDismissSwitchError}
+            />
+          </div>
+        )}
         {activeModule === "overview" || (!activeModule && tab === "home") ? (
           <div className="space-y-3">
             <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-2">
@@ -186,95 +190,17 @@ export function MobileShell({
           <AccessControlApp />
         ) : activeModule === "account" ? (
           <AccountSecurityApp />
-        ) : activeModule === "academics" ? (
+        ) : activeModule && isSwitchingInstitution !== undefined ? (
           <div className="space-y-3">
             <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Academic Management (M3)"}
+              {selectedModDef?.title ?? activeModule}
             </h1>
-            <AcademicsApp />
+            <InstitutionScopedModuleHost
+              moduleId={activeModule}
+              fallbackTitle={selectedModDef?.title ?? activeModule}
+              fallbackDescription={`${selectedModDef?.description ?? ""} This module route is scaffolded for upcoming CampusOS implementation milestones.`}
+            />
           </div>
-        ) : activeModule === "admissions" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Admissions & Enrollment (M1)"}
-            </h1>
-            <AdmissionsApp />
-          </div>
-        ) : activeModule === "sis" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Student Information System (M2)"}
-            </h1>
-            <SisApp />
-          </div>
-        ) : activeModule === "attendance" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Attendance Management"}
-            </h1>
-            <AttendanceApp />
-          </div>
-        ) : activeModule === "examinations" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Examinations & Results"}
-            </h1>
-            <ExaminationsApp />
-          </div>
-        ) : activeModule === "finance" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Finance & Fees Management"}
-            </h1>
-            <FinanceApp />
-          </div>
-        ) : activeModule === "hr" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Faculty & HR Management"}
-            </h1>
-            <HRApp />
-          </div>
-        ) : activeModule === "facilities" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Campus Facilities & Maintenance"}
-            </h1>
-            <FacilitiesApp />
-          </div>
-        ) : activeModule === "placement" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Placement & Career Management"}
-            </h1>
-            <PlacementApp />
-          </div>
-        ) : activeModule === "student_services" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Student Services & Support"}
-            </h1>
-            <StudentServicesApp />
-          </div>
-        ) : activeModule === "research" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Research & Institutional Development"}
-            </h1>
-            <ResearchApp />
-          </div>
-        ) : activeModule === "communications" ? (
-          <div className="space-y-3">
-            <h1 className="text-sm font-bold">
-              {selectedModDef?.title ?? "Communication, Workflows & Analytics"}
-            </h1>
-            <CommsWorkflowsApp />
-          </div>
-        ) : activeModule && selectedModDef ? (
-          <EmptyState
-            title={selectedModDef.title}
-            description={`${selectedModDef.description} This module route is scaffolded for upcoming CampusOS implementation milestones.`}
-          />
         ) : tab === "modules" ? (
           <div className="space-y-2">
             <h1 className="text-sm font-bold">Module Foundation Catalog</h1>

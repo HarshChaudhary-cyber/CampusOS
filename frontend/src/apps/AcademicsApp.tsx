@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   BookOpen,
@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { OfferingsRegistrationTab } from "@/apps/academics/OfferingsRegistrationTab";
 import { TimetableWorkspaceTab } from "@/apps/academics/TimetableWorkspaceTab";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import { fetchDepartments } from "@/lib/access-client";
 import { AuthApiError } from "@/lib/auth-client";
 import {
@@ -76,7 +76,7 @@ interface PendingConfirmation {
 }
 
 const STATUS_BADGE_CLASSES: Record<string, string> = {
-  active: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+  active: "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/30",
   draft: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
   completed: "bg-[#2864E8]/15 text-[#2864E8] border-[#2864E8]/30",
   archived: "bg-slate-500/15 text-[var(--campus-muted)] border-slate-500/30",
@@ -249,6 +249,12 @@ export function AcademicsApp() {
   const [currCategory, setCurrCategory] = useState<CurriculumCategory>("core");
   const [currMandatory, setCurrMandatory] = useState(true);
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const dataSeqRef = useRef(0);
+  const curriculaSeqRef = useRef(0);
+
   const scopedDepartmentIds = useMemo(() => {
     if (!user) return null;
     const hasInstitutionGrant = user.active_roles.some(
@@ -269,7 +275,12 @@ export function AcademicsApp() {
   }, [departments, scopedDepartmentIds]);
 
   const loadAcademicData = useCallback(async () => {
-    if (!user?.tenant_id || availableTabs.length === 0) return;
+    const seq = ++dataSeqRef.current;
+    const expectedScope = contextKey;
+    if (!user?.tenant_id || availableTabs.length === 0) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setLoadError(null);
     try {
@@ -308,6 +319,8 @@ export function AcademicsApp() {
           : Promise.resolve([] as DepartmentItem[]),
       ]);
 
+      if (seq !== dataSeqRef.current || scopeKeyRef.current !== expectedScope) return;
+
       if (yearsRes) {
         setYears(yearsRes.items);
         const firstYear = yearsRes.items[0];
@@ -332,15 +345,20 @@ export function AcademicsApp() {
       }
       setDepartments(deptsRes);
     } catch (err) {
-      setLoadError(
-        err instanceof AuthApiError
-          ? err.message
-          : "Failed to load institutional academic structure."
-      );
+      if (seq === dataSeqRef.current) {
+        setLoadError(
+          err instanceof AuthApiError
+            ? err.message
+            : "Failed to load institutional academic structure."
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === dataSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
+    contextKey,
     user?.tenant_id,
     availableTabs.length,
     canViewStructure,
@@ -359,6 +377,8 @@ export function AcademicsApp() {
   ]);
 
   const loadCurriculaList = useCallback(async () => {
+    const seq = ++curriculaSeqRef.current;
+    const expectedScope = contextKey;
     if (!user?.tenant_id || !canViewCurricula) return;
     try {
       const parsedVersion = Number(curriculumVersionFilter);
@@ -371,19 +391,72 @@ export function AcademicsApp() {
           Number.isFinite(parsedSemester) && parsedSemester >= 1 ? parsedSemester : undefined,
         limit: 100,
       });
-      setCurricula(res.items);
+      if (seq === curriculaSeqRef.current && scopeKeyRef.current === expectedScope) {
+        setCurricula(res.items);
+      }
     } catch (err) {
-      setErrorMsg(
-        err instanceof AuthApiError ? err.message : "Failed to load program curriculum."
-      );
+      if (seq === curriculaSeqRef.current) {
+        setErrorMsg(
+          err instanceof AuthApiError ? err.message : "Failed to load program curriculum."
+        );
+      }
     }
   }, [
+    contextKey,
     user?.tenant_id,
     canViewCurricula,
     selectedProgramId,
     curriculumVersionFilter,
     curriculumSemesterFilter,
   ]);
+
+  useEffect(() => {
+    dataSeqRef.current += 1;
+    curriculaSeqRef.current += 1;
+    setBusy(false);
+    setLoadError(null);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setPendingConfirm(null);
+    setYears([]);
+    setTerms([]);
+    setPrograms([]);
+    setCourses([]);
+    setCurricula([]);
+    setDepartments([]);
+    setSearchQuery("");
+    setStatusFilter("");
+    setYearFilterId("");
+    setDepartmentFilterId("");
+    setDegreeFilter("");
+    setCourseTypeFilter("");
+    setSelectedProgramId("");
+    setCurriculumVersionFilter("1");
+    setCurriculumSemesterFilter("");
+    setEditingYearId(null);
+    setYearName("");
+    setYearCode("");
+    setYearStart("");
+    setYearEnd("");
+    setEditingTermId(null);
+    setTermYearId("");
+    setTermName("");
+    setTermCode("");
+    setTermStart("");
+    setTermEnd("");
+    setEditingProgramId(null);
+    setProgDeptId("");
+    setProgCode("");
+    setProgName("");
+    setProgDesc("");
+    setEditingCourseId(null);
+    setCourseDeptId("");
+    setCourseCode("");
+    setCourseTitle("");
+    setCourseDesc("");
+    setCurrCourseId("");
+    setCurrYearId("");
+  }, [contextKey]);
 
   useEffect(() => {
     void loadAcademicData();

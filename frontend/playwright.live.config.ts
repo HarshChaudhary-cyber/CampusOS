@@ -145,5 +145,15 @@ export default defineConfig({
       testMatch: /comms-workflows-live\.spec\.ts/,
       use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
     },
+    {
+      name: "context-switch-live-desktop",
+      testMatch: /context-switch-live\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "context-switch-live-mobile",
+      testMatch: /context-switch-live\.spec\.ts/,
+      use: { ...devices["Pixel 5"], viewport: { width: 390, height: 844 } },
+    },
   ],
 });

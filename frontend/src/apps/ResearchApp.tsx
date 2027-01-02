@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -178,13 +178,42 @@ export function ResearchApp() {
   const [reports, setReports] = useState<ResearchReportsResponse | null>(null);
   const [auditEvents, setAuditEvents] = useState<ResearchAuditEventItem[]>([]);
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const hasInstitution = Boolean(user?.tenant_id);
   const refreshSeq = useRef(0);
   const projIdRef = useRef<string | null>(null);
   const propIdRef = useRef<string | null>(null);
   const awardIdRef = useRef<string | null>(null);
-  projIdRef.current = selectedProjectDetail?.project.id ?? null;
-  propIdRef.current = selectedProposalDetail?.proposal.id ?? null;
-  awardIdRef.current = selectedAwardDetail?.award.id ?? null;
+  projIdRef.current = selectedProjectDetail?.project?.id ?? null;
+  propIdRef.current = selectedProposalDetail?.proposal?.id ?? null;
+  awardIdRef.current = selectedAwardDetail?.award?.id ?? null;
+
+  useEffect(() => {
+    refreshSeq.current += 1;
+    setBusy(false);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setDepartments([]);
+    setAcademicOptions({ programs: [], terms: [] });
+    setCandidates([]);
+    setProjects([]);
+    setProjectFilters({ status: "", department_id: "", search: "" });
+    setSelectedProjectDetail(null);
+    setSelectedTeamMembers([]);
+    setProposals([]);
+    setSelectedProposalDetail(null);
+    setAwards([]);
+    setSelectedAwardDetail(null);
+    setMilestones([]);
+    setPublications([]);
+    setReports(null);
+    setAuditEvents([]);
+    projIdRef.current = null;
+    propIdRef.current = null;
+    awardIdRef.current = null;
+  }, [contextKey]);
 
   useEffect(() => {
     const firstTab = availableTabs[0];
@@ -194,17 +223,18 @@ export function ResearchApp() {
   }, [availableTabs, activeTab]);
 
   const loadWorkspace = useCallback(async () => {
-    if (!hasAnyAccess) {
+    const seq = ++refreshSeq.current;
+    const expectedScope = contextKey;
+    if (!hasInstitution || !hasAnyAccess) {
       setLoading(false);
       return;
     }
-    const seq = ++refreshSeq.current;
     setLoading(true);
     setErrorMsg(null);
     try {
       const tasks: Promise<void>[] = [
         fetchResearchDepartments().then((d) => {
-          if (seq === refreshSeq.current) setDepartments(d);
+          if (seq === refreshSeq.current && scopeKeyRef.current === expectedScope) setDepartments(d);
         }),
         fetchResearchAcademicOptions().then((opts) => {
           if (seq === refreshSeq.current) setAcademicOptions(opts);
@@ -238,7 +268,7 @@ export function ResearchApp() {
                 setSelectedProjectDetail(det);
                 setSelectedTeamMembers(det.team_members);
               }
-            } else {
+            } else if (seq === refreshSeq.current) {
               setSelectedProjectDetail(null);
               setSelectedTeamMembers([]);
             }
@@ -257,7 +287,7 @@ export function ResearchApp() {
             if (targetId) {
               const det = await fetchResearchProposalDetail(targetId);
               if (seq === refreshSeq.current) setSelectedProposalDetail(det);
-            } else {
+            } else if (seq === refreshSeq.current) {
               setSelectedProposalDetail(null);
             }
           })
@@ -275,7 +305,7 @@ export function ResearchApp() {
             if (targetId) {
               const det = await fetchResearchFundingAwardDetail(targetId);
               if (seq === refreshSeq.current) setSelectedAwardDetail(det);
-            } else {
+            } else if (seq === refreshSeq.current) {
               setSelectedAwardDetail(null);
             }
           })
@@ -323,6 +353,8 @@ export function ResearchApp() {
       if (seq === refreshSeq.current) setLoading(false);
     }
   }, [
+    contextKey,
+    hasInstitution,
     hasAnyAccess,
     canCreateProjects,
     canManageTeam,
@@ -334,7 +366,9 @@ export function ResearchApp() {
     canViewPublications,
     canViewReports,
     canViewAudit,
-    projectFilters,
+    projectFilters.status,
+    projectFilters.department_id,
+    projectFilters.search,
   ]);
 
   useEffect(() => {
@@ -355,6 +389,24 @@ export function ResearchApp() {
       setBusy(false);
     }
   };
+
+  if (!user) {
+    return (
+      <AccessDeniedState
+        title="Sign in required"
+        detail="Sign in to access Research & Institutional Development."
+      />
+    );
+  }
+
+  if (!hasInstitution) {
+    return (
+      <EmptyState
+        title="No Active Institution Selected"
+        description="Select an active university in the System Bar to access Research & Institutional Development."
+      />
+    );
+  }
 
   if (!hasAnyAccess) {
     return (

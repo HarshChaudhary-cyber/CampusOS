@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -126,6 +126,11 @@ export function StudentServicesApp() {
     search: "",
   });
 
+  const contextKey = getInstitutionScopeKey(user);
+  const prevContextKeyRef = useRef(contextKey);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
+  const hasInstitution = Boolean(user?.tenant_id);
   const refreshSeq = useRef(0);
   const myDetailIdRef = useRef<string | null>(null);
   const staffDetailIdRef = useRef<string | null>(null);
@@ -135,6 +140,37 @@ export function StudentServicesApp() {
   staffDeptIdRef.current = staffDetail?.request.department_id ?? undefined;
 
   useEffect(() => {
+    if (prevContextKeyRef.current === contextKey) return;
+    const hadInstitution = !prevContextKeyRef.current.endsWith(":none:none");
+    prevContextKeyRef.current = contextKey;
+    if (!hadInstitution) return;
+    refreshSeq.current += 1;
+    setBusy(false);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setDepartments([]);
+    setCategories([]);
+    setMyRequests([]);
+    setMyStatusFilter("");
+    setMyDetail(null);
+    setStaffRequests([]);
+    setStaffDetail(null);
+    setAssignees([]);
+    setSummary(null);
+    setAuditEvents([]);
+    setStaffFilters({
+      status: "",
+      category_id: "",
+      priority: "",
+      unassigned_only: false,
+      search: "",
+    });
+    myDetailIdRef.current = null;
+    staffDetailIdRef.current = null;
+    staffDeptIdRef.current = undefined;
+  }, [contextKey]);
+
+  useEffect(() => {
     const firstTab = availableTabs[0];
     if (firstTab && !availableTabs.some((t) => t.id === activeTab)) {
       setActiveTab(firstTab.id);
@@ -142,11 +178,12 @@ export function StudentServicesApp() {
   }, [availableTabs, activeTab]);
 
   const loadWorkspace = useCallback(async () => {
-    if (!hasAnyAccess) {
+    const seq = ++refreshSeq.current;
+    const expectedScope = contextKey;
+    if (!hasInstitution || !hasAnyAccess) {
       setLoading(false);
       return;
     }
-    const seq = ++refreshSeq.current;
     setLoading(true);
     setErrorMsg(null);
     try {
@@ -154,7 +191,7 @@ export function StudentServicesApp() {
       if (canViewCategories || canSelfView) {
         tasks.push(
           fetchServiceCategories({ include_inactive: isStaffMode, limit: 100 }).then((res) => {
-            if (seq === refreshSeq.current) setCategories(res.items);
+            if (seq === refreshSeq.current && scopeKeyRef.current === expectedScope) setCategories(res.items);
           })
         );
       }
@@ -175,7 +212,7 @@ export function StudentServicesApp() {
               const first = await fetchMyServiceRequestDetail(firstItem.id);
               if (seq === refreshSeq.current) setMyDetail(first);
             } else if (res.items.length === 0) {
-              setMyDetail(null);
+              if (seq === refreshSeq.current) setMyDetail(null);
             }
           })
         );
@@ -213,7 +250,7 @@ export function StudentServicesApp() {
               const first = await fetchStaffServiceRequestDetail(firstItem.id);
               if (seq === refreshSeq.current) setStaffDetail(first);
             } else if (res.items.length === 0) {
-              setStaffDetail(null);
+              if (seq === refreshSeq.current) setStaffDetail(null);
             }
           })
         );
@@ -250,13 +287,19 @@ export function StudentServicesApp() {
       }
     }
   }, [
+    contextKey,
+    hasInstitution,
     hasAnyAccess,
     canViewCategories,
     canSelfView,
     isStaffMode,
     myStatusFilter,
     canViewQueue,
-    staffFilters,
+    staffFilters.status,
+    staffFilters.category_id,
+    staffFilters.priority,
+    staffFilters.unassigned_only,
+    staffFilters.search,
     canAssign,
     canViewReport,
     canViewAudit,
@@ -286,6 +329,15 @@ export function StudentServicesApp() {
       <AccessDeniedState
         title="Sign in required"
         detail="Authenticate with your university account to access Student Services & Support."
+      />
+    );
+  }
+
+  if (!hasInstitution) {
+    return (
+      <EmptyState
+        title="No Active Institution Selected"
+        description="Select an active university in the System Bar to access Student Services & Support."
       />
     );
   }

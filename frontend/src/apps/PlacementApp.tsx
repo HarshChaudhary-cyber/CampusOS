@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { useAuth } from "@/components/auth/AuthProvider";
+import { getInstitutionScopeKey, useAuth } from "@/components/auth/AuthProvider";
 import {
   AccessDeniedState,
   EmptyState,
@@ -149,6 +149,9 @@ export function PlacementApp() {
   const [myOffers, setMyOffers] = useState<PlacementOfferItem[]>([]);
   const [myOutcomes, setMyOutcomes] = useState<PlacementOutcomeItem[]>([]);
 
+  const contextKey = getInstitutionScopeKey(user);
+  const scopeKeyRef = useRef(contextKey);
+  scopeKeyRef.current = contextKey;
   const seqRef = useRef(0);
 
   const visibleTabs = useMemo(() => {
@@ -206,6 +209,8 @@ export function PlacementApp() {
   }, [visibleTabs, activeTab]);
 
   useEffect(() => {
+    seqRef.current += 1;
+    setBusy(false);
     setSummary(null);
     setEmployers([]);
     setOpportunities([]);
@@ -215,55 +220,116 @@ export function PlacementApp() {
     setOffers([]);
     setOutcomes([]);
     setAuditEvents([]);
+    setPrograms([]);
+    setStagesByOpp({});
     setMyApplications([]);
     setMyInterviews([]);
     setMyOffers([]);
     setMyOutcomes([]);
+    setPendingConfirm(null);
     setErrorMsg(null);
     setStatusMsg(null);
     setLoadError(null);
-  }, [user?.tenant_id, user?.id]);
+  }, [contextKey]);
 
   const loadAll = useCallback(async () => {
-    if (!user?.tenant_id || !hasAnyPlacementAccess) return;
     const reqId = ++seqRef.current;
+    const expectedScope = contextKey;
+    if (!user?.tenant_id || !hasAnyPlacementAccess) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setLoadError(null);
     try {
       const jobs: Promise<void>[] = [];
       if (canViewReports) {
-        jobs.push(fetchPlacementSummary().then(setSummary));
-        jobs.push(fetchPlacementOutcomes({ limit: 50 }).then((r) => setOutcomes(r.items)));
+        jobs.push(
+          fetchPlacementSummary().then((res) => {
+            if (reqId === seqRef.current && scopeKeyRef.current === expectedScope) setSummary(res);
+          })
+        );
+        jobs.push(
+          fetchPlacementOutcomes({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setOutcomes(r.items);
+          })
+        );
         if (canViewAudit) {
-          jobs.push(fetchPlacementAuditEvents({ limit: 40 }).then((r) => setAuditEvents(r.items)));
+          jobs.push(
+            fetchPlacementAuditEvents({ limit: 40 }).then((r) => {
+              if (reqId === seqRef.current) setAuditEvents(r.items);
+            })
+          );
         }
       }
       if (canViewEmployers) {
-        jobs.push(fetchEmployers({ limit: 50 }).then((r) => setEmployers(r.items)));
+        jobs.push(
+          fetchEmployers({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setEmployers(r.items);
+          })
+        );
       }
       if (canViewOpportunities || (!isStaffUser && canSelfView)) {
-        jobs.push(fetchOpportunities({ limit: 50 }).then((r) => setOpportunities(r.items)));
+        jobs.push(
+          fetchOpportunities({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setOpportunities(r.items);
+          })
+        );
       }
       if (canViewDrives || (!isStaffUser && canSelfView)) {
-        jobs.push(fetchDrives({ limit: 50 }).then((r) => setDrives(r.items)));
+        jobs.push(
+          fetchDrives({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setDrives(r.items);
+          })
+        );
       }
       if (canViewApps) {
-        jobs.push(fetchPlacementApplications({ limit: 50 }).then((r) => setApplications(r.items)));
-        jobs.push(fetchPlacementInterviews({ limit: 50 }).then((r) => setInterviews(r.items)));
-        jobs.push(fetchPlacementOffers({ limit: 50 }).then((r) => setOffers(r.items)));
+        jobs.push(
+          fetchPlacementApplications({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setApplications(r.items);
+          })
+        );
+        jobs.push(
+          fetchPlacementInterviews({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setInterviews(r.items);
+          })
+        );
+        jobs.push(
+          fetchPlacementOffers({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setOffers(r.items);
+          })
+        );
       }
       if (isStaffUser && canViewPrograms) {
         jobs.push(
           fetchPrograms({ limit: 100 })
-            .then((r) => setPrograms(r.items))
+            .then((r) => {
+              if (reqId === seqRef.current) setPrograms(r.items);
+            })
             .catch(() => {})
         );
       }
       if (!isStaffUser && canSelfView) {
-        jobs.push(fetchMyApplications({ limit: 50 }).then((r) => setMyApplications(r.items)));
-        jobs.push(fetchMyInterviews({ limit: 50 }).then((r) => setMyInterviews(r.items)));
-        jobs.push(fetchMyOffers({ limit: 50 }).then((r) => setMyOffers(r.items)));
-        jobs.push(fetchMyOutcomes({ limit: 50 }).then((r) => setMyOutcomes(r.items)));
+        jobs.push(
+          fetchMyApplications({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setMyApplications(r.items);
+          })
+        );
+        jobs.push(
+          fetchMyInterviews({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setMyInterviews(r.items);
+          })
+        );
+        jobs.push(
+          fetchMyOffers({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setMyOffers(r.items);
+          })
+        );
+        jobs.push(
+          fetchMyOutcomes({ limit: 50 }).then((r) => {
+            if (reqId === seqRef.current) setMyOutcomes(r.items);
+          })
+        );
       }
       await Promise.all(jobs);
     } catch (err) {
@@ -275,6 +341,7 @@ export function PlacementApp() {
       }
     }
   }, [
+    contextKey,
     user?.tenant_id,
     hasAnyPlacementAccess,
     isStaffUser,

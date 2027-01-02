@@ -15,6 +15,7 @@ import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import { probeBackendFoundation } from "@/lib/api-client";
 import { getModuleByKey, isModuleVisibleForPermissions } from "@/apps/registry";
 import { useAuth } from "@/components/auth/AuthProvider";
+import { InstitutionScopedModuleHost } from "@/components/auth/InstitutionScopedModuleHost";
 import { SystemBar } from "@/shell/SystemBar";
 import { Dock, ModuleIcon } from "@/shell/Dock";
 import { AppLauncher } from "@/shell/AppLauncher";
@@ -25,23 +26,19 @@ import { MobileShell } from "@/shell/MobileShell";
 import { WorkspaceOverviewApp } from "@/apps/WorkspaceOverviewApp";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
 import { AccessControlApp } from "@/apps/AccessControlApp";
-import { AcademicsApp } from "@/apps/AcademicsApp";
-import { AdmissionsApp } from "@/apps/AdmissionsApp";
-import { CommsWorkflowsApp } from "@/apps/CommsWorkflowsApp";
-import { AttendanceApp } from "@/apps/AttendanceApp";
-import { ExaminationsApp } from "@/apps/ExaminationsApp";
-import { FinanceApp } from "@/apps/FinanceApp";
-import { HRApp } from "@/apps/HRApp";
-import { FacilitiesApp } from "@/apps/FacilitiesApp";
-import { PlacementApp } from "@/apps/PlacementApp";
-import { ResearchApp } from "@/apps/ResearchApp";
-import { SisApp } from "@/apps/SisApp";
-import { StudentServicesApp } from "@/apps/StudentServicesApp";
-import { EmptyState } from "@/components/ui/StatusStates";
+import { ErrorState } from "@/components/ui/StatusStates";
 
 export function DesktopShell() {
   const router = useRouter();
-  const { user, memberships, selectInstitution, logout } = useAuth();
+  const {
+    user,
+    memberships,
+    isSwitchingInstitution,
+    switchError,
+    clearSwitchError,
+    selectInstitution,
+    logout,
+  } = useAuth();
   const [personaId, setPersonaId] = useState<DemoPersonaId>("student");
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>("General");
   const [isMobile, setIsMobile] = useState(false);
@@ -201,12 +198,22 @@ export function DesktopShell() {
     router.replace("/login");
   };
 
+  const handleSelectInstitution = useCallback(
+    (membershipId: string) => {
+      void selectInstitution(membershipId).catch(() => {});
+    },
+    [selectInstitution]
+  );
+
   if (isMobile) {
     return (
       <MobileShell
         user={user}
         memberships={memberships}
-        onSelectInstitution={(id) => void selectInstitution(id)}
+        onSelectInstitution={handleSelectInstitution}
+        isSwitchingInstitution={isSwitchingInstitution}
+        switchError={switchError}
+        onDismissSwitchError={clearSwitchError}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         apiProbe={apiProbe}
@@ -224,7 +231,7 @@ export function DesktopShell() {
       <SystemBar
         user={user}
         memberships={memberships}
-        onSelectInstitution={(id) => void selectInstitution(id)}
+        onSelectInstitution={handleSelectInstitution}
         persona={persona}
         onSelectPersona={handleSelectPersona}
         activeWorkspace={activeWorkspace}
@@ -245,6 +252,13 @@ export function DesktopShell() {
         aria-label={`${activeWorkspace} Workspace Desktop`}
       >
         <div className="max-w-4xl space-y-4">
+          {switchError && (
+            <ErrorState
+              title="Institution Switch Failed"
+              detail={switchError}
+              onRetry={clearSwitchError}
+            />
+          )}
           <div className="p-5 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]/90 backdrop-blur-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -327,34 +341,11 @@ export function DesktopShell() {
                 <AccessControlApp />
               ) : win.moduleId === "account" ? (
                 <AccountSecurityApp />
-              ) : win.moduleId === "academics" ? (
-                <AcademicsApp />
-              ) : win.moduleId === "admissions" ? (
-                <AdmissionsApp />
-              ) : win.moduleId === "sis" ? (
-                <SisApp />
-              ) : win.moduleId === "attendance" ? (
-                <AttendanceApp />
-              ) : win.moduleId === "examinations" ? (
-                <ExaminationsApp />
-              ) : win.moduleId === "finance" ? (
-                <FinanceApp />
-              ) : win.moduleId === "hr" ? (
-                <HRApp />
-              ) : win.moduleId === "facilities" ? (
-                <FacilitiesApp />
-              ) : win.moduleId === "placement" ? (
-                <PlacementApp />
-              ) : win.moduleId === "student_services" ? (
-                <StudentServicesApp />
-              ) : win.moduleId === "research" ? (
-                <ResearchApp />
-              ) : win.moduleId === "communications" ? (
-                <CommsWorkflowsApp />
               ) : (
-                <EmptyState
-                  title={modDef?.title ?? win.title}
-                  description={`${modDef?.description ?? ""} Full module functionality will be implemented in subsequent CampusOS releases.`}
+                <InstitutionScopedModuleHost
+                  moduleId={win.moduleId}
+                  fallbackTitle={modDef?.title ?? win.title}
+                  fallbackDescription={`${modDef?.description ?? ""} Full module functionality will be implemented in subsequent CampusOS releases.`}
                 />
               )}
             </WindowHost>
