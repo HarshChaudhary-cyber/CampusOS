@@ -14,7 +14,7 @@ from app.modules.access.catalog import (
     ROLE_PERMISSION_MATRIX,
 )
 from app.modules.access.evaluator import ResourceTarget, evaluate_institutional_authorization
-from app.modules.comms_workflows.analytics_service import AnalyticsService
+from app.modules.comms_workflows.analytics_service import METRIC_DEFINITIONS, AnalyticsService
 from app.modules.comms_workflows.helpers import (
     canonical_workflow_timestamp,
     has_cwf_permission,
@@ -315,3 +315,164 @@ def test_cwf_022r_orchestration_sanitization_snapshots_and_analytics_intersectio
         multi_dept_hod, "finance.report.view", (dept_cs, dept_me)
     )
     assert not ok_fin and scoped_fin == ()
+
+
+@pytest.mark.asyncio
+async def test_cwf_023r3_placement_metric_and_domain_analytics_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify placement outcome status definition, domain permission gating, and scope narrowing."""
+    placed_def = next(
+        m for m in METRIC_DEFINITIONS if m.key == "placement.verified_outcomes"
+    )
+    assert "verification_status = 'verified'" in placed_def.formula
+    assert "verified_placed" not in placed_def.formula
+
+    tid = uuid.uuid4()
+    dept_cs = uuid.uuid4()
+    dept_me = uuid.uuid4()
+    uid = uuid.uuid4()
+    svc = AnalyticsService(None)  # type: ignore[arg-type]
+
+    # 1. Institution analytics WITHOUT comms.announcement.view -> unavailable
+    inst_no_ann = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="inst-no-ann@alpha.edu",
+        roles=(RoleBinding(role=RoleKey.UNIVERSITY_ADMIN, scope_type=PermissionScope.INSTITUTION),),
+        membership_status="active",
+        permissions=frozenset(
+            p
+            for p in ROLE_PERMISSION_MATRIX[RoleKey.UNIVERSITY_ADMIN]
+            if p != "comms.announcement.view"
+        ),
+    )
+    ok_ann, ann_depts = svc._authorized_depts_for_domain_perm(
+        inst_no_ann, "comms.announcement.view", ()
+    )
+    assert not ok_ann and ann_depts == ()
+
+    # 2. Institution analytics WITHOUT workflow.report.view
+    # (real PLACEMENT_STAFF / STUDENT_SUPPORT_STAFF)
+    for role_key in (RoleKey.PLACEMENT_STAFF, RoleKey.STUDENT_SUPPORT_STAFF):
+        staff_ident = UserIdentity(
+            user_id=uid,
+            tenant_id=tid,
+            email=f"{role_key.value}@alpha.edu",
+            roles=(RoleBinding(role=role_key, scope_type=PermissionScope.INSTITUTION),),
+            membership_status="active",
+            permissions=frozenset(ROLE_PERMISSION_MATRIX[role_key]),
+        )
+        ok_wf, wf_depts = svc._authorized_depts_for_domain_perm(
+            staff_ident, "workflow.report.view", ()
+        )
+        assert not ok_wf and wf_depts == ()
+        ok_ann_staff, ann_staff_depts = svc._authorized_depts_for_domain_perm(
+            staff_ident, "comms.announcement.view", ()
+        )
+        assert ok_ann_staff and ann_staff_depts == ()
+
+    # 3. Institution analytics + department-only domain role narrows to that department
+    narrowed_actor = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="mixed-scope@alpha.edu",
+        roles=(
+            RoleBinding(role=RoleKey.PLACEMENT_STAFF, scope_type=PermissionScope.INSTITUTION),
+            RoleBinding(
+                role=RoleKey.DEPARTMENT_HEAD,
+                scope_type=PermissionScope.DEPARTMENT,
+                scope_id=dept_cs,
+            ),
+        ),
+        membership_status="active",
+        permissions=frozenset(ROLE_PERMISSION_MATRIX[RoleKey.PLACEMENT_STAFF])
+        | frozenset(ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]),
+    )
+    ok_wf_narrow, wf_narrow_depts = svc._authorized_depts_for_domain_perm(
+        narrowed_actor, "workflow.report.view", ()
+    )
+    assert ok_wf_narrow and wf_narrow_depts == (dept_cs,)
+
+    # 4. Department-scoped analytics (CS) with matching CS vs mismatched ME domain permission
+    cs_hod = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="hod-cs@alpha.edu",
+        roles=(
+            RoleBinding(
+                role=RoleKey.DEPARTMENT_HEAD,
+                scope_type=PermissionScope.DEPARTMENT,
+                scope_id=dept_cs,
+            ),
+        ),
+        membership_status="active",
+        permissions=frozenset(ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]),
+    )
+    assert svc._authorized_depts_for_domain_perm(cs_hod, "comms.announcement.view", (dept_cs,)) == (
+        True,
+        (dept_cs,),
+    )
+    assert svc._authorized_depts_for_domain_perm(cs_hod, "workflow.report.view", (dept_cs,)) == (
+        True,
+        (dept_cs,),
+    )
+    assert svc._authorized_depts_for_domain_perm(cs_hod, "comms.announcement.view", (dept_me,)) == (
+        False,
+        (),
+    )
+    assert svc._authorized_depts_for_domain_perm(cs_hod, "workflow.report.view", (dept_me,)) == (
+        False,
+        (),
+    )
+
+    # 5. Institution-wide authorized admin
+    admin_ident = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="admin@alpha.edu",
+        roles=(RoleBinding(role=RoleKey.UNIVERSITY_ADMIN, scope_type=PermissionScope.INSTITUTION),),
+        membership_status="active",
+        permissions=frozenset(ROLE_PERMISSION_MATRIX[RoleKey.UNIVERSITY_ADMIN]),
+    )
+    assert svc._authorized_depts_for_domain_perm(admin_ident, "comms.announcement.view", ()) == (
+        True,
+        (),
+    )
+    assert svc._authorized_depts_for_domain_perm(admin_ident, "workflow.report.view", ()) == (
+        True,
+        (),
+    )
+
+    # 6. Domain permissions WITHOUT analytics.* permissions -> 403 ANALYTICS_ACCESS_DENIED
+    denials: list[str] = []
+
+    async def _fake_denial(*args: object, **kwargs: object) -> None:
+        denials.append(str(kwargs.get("action", "")))
+
+    monkeypatch.setattr(
+        "app.modules.comms_workflows.analytics_service.record_authz_denial",
+        _fake_denial,
+    )
+    domain_only = UserIdentity(
+        user_id=uid,
+        tenant_id=tid,
+        email="domain-only@alpha.edu",
+        roles=(
+            RoleBinding(
+                role=RoleKey.DEPARTMENT_HEAD,
+                scope_type=PermissionScope.DEPARTMENT,
+                scope_id=dept_cs,
+            ),
+        ),
+        membership_status="active",
+        permissions=frozenset({"comms.announcement.view", "workflow.report.view"}),
+    )
+    with pytest.raises(CampusOSError) as exc_info:
+        await svc.get_dashboard(
+            tenant_context=type("TC", (), {"tenant_id": tid, "tenant_slug": "alpha"})(),  # type: ignore[arg-type]
+            identity=domain_only,
+        )
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.code == "ANALYTICS_ACCESS_DENIED"
+    assert denials == ["analytics.dashboard.denied"]

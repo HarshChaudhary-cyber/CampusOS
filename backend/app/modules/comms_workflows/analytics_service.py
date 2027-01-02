@@ -16,7 +16,6 @@ from app.modules.access.dependencies import record_authz_denial
 from app.modules.admissions.models import AdmissionCycle, AdmissionCycleProgram, Application
 from app.modules.attendance.models import AttendanceRecord, AttendanceSession
 from app.modules.comms_workflows.helpers import (
-    actor_department_ids,
     has_cwf_permission,
     resolve_cwf_scope,
 )
@@ -103,7 +102,7 @@ METRIC_DEFINITIONS: tuple[MetricDefinitionItem, ...] = (
         key="placement.verified_outcomes",
         category="placement",
         label="Verified Placements",
-        formula="COUNT(placement_outcomes) WHERE verification_status = 'verified_placed'",
+        formula="COUNT(placement_outcomes) WHERE verification_status = 'verified'",
         unit="count",
     ),
     MetricDefinitionItem(
@@ -164,6 +163,8 @@ class AnalyticsService:
         - Otherwise, intersects `requested_depts` (if any) with the actor's DEPARTMENT bindings
           for `perm` so no unauthorized department is ever queried or aggregated.
         """
+        if perm not in identity.permissions:
+            return (False, ())
         if has_cwf_permission(identity, perm, None, allow_institution=True):
             return (True, requested_depts)
 
@@ -187,7 +188,11 @@ class AnalyticsService:
         since_dt = datetime.now(UTC) - timedelta(days=bounded_days)
 
         has_inst, inst_wide, _ = resolve_cwf_scope(identity, "analytics.institution.view")
+        if "analytics.institution.view" not in identity.permissions:
+            has_inst, inst_wide = False, False
         has_dept, dept_inst, dept_ids = resolve_cwf_scope(identity, "analytics.department.view")
+        if "analytics.department.view" not in identity.permissions:
+            has_dept, dept_inst, dept_ids = False, False, frozenset()
         has_self = "analytics.self.view" in identity.permissions
 
         if has_inst and inst_wide:
@@ -968,7 +973,7 @@ class AnalyticsService:
             )
             pout_q = select(func.count(PlacementOutcome.id)).where(
                 PlacementOutcome.tenant_id == tenant_id,
-                PlacementOutcome.verification_status == "verified_placed",
+                PlacementOutcome.verification_status == "verified",
             )
             if plc_depts:
                 # Strictly department-owned opportunities only; campus-wide opportunities
@@ -1100,136 +1105,154 @@ class AnalyticsService:
                 )
             )
 
-        # 11. Announcement Engagement
-        ann_depts = dept_ids if dept_ids else ()
-        if not ann_depts and not has_cwf_permission(
-            identity, "analytics.institution.view", None, allow_institution=True
-        ):
-            ann_depts = actor_department_ids(identity)
-        ann_q = select(func.count(CommsAnnouncement.id)).where(
-            CommsAnnouncement.tenant_id == tenant_id,
-            CommsAnnouncement.status == "published",
+        # 11. Announcement Engagement (strictly protected by comms.announcement.view)
+        ann_ok, ann_depts = self._authorized_depts_for_domain_perm(
+            identity, "comms.announcement.view", dept_ids
         )
-        ack_q = (
-            select(
-                func.count(CommsAnnouncementRead.id),
-                func.coalesce(
-                    func.sum(
-                        case((CommsAnnouncementRead.acknowledged_at.is_not(None), 1), else_=0)
-                    ),
-                    0,
-                ),
-            )
-            .join(
-                CommsAnnouncement,
-                and_(
-                    CommsAnnouncement.tenant_id == CommsAnnouncementRead.tenant_id,
-                    CommsAnnouncement.id == CommsAnnouncementRead.announcement_id,
-                ),
-            )
-            .where(CommsAnnouncementRead.tenant_id == tenant_id)
-        )
-        if ann_depts:
-            # Exclude institution-wide notices so department metrics never report
-            # institution-wide reads or notices under a 'department' scope label.
-            dept_ann_filter = or_(
-                CommsAnnouncement.department_id.in_(ann_depts),
-                and_(
-                    CommsAnnouncement.audience_scope == "program",
-                    exists(
-                        select(1)
-                        .select_from(Program)
-                        .where(
-                            Program.tenant_id == CommsAnnouncement.tenant_id,
-                            Program.id == CommsAnnouncement.program_id,
-                            Program.department_id.in_(ann_depts),
-                        )
-                    ),
-                ),
-            )
-            ann_q = ann_q.where(dept_ann_filter)
-            ack_q = ack_q.where(dept_ann_filter)
-        ack_row = (await db.execute(ack_q)).one()
-        sections.append(
-            AnalyticsCategorySection(
-                category="announcements",
-                title="Announcement Engagement",
-                available=True,
-                scope="department" if ann_depts else "institution",
-                metrics={
-                    "published_count": int((await db.execute(ann_q)).scalar_one()),
-                    "total_reads": int(ack_row[0] or 0),
-                    "total_acknowledgements": int(ack_row[1] or 0),
-                },
-            )
-        )
-
-        # 12. Workflow Backlog & Turnaround
-        wf_depts = dept_ids if dept_ids else ()
-        if not wf_depts and not has_cwf_permission(
-            identity, "analytics.institution.view", None, allow_institution=True
-        ):
-            wf_depts = actor_department_ids(identity)
-        wf_pending_q = (
-            select(func.count(WorkflowTask.id))
-            .join(
-                WorkflowInstance,
-                and_(
-                    WorkflowInstance.tenant_id == WorkflowTask.tenant_id,
-                    WorkflowInstance.id == WorkflowTask.instance_id,
-                ),
-            )
-            .where(
-                WorkflowTask.tenant_id == tenant_id,
-                WorkflowTask.status.in_(["pending", "escalated"]),
-            )
-        )
-        wf_esc_q = (
-            select(func.count(WorkflowTask.id))
-            .join(
-                WorkflowInstance,
-                and_(
-                    WorkflowInstance.tenant_id == WorkflowTask.tenant_id,
-                    WorkflowInstance.id == WorkflowTask.instance_id,
-                ),
-            )
-            .where(
-                WorkflowTask.tenant_id == tenant_id,
-                WorkflowTask.status == "escalated",
-            )
-        )
-        wf_turn_q = select(
-            func.avg(
-                func.extract(
-                    "epoch",
-                    WorkflowInstance.completed_at - WorkflowInstance.created_at,
+        if not ann_ok:
+            sections.append(
+                AnalyticsCategorySection(
+                    category="announcements",
+                    title="Announcement Engagement",
+                    available=False,
+                    scope="unavailable",
+                    unavailable_reason="Requires comms.announcement.view permission.",
                 )
-                / 3600.0
             )
-        ).where(
-            WorkflowInstance.tenant_id == tenant_id,
-            WorkflowInstance.completed_at.is_not(None),
-            WorkflowInstance.created_at >= since_dt,
-        )
-        if wf_depts:
-            wf_pending_q = wf_pending_q.where(WorkflowInstance.department_id.in_(wf_depts))
-            wf_esc_q = wf_esc_q.where(WorkflowInstance.department_id.in_(wf_depts))
-            wf_turn_q = wf_turn_q.where(WorkflowInstance.department_id.in_(wf_depts))
-        avg_hrs = (await db.execute(wf_turn_q)).scalar_one()
-        sections.append(
-            AnalyticsCategorySection(
-                category="workflows",
-                title="Workflow Backlog & Turnaround",
-                available=True,
-                scope="department" if wf_depts else "institution",
-                metrics={
-                    "pending_tasks": int((await db.execute(wf_pending_q)).scalar_one()),
-                    "escalated_tasks": int((await db.execute(wf_esc_q)).scalar_one()),
-                    "avg_turnaround_hours": round(float(avg_hrs), 2)
-                    if avg_hrs is not None
-                    else None,
-                },
+        else:
+            ann_q = select(func.count(CommsAnnouncement.id)).where(
+                CommsAnnouncement.tenant_id == tenant_id,
+                CommsAnnouncement.status == "published",
             )
+            ack_q = (
+                select(
+                    func.count(CommsAnnouncementRead.id),
+                    func.coalesce(
+                        func.sum(
+                            case((CommsAnnouncementRead.acknowledged_at.is_not(None), 1), else_=0)
+                        ),
+                        0,
+                    ),
+                )
+                .join(
+                    CommsAnnouncement,
+                    and_(
+                        CommsAnnouncement.tenant_id == CommsAnnouncementRead.tenant_id,
+                        CommsAnnouncement.id == CommsAnnouncementRead.announcement_id,
+                    ),
+                )
+                .where(CommsAnnouncementRead.tenant_id == tenant_id)
+            )
+            if ann_depts:
+                # Exclude institution-wide notices so department metrics never report
+                # institution-wide reads or notices under a 'department' scope label.
+                dept_ann_filter = or_(
+                    CommsAnnouncement.department_id.in_(ann_depts),
+                    and_(
+                        CommsAnnouncement.audience_scope == "program",
+                        exists(
+                            select(1)
+                            .select_from(Program)
+                            .where(
+                                Program.tenant_id == CommsAnnouncement.tenant_id,
+                                Program.id == CommsAnnouncement.program_id,
+                                Program.department_id.in_(ann_depts),
+                            )
+                        ),
+                    ),
+                )
+                ann_q = ann_q.where(dept_ann_filter)
+                ack_q = ack_q.where(dept_ann_filter)
+            ack_row = (await db.execute(ack_q)).one()
+            sections.append(
+                AnalyticsCategorySection(
+                    category="announcements",
+                    title="Announcement Engagement",
+                    available=True,
+                    scope="department" if ann_depts else "institution",
+                    metrics={
+                        "published_count": int((await db.execute(ann_q)).scalar_one()),
+                        "total_reads": int(ack_row[0] or 0),
+                        "total_acknowledgements": int(ack_row[1] or 0),
+                    },
+                )
+            )
+
+        # 12. Workflow Backlog & Turnaround (strictly protected by workflow.report.view)
+        wf_ok, wf_depts = self._authorized_depts_for_domain_perm(
+            identity, "workflow.report.view", dept_ids
         )
+        if not wf_ok:
+            sections.append(
+                AnalyticsCategorySection(
+                    category="workflows",
+                    title="Workflow Backlog & Turnaround",
+                    available=False,
+                    scope="unavailable",
+                    unavailable_reason="Requires workflow.report.view permission.",
+                )
+            )
+        else:
+            wf_pending_q = (
+                select(func.count(WorkflowTask.id))
+                .join(
+                    WorkflowInstance,
+                    and_(
+                        WorkflowInstance.tenant_id == WorkflowTask.tenant_id,
+                        WorkflowInstance.id == WorkflowTask.instance_id,
+                    ),
+                )
+                .where(
+                    WorkflowTask.tenant_id == tenant_id,
+                    WorkflowTask.status.in_(["pending", "escalated"]),
+                )
+            )
+            wf_esc_q = (
+                select(func.count(WorkflowTask.id))
+                .join(
+                    WorkflowInstance,
+                    and_(
+                        WorkflowInstance.tenant_id == WorkflowTask.tenant_id,
+                        WorkflowInstance.id == WorkflowTask.instance_id,
+                    ),
+                )
+                .where(
+                    WorkflowTask.tenant_id == tenant_id,
+                    WorkflowTask.status == "escalated",
+                )
+            )
+            wf_turn_q = select(
+                func.avg(
+                    func.extract(
+                        "epoch",
+                        WorkflowInstance.completed_at - WorkflowInstance.created_at,
+                    )
+                    / 3600.0
+                )
+            ).where(
+                WorkflowInstance.tenant_id == tenant_id,
+                WorkflowInstance.completed_at.is_not(None),
+                WorkflowInstance.created_at >= since_dt,
+            )
+            if wf_depts:
+                wf_pending_q = wf_pending_q.where(WorkflowInstance.department_id.in_(wf_depts))
+                wf_esc_q = wf_esc_q.where(WorkflowInstance.department_id.in_(wf_depts))
+                wf_turn_q = wf_turn_q.where(WorkflowInstance.department_id.in_(wf_depts))
+            avg_hrs = (await db.execute(wf_turn_q)).scalar_one()
+            sections.append(
+                AnalyticsCategorySection(
+                    category="workflows",
+                    title="Workflow Backlog & Turnaround",
+                    available=True,
+                    scope="department" if wf_depts else "institution",
+                    metrics={
+                        "pending_tasks": int((await db.execute(wf_pending_q)).scalar_one()),
+                        "escalated_tasks": int((await db.execute(wf_esc_q)).scalar_one()),
+                        "avg_turnaround_hours": round(float(avg_hrs), 2)
+                        if avg_hrs is not None
+                        else None,
+                    },
+                )
+            )
 
         return sections

@@ -4283,3 +4283,633 @@ async def test_cwf_022t_task_mutation_authorization_adversarial() -> None:
                 },
             )
             assert deny_def.status_code == 403
+
+
+async def test_cwf_023r3_placement_outcome_and_analytics_domain_permissions() -> None:
+    """Verify placement outcome status counts and domain RBAC intersection against Postgres."""
+    from app.core.security import PermissionScope, RoleBinding, RoleKey, UserIdentity
+    from app.modules.access.catalog import ROLE_PERMISSION_MATRIX
+    from app.modules.comms_workflows.analytics_service import AnalyticsService
+
+    async with _cwf_env() as (app, app_db, mig_db, _url):
+        world = await _seed_world(mig_db, app_db)
+        transport = ASGITransport(app=app)
+        ctx_a = TenantContext(tenant_id=world["tenant_a"], tenant_slug="alpha-cwf", source="test")
+
+        plc_uid = uuid.uuid4()
+        sup_uid = uuid.uuid4()
+        parent_uid = uuid.uuid4()
+        mixed_wf_uid = uuid.uuid4()
+        pw_hash = Argon2PasswordService().hash_password("CampusOSCWF2026!")
+        now = datetime.now(UTC)
+
+        async with mig_db.unscoped_session() as sm:
+            for uid, email, name in (
+                (plc_uid, "placement@alpha.edu", "Placement Officer"),
+                (sup_uid, "support@alpha.edu", "Support Staff"),
+                (parent_uid, "parent@alpha.edu", "Guardian User"),
+                (mixed_wf_uid, "mixed.wf@alpha.edu", "Mixed Scope User"),
+            ):
+                await sm.execute(
+                    text(
+                        "INSERT INTO users (id, email, full_name, status, email_verified) "
+                        "VALUES (:uid, :em, :fn, 'active', true)"
+                    ),
+                    {"uid": uid, "em": email, "fn": name},
+                )
+                await sm.execute(
+                    text(
+                        "INSERT INTO user_credentials (id, user_id, provider_type, "
+                        "password_hash, password_updated_at, failed_attempts) "
+                        "VALUES (:cid, :uid, 'local_password', :ph, :now, 0)"
+                    ),
+                    {"cid": uuid.uuid4(), "uid": uid, "ph": pw_hash, "now": now},
+                )
+            role_rows = {
+                str(k): v
+                for k, v in (await sm.execute(text("SELECT key, id FROM roles"))).all()
+            }
+            perm_rows = {
+                str(c): v
+                for c, v in (await sm.execute(text("SELECT code, id FROM permissions"))).all()
+            }
+
+        async with app_db.tenant_session(ctx_a) as sa:
+            # Give HOD CS and HOD ME department placement_staff access for dept outcome assertions
+            for mid, did in (
+                (world["mem_hod_cs"], world["dept_cs"]),
+                (world["mem_hod_me"], world["dept_me"]),
+            ):
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:id, :ta, :mid, :rid, 'DEPARTMENT', :did)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "mid": mid,
+                        "rid": role_rows["placement_staff"],
+                        "did": did,
+                    },
+                )
+
+            # Create memberships for placement_staff, student_support_staff, parent_guardian
+            for uid, rkey, stype, scid in (
+                (plc_uid, "placement_staff", "INSTITUTION", None),
+                (sup_uid, "student_support_staff", "INSTITUTION", None),
+                (parent_uid, "parent_guardian", "SELF", parent_uid),
+            ):
+                mid = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO institutional_memberships "
+                        "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                        "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                    ),
+                    {"mid": mid, "ta": world["tenant_a"], "uid": uid, "now": now},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO membership_role_assignments "
+                        "(id, tenant_id, membership_id, role_id, scope_type, scope_id) "
+                        "VALUES (:id, :ta, :mid, :rid, :st, :sid)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "mid": mid,
+                        "rid": role_rows[rkey],
+                        "st": stype,
+                        "sid": scid,
+                    },
+                )
+
+            # Mixed-scope user: placement_staff
+            # (analytics.institution.view, NO workflow.report.view)
+            # + department_head bound ONLY to CS (workflow.report.view ONLY in CS)
+            mixed_mid = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO institutional_memberships "
+                    "(id, tenant_id, user_id, status, starts_at, approved_at) "
+                    "VALUES (:mid, :ta, :uid, 'active', :now, :now)"
+                ),
+                {"mid": mixed_mid, "ta": world["tenant_a"], "uid": mixed_wf_uid, "now": now},
+            )
+            await sa.execute(
+                text(
+                    "INSERT INTO membership_role_assignments "
+                    "(id, tenant_id, membership_id, role_id, scope_type, scope_id) VALUES "
+                    "(:a1, :ta, :mid, :rplc, 'INSTITUTION', NULL), "
+                    "(:a2, :ta, :mid, :rhod, 'DEPARTMENT', :dcs)"
+                ),
+                {
+                    "a1": uuid.uuid4(),
+                    "a2": uuid.uuid4(),
+                    "ta": world["tenant_a"],
+                    "mid": mixed_mid,
+                    "rplc": role_rows["placement_staff"],
+                    "rhod": role_rows["department_head"],
+                    "dcs": world["dept_cs"],
+                },
+            )
+
+            # Seed Placement employer, opportunities, applications, accepted offers, and outcomes:
+            # CS: 1 verified, 1 pending_verification, 1 revoked
+            # ME: 2 verified
+            emp_id = uuid.uuid4()
+            await sa.execute(
+                text(
+                    "INSERT INTO placement_employers "
+                    "(id, tenant_id, employer_code, name, normalized_name, industry, status) "
+                    "VALUES (:id, :ta, 'EMP-R3', 'BetaWorks', 'betaworks', 'Software', 'active')"
+                ),
+                {"id": emp_id, "ta": world["tenant_a"]},
+            )
+            outcome_specs = [
+                (
+                    "CS-VER-1",
+                    world["dept_cs"],
+                    world["prog_cs"],
+                    world["stu_cs_id"],
+                    "verified",
+                ),
+                (
+                    "CS-PND-1",
+                    world["dept_cs"],
+                    world["prog_cs"],
+                    world["stu_cs_id"],
+                    "pending_verification",
+                ),
+                (
+                    "CS-REV-1",
+                    world["dept_cs"],
+                    world["prog_cs"],
+                    world["stu_cs_id"],
+                    "revoked",
+                ),
+                (
+                    "ME-VER-1",
+                    world["dept_me"],
+                    world["prog_me"],
+                    world["stu_me_id"],
+                    "verified",
+                ),
+                (
+                    "ME-VER-2",
+                    world["dept_me"],
+                    world["prog_me"],
+                    world["stu_me_id"],
+                    "verified",
+                ),
+            ]
+            for idx, (label, did, pid, sid, ver_status) in enumerate(outcome_specs, start=1):
+                opp_id = uuid.uuid4()
+                app_id = uuid.uuid4()
+                off_id = uuid.uuid4()
+                out_id = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_opportunities "
+                        "(id, tenant_id, opportunity_code, employer_id, academic_year_id, "
+                        "department_id, title, opportunity_type, applications_open_at, "
+                        "applications_close_at, status) "
+                        "VALUES (:oid, :ta, :ocd, :eid, :ay, :did, :ttl, 'full_time', "
+                        "now() - interval '2 days', now() + interval '10 days', 'open')"
+                    ),
+                    {
+                        "oid": opp_id,
+                        "ta": world["tenant_a"],
+                        "ocd": f"OPP-R3-{idx}",
+                        "eid": emp_id,
+                        "ay": world["ay_id"],
+                        "did": did,
+                        "ttl": label,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_applications "
+                        "(id, tenant_id, application_number, opportunity_id, student_id, "
+                        "department_id, program_id, eligibility_status, status) "
+                        "VALUES (:aid, :ta, :anu, :oid, :sid, :did, :pid, "
+                        "'requires_review', 'submitted')"
+                    ),
+                    {
+                        "aid": app_id,
+                        "ta": world["tenant_a"],
+                        "anu": f"PLA-R3-{idx}",
+                        "oid": opp_id,
+                        "sid": sid,
+                        "did": did,
+                        "pid": pid,
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE placement_applications SET eligibility_status = 'eligible', "
+                        "eligibility_verified_by_user_id = :adm, "
+                        "eligibility_verified_at = now(), "
+                        "eligibility_verification_notes = 'Verified in test' "
+                        "WHERE tenant_id = :ta AND id = :aid"
+                    ),
+                    {"adm": world["admin"], "ta": world["tenant_a"], "aid": app_id},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_audit_events "
+                        "(id, tenant_id, entity_type, entity_id, action, actor_user_id, reason, "
+                        "previous_value_json, new_value_json) "
+                        "VALUES (:aeid, :ta, 'application', :aid, "
+                        "'application_eligibility_verified', :adm, 'Verified in test', "
+                        "jsonb_build_object('eligibility_status', 'requires_review', "
+                        "'status', 'submitted'), "
+                        "jsonb_build_object('eligibility_status', 'eligible', "
+                        "'status', 'submitted'))"
+                    ),
+                    {
+                        "aeid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "aid": app_id,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_application_status_history "
+                        "(id, tenant_id, application_id, from_status, to_status, actor_user_id) "
+                        "VALUES (:hid, :ta, :aid, NULL, 'submitted', :adm)"
+                    ),
+                    {
+                        "hid": uuid.uuid4(),
+                        "ta": world["tenant_a"],
+                        "aid": app_id,
+                        "adm": world["admin"],
+                    },
+                )
+                for prev_st, app_step in (
+                    ("submitted", "shortlisted"),
+                    ("shortlisted", "selected"),
+                ):
+                    await sa.execute(
+                        text(
+                            "UPDATE placement_applications SET status = :st "
+                            "WHERE tenant_id = :ta AND id = :aid"
+                        ),
+                        {"st": app_step, "ta": world["tenant_a"], "aid": app_id},
+                    )
+                    await sa.execute(
+                        text(
+                            "INSERT INTO placement_application_status_history "
+                            "(id, tenant_id, application_id, from_status, to_status, "
+                            "actor_user_id) "
+                            "VALUES (:hid, :ta, :aid, :fst, :tst, :adm)"
+                        ),
+                        {
+                            "hid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "aid": app_id,
+                            "fst": prev_st,
+                            "tst": app_step,
+                            "adm": world["admin"],
+                        },
+                    )
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_offers "
+                        "(id, tenant_id, offer_number, application_id, opportunity_id, "
+                        "employer_id, student_id, offer_date, response_deadline, status, "
+                        "created_by_user_id, updated_by_user_id) "
+                        "VALUES (:ofid, :ta, :onu, :aid, :oid, :eid, :sid, current_date, "
+                        "current_date + 7, 'pending_student_response', :adm, :adm)"
+                    ),
+                    {
+                        "ofid": off_id,
+                        "ta": world["tenant_a"],
+                        "onu": f"PLO-R3-{idx}",
+                        "aid": app_id,
+                        "oid": opp_id,
+                        "eid": emp_id,
+                        "sid": sid,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE placement_offers SET status = 'accepted', "
+                        "student_response_at = now() WHERE id = :ofid"
+                    ),
+                    {"ofid": off_id},
+                )
+                await sa.execute(
+                    text(
+                        "INSERT INTO placement_outcomes "
+                        "(id, tenant_id, outcome_number, offer_id, application_id, opportunity_id, "
+                        "employer_id, student_id, department_id, program_id, outcome_category, "
+                        "verification_status, verified_by_user_id, verified_at, "
+                        "created_by_user_id, updated_by_user_id) "
+                        "VALUES (:outid, :ta, :onum, :ofid, :aid, :oid, :eid, :sid, :did, :pid, "
+                        "'full_time', :vst, :vuid, :vat, :adm, :adm)"
+                    ),
+                    {
+                        "outid": out_id,
+                        "ta": world["tenant_a"],
+                        "onum": f"PLC-R3-{idx}",
+                        "ofid": off_id,
+                        "aid": app_id,
+                        "oid": opp_id,
+                        "eid": emp_id,
+                        "sid": sid,
+                        "did": did,
+                        "pid": pid,
+                        "vst": ver_status,
+                        "vuid": world["admin"] if ver_status in ("verified", "revoked") else None,
+                        "vat": now if ver_status in ("verified", "revoked") else None,
+                        "adm": world["admin"],
+                    },
+                )
+                if ver_status in ("verified", "revoked"):
+                    await sa.execute(
+                        text(
+                            "INSERT INTO placement_audit_events "
+                            "(id, tenant_id, entity_type, entity_id, action, actor_user_id) "
+                            "VALUES (:aeid, :ta, 'outcome', :outid, :act, :adm)"
+                        ),
+                        {
+                            "aeid": uuid.uuid4(),
+                            "ta": world["tenant_a"],
+                            "outid": out_id,
+                            "act": f"outcome_{ver_status}",
+                            "adm": world["admin"],
+                        },
+                    )
+
+            # Seed Announcements across CS, ME, Institution-wide (draft -> published via trigger)
+            for code, sc, did in (
+                ("ANN-R3-CS", "department", world["dept_cs"]),
+                ("ANN-R3-ME", "department", world["dept_me"]),
+                ("ANN-R3-INST", "institution", None),
+            ):
+                aid = uuid.uuid4()
+                await sa.execute(
+                    text(
+                        "INSERT INTO comms_announcements (id, tenant_id, announcement_code, "
+                        "title, body, category, priority, audience_scope, department_id, status, "
+                        "created_by_user_id, updated_by_user_id) "
+                        "VALUES (:aid, :ta, :cd, :cd, 'Notice body', 'general', 'normal', "
+                        ":sc, :did, 'draft', :adm, :adm)"
+                    ),
+                    {
+                        "aid": aid,
+                        "ta": world["tenant_a"],
+                        "cd": code,
+                        "sc": sc,
+                        "did": did,
+                        "adm": world["admin"],
+                    },
+                )
+                await sa.execute(
+                    text(
+                        "UPDATE comms_announcements SET status = 'published', "
+                        "published_at = now(), published_by_user_id = :adm, "
+                        "updated_by_user_id = :adm WHERE id = :aid"
+                    ),
+                    {"aid": aid, "adm": world["admin"]},
+                )
+
+        async with (
+            AsyncClient(transport=transport, base_url="http://test") as c_admin,
+            AsyncClient(transport=transport, base_url="http://test") as c_reg,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_cs,
+            AsyncClient(transport=transport, base_url="http://test") as c_hod_me,
+            AsyncClient(transport=transport, base_url="http://test") as c_plc,
+            AsyncClient(transport=transport, base_url="http://test") as c_sup,
+            AsyncClient(transport=transport, base_url="http://test") as c_hr,
+            AsyncClient(transport=transport, base_url="http://test") as c_parent,
+            AsyncClient(transport=transport, base_url="http://test") as c_mixed,
+        ):
+            h_admin = await _login(c_admin, "admin@alpha.edu", world["tenant_a"])
+            h_reg = await _login(c_reg, "reg@alpha.edu", world["tenant_a"])
+            await _login(c_hod_cs, "hod.cs@alpha.edu", world["tenant_a"])
+            await _login(c_hod_me, "hod.me@alpha.edu", world["tenant_a"])
+            await _login(c_plc, "placement@alpha.edu", world["tenant_a"])
+            await _login(c_sup, "support@alpha.edu", world["tenant_a"])
+            await _login(c_hr, "hr@alpha.edu", world["tenant_a"])
+            await _login(c_parent, "parent@alpha.edu", world["tenant_a"])
+            await _login(c_mixed, "mixed.wf@alpha.edu", world["tenant_a"])
+
+            # Seed workflows across CS, ME, and Institution-wide via real workflow APIs
+            wf_def_r = await c_admin.post(
+                "/api/v1/comms-workflows/workflows/definitions",
+                headers=h_admin,
+                json={
+                    "definition_key": "r3-wf-def",
+                    "name": "R3 Analytics WF",
+                    "target_domain": "general",
+                    "require_maker_checker": True,
+                    "sla_hours": 24,
+                    "steps": [
+                        {
+                            "step_order": 1,
+                            "step_key": "s1",
+                            "name": "Registrar Review",
+                            "assignment_type": "role",
+                            "assigned_role_key": "registrar",
+                        }
+                    ],
+                },
+            )
+            assert wf_def_r.status_code == 201, wf_def_r.text
+            wf_def_id = wf_def_r.json()["id"]
+            act_r = await c_admin.post(
+                f"/api/v1/comms-workflows/workflows/definitions/{wf_def_id}/activate",
+                headers=h_admin,
+            )
+            assert act_r.status_code == 200, act_r.text
+
+            for did, outcome in (
+                (str(world["dept_cs"]), "pending"),
+                (str(world["dept_cs"]), "approve"),
+                (str(world["dept_me"]), "escalate"),
+                (None, "escalate"),
+                (None, "approve"),
+            ):
+                inst_r = await c_admin.post(
+                    "/api/v1/comms-workflows/workflows/instances",
+                    headers=h_admin,
+                    json={
+                        "definition_key": "r3-wf-def",
+                        "target_domain": "general",
+                        "entity_type": "institutional_request",
+                        "entity_id": str(uuid.uuid4()),
+                        "department_id": did,
+                        "title": f"R3 Analytics Case ({outcome})",
+                    },
+                )
+                assert inst_r.status_code == 201, inst_r.text
+                task_id = inst_r.json()["tasks"][0]["id"]
+                if outcome == "approve":
+                    ar = await c_reg.post(
+                        f"/api/v1/comms-workflows/workflows/tasks/{task_id}/act",
+                        headers=h_reg,
+                        json={"action": "approve", "comment": "Approved in test"},
+                    )
+                    assert ar.status_code == 200, ar.text
+                elif outcome == "escalate":
+                    er = await c_reg.post(
+                        f"/api/v1/comms-workflows/workflows/tasks/{task_id}/escalate",
+                        headers=h_reg,
+                        json={
+                            "escalate_to_role_key": "university_admin",
+                            "reason": "SLA escalated",
+                        },
+                    )
+                    assert er.status_code == 200, er.text
+
+            adm_res = await c_admin.get("/api/v1/comms-workflows/analytics/dashboard")
+            cs_res = await c_hod_cs.get("/api/v1/comms-workflows/analytics/dashboard")
+            me_res = await c_hod_me.get("/api/v1/comms-workflows/analytics/dashboard")
+            plc_res = await c_plc.get("/api/v1/comms-workflows/analytics/dashboard")
+            sup_res = await c_sup.get("/api/v1/comms-workflows/analytics/dashboard")
+            mixed_res = await c_mixed.get("/api/v1/comms-workflows/analytics/dashboard")
+            assert all(
+                r.status_code == 200
+                for r in (adm_res, cs_res, me_res, plc_res, sup_res, mixed_res)
+            )
+
+            # Domain permissions without analytics.* -> 403
+            parent_res = await c_parent.get("/api/v1/comms-workflows/analytics/dashboard")
+            assert parent_res.status_code == 403
+
+            # Verify placement metric definition and verified outcome counts
+            adm_body = adm_res.json()
+            plc_def = next(
+                m
+                for m in adm_body["metric_definitions"]
+                if m["key"] == "placement.verified_outcomes"
+            )
+            assert "verification_status = 'verified'" in plc_def["formula"]
+            assert "verified_placed" not in plc_def["formula"]
+
+            adm_s = {s["category"]: s for s in adm_body["sections"]}
+            cs_s = {s["category"]: s for s in cs_res.json()["sections"]}
+            me_s = {s["category"]: s for s in me_res.json()["sections"]}
+            plc_s = {s["category"]: s for s in plc_res.json()["sections"]}
+            sup_s = {s["category"]: s for s in sup_res.json()["sections"]}
+            mixed_s = {s["category"]: s for s in mixed_res.json()["sections"]}
+
+            # Verified placement counts: 3 total (1 CS, 2 ME);
+            # pending_verification and revoked outcomes are excluded
+            assert adm_s["placement"]["metrics"]["verified_outcomes"] == 3
+            assert cs_s["placement"]["scope"] == "department"
+            assert cs_s["placement"]["metrics"]["verified_outcomes"] == 1
+            assert me_s["placement"]["scope"] == "department"
+            assert me_s["placement"]["metrics"]["verified_outcomes"] == 2
+
+            # Institution-wide admin sees all announcements (3) and workflows
+            # (3 open: 1 CS, 1 ME, 1 NULL)
+            assert adm_s["announcements"]["scope"] == "institution"
+            assert adm_s["announcements"]["metrics"]["published_count"] == 3
+            assert adm_s["workflows"]["scope"] == "institution"
+            assert adm_s["workflows"]["metrics"]["pending_tasks"] == 3
+            assert adm_s["workflows"]["metrics"]["escalated_tasks"] == 2
+            assert adm_s["workflows"]["metrics"]["avg_turnaround_hours"] is not None
+
+            # Department HOD CS / ME: strictly dept-filtered (institution-wide NULL excluded)
+            assert cs_s["announcements"]["scope"] == "department"
+            assert cs_s["announcements"]["metrics"]["published_count"] == 1
+            assert cs_s["workflows"]["scope"] == "department"
+            assert cs_s["workflows"]["metrics"]["pending_tasks"] == 1
+            assert cs_s["workflows"]["metrics"]["escalated_tasks"] == 0
+            assert me_s["announcements"]["metrics"]["published_count"] == 1
+            assert me_s["workflows"]["metrics"]["pending_tasks"] == 1
+            assert me_s["workflows"]["metrics"]["escalated_tasks"] == 1
+
+            # Cross-department query strictly denied (403)
+            cross_dept = await c_hod_cs.get(
+                f"/api/v1/comms-workflows/analytics/dashboard?department_id={world['dept_me']}"
+            )
+            assert cross_dept.status_code == 403
+
+            # Placement & Support staff: analytics.institution.view WITHOUT workflow.report.view
+            assert plc_s["placement"]["available"] is True
+            assert plc_s["placement"]["metrics"]["verified_outcomes"] == 3
+            assert plc_s["announcements"]["available"] is True
+            assert plc_s["workflows"]["available"] is False
+            assert plc_s["workflows"]["scope"] == "unavailable"
+            assert plc_s["workflows"]["metrics"] == {}
+            assert sup_s["workflows"]["available"] is False
+            assert sup_s["workflows"]["scope"] == "unavailable"
+            assert sup_s["workflows"]["metrics"] == {}
+
+            # Mixed-scope user (analytics.institution.view + workflow.report.view only at CS) ->
+            # workflows strictly narrowed to CS department (no ME, no institution-wide)
+            assert mixed_s["workflows"]["available"] is True
+            assert mixed_s["workflows"]["scope"] == "department"
+            assert mixed_s["workflows"]["metrics"]["pending_tasks"] == 1
+            assert mixed_s["workflows"]["metrics"]["escalated_tasks"] == 0
+
+            # Institution analytics WITHOUT comms.announcement.view via DB role_permissions
+            hr_role_id = role_rows["hr_staff"]
+            ann_perm_id = perm_rows["comms.announcement.view"]
+            try:
+                async with mig_db.unscoped_session() as sm:
+                    await sm.execute(
+                        text(
+                            "DELETE FROM role_permissions "
+                            "WHERE role_id = :rid AND permission_id = :pid"
+                        ),
+                        {"rid": hr_role_id, "pid": ann_perm_id},
+                    )
+                hr_no_ann = await c_hr.get("/api/v1/comms-workflows/analytics/dashboard")
+                assert hr_no_ann.status_code == 200
+                hr_s = {s["category"]: s for s in hr_no_ann.json()["sections"]}
+                assert hr_s["hr"]["available"] is True
+                assert hr_s["workflows"]["available"] is True
+                assert hr_s["announcements"]["available"] is False
+                assert hr_s["announcements"]["scope"] == "unavailable"
+                assert hr_s["announcements"]["metrics"] == {}
+            finally:
+                async with mig_db.unscoped_session() as sm:
+                    await sm.execute(
+                        text(
+                            "INSERT INTO role_permissions (role_id, permission_id) "
+                            "VALUES (:rid, :pid) ON CONFLICT DO NOTHING"
+                        ),
+                        {"rid": hr_role_id, "pid": ann_perm_id},
+                    )
+
+            # Department analytics with mismatched domain permission -> unavailable in Postgres
+            mismatched_ident = UserIdentity(
+                user_id=world["hod_cs"],
+                tenant_id=world["tenant_a"],
+                email="mismatch@alpha.edu",
+                roles=(
+                    RoleBinding(
+                        role=RoleKey.DEPARTMENT_HEAD,
+                        scope_type=PermissionScope.DEPARTMENT,
+                        scope_id=world["dept_cs"],
+                    ),
+                ),
+                membership_status="active",
+                permissions=frozenset(
+                    p
+                    for p in ROLE_PERMISSION_MATRIX[RoleKey.DEPARTMENT_HEAD]
+                    if p not in {"comms.announcement.view", "workflow.report.view"}
+                ),
+            )
+            svc = AnalyticsService(app_db)
+            mismatch_dash = await svc.get_dashboard(
+                tenant_context=ctx_a,
+                identity=mismatched_ident,
+                requested_department_id=world["dept_cs"],
+            )
+            mm_s = {s.category: s for s in mismatch_dash.sections}
+            assert mm_s["announcements"].available is False
+            assert mm_s["announcements"].scope == "unavailable"
+            assert mm_s["announcements"].metrics == {}
+            assert mm_s["workflows"].available is False
+            assert mm_s["workflows"].scope == "unavailable"
+            assert mm_s["workflows"].metrics == {}
