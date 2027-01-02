@@ -85,14 +85,18 @@ test("Institution-switch isolation across Alpha University and Beta University (
   await loginViaUi(page, "reg@alpha.edu");
   await selectInstitutionByName(page, "Alpha University", isMobile);
 
+  // Authenticated workspace must not display demo layout switchers or demo persona titles
+  await expect(page.getByText(/Demo Student Workspace/i)).toHaveCount(0);
+  await expect(page.getByLabel("Select Demonstration Workspace Layout")).toHaveCount(0);
+
   // Set user-level UI preferences before switching
   if (isMobile) {
     await page.getByRole("button", { name: /Toggle Light or Dark Theme/i }).click();
   } else {
     await page.getByRole("button", { name: /Open Control Centre/i }).click();
     await page.getByRole("button", { name: /Theme Appearance/i }).click();
+    await page.getByRole("button", { name: /Reduced Motion/i }).click();
     await page.getByRole("button", { name: /Close Control Centre/i }).click();
-    await page.getByLabel("Select Demonstration Workspace Layout").selectOption("faculty");
   }
   await expect(page.locator("html")).toHaveClass(/dark/);
 
@@ -109,15 +113,29 @@ test("Institution-switch isolation across Alpha University and Beta University (
 
   await expect(page.getByText(/B\.Tech Computer Science/i)).toHaveCount(0);
   if (isMobile) {
-    await openModule(page, isMobile, /Academic Management \(M3\)/i);
+    // Student on Beta has no academic.* permissions -> Academics hidden from mobile catalog;
+    // direct navigation via /workspace/academics fails closed without demo banner
+    const modulesBtn = page.getByRole("button", { name: /^Modules$/i });
+    if (!(await modulesBtn.isVisible().catch(() => false))) {
+      await page.getByRole("button", { name: /^Back$/i }).click();
+    }
+    await modulesBtn.click();
+    await expect(page.getByRole("button", { name: /Academic Management \(M3\)/i })).toHaveCount(0);
+  } else {
+    await expect(page.getByText(/Academic Catalog Access Denied/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: /Open Academic Management \(M3\)/i })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Open Admissions & Enrollment \(M1\)/i })).toHaveCount(0);
   }
-  await expect(page.getByText(/Academic Catalog Access Denied/i)).toBeVisible();
 
   // Verify user-level preferences survive the switch
   await expect(page.locator("html")).toHaveClass(/dark/);
   if (!isMobile) {
-    await expect(page.getByLabel("Select Demonstration Workspace Layout")).toHaveValue("faculty");
-    await expect(page.getByRole("button", { name: /Open Admissions & Enrollment \(M1\)/i })).toHaveCount(0);
+    await page.getByRole("button", { name: /Open Control Centre/i }).click();
+    await expect(page.getByRole("button", { name: /Reduced Motion/i })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    await page.getByRole("button", { name: /Close Control Centre/i }).click();
   }
 
   // Open Placement in Beta University -> verify Beta tenant context renders cleanly

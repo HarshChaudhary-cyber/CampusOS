@@ -19,8 +19,9 @@ import {
   FlaskConical,
   Megaphone,
 } from "lucide-react";
+import { AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, DesktopWindow, ModuleKey } from "@/types/desktop";
-import { getModuleByKey, isModuleVisibleForPermissions } from "@/apps/registry";
+import { getModuleByKey, getVisibleModules } from "@/apps/registry";
 
 export function ModuleIcon({
   moduleId,
@@ -64,6 +65,7 @@ export function ModuleIcon({
 }
 
 interface DockProps {
+  user?: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   effectivePermissions?: string[];
   windows: DesktopWindow[];
@@ -74,6 +76,7 @@ interface DockProps {
 }
 
 export function Dock({
+  user = null,
   persona,
   effectivePermissions,
   windows,
@@ -82,6 +85,21 @@ export function Dock({
   onOpenModule,
   onFocusWindow,
 }: DockProps) {
+  const effectiveUser =
+    user ??
+    (effectivePermissions !== undefined
+      ? ({
+          effective_permissions: effectivePermissions,
+          platform_permissions: [],
+        } as unknown as AuthUserResponse)
+      : null);
+
+  const dockModules = effectiveUser
+    ? getVisibleModules({ user: effectiveUser, persona })
+    : persona.pinnedModules
+        .map((id) => getModuleByKey(id))
+        .filter((def): def is NonNullable<typeof def> => Boolean(def));
+
   return (
     <div className="pointer-events-none fixed bottom-3 inset-x-0 z-30 flex justify-center px-3">
       <nav
@@ -101,14 +119,8 @@ export function Dock({
 
         <span className="w-px h-6 bg-[var(--campus-border)] mx-0.5 shrink-0" aria-hidden="true" />
 
-        {persona.pinnedModules.map((modId) => {
-          const def = getModuleByKey(modId);
-          if (
-            !def ||
-            (effectivePermissions && !isModuleVisibleForPermissions(def, effectivePermissions))
-          ) {
-            return null;
-          }
+        {dockModules.map((def) => {
+          const modId = def.id;
           const matching = windows.filter((w) => w.moduleId === modId);
           const isOpen = matching.length > 0;
           const isFocused = matching.some((w) => w.id === activeWindowId && !w.minimized);

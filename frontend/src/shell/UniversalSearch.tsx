@@ -2,12 +2,14 @@
 
 import React, { useEffect, useState } from "react";
 import { Search, X } from "lucide-react";
+import { AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
-import { MODULE_REGISTRY, isModuleVisibleForPermissions } from "@/apps/registry";
+import { getVisibleModules } from "@/apps/registry";
 import { ModuleIcon } from "@/shell/Dock";
 
 interface UniversalSearchProps {
   open: boolean;
+  user?: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   effectivePermissions?: string[];
   onClose: () => void;
@@ -16,8 +18,9 @@ interface UniversalSearchProps {
 
 export function UniversalSearch({
   open,
+  user = null,
   persona,
-  effectivePermissions = [],
+  effectivePermissions,
   onClose,
   onOpenModule,
 }: UniversalSearchProps) {
@@ -30,13 +33,20 @@ export function UniversalSearch({
 
   if (!open) return null;
 
-  const matches = MODULE_REGISTRY.filter(
+  const effectiveUser =
+    user ??
+    (effectivePermissions !== undefined
+      ? ({
+          effective_permissions: effectivePermissions,
+          platform_permissions: [],
+        } as unknown as AuthUserResponse)
+      : null);
+
+  const matches = getVisibleModules({ user: effectiveUser, persona }).filter(
     (m) =>
-      m.demoVisibleTo.includes(persona.id) &&
-      isModuleVisibleForPermissions(m, effectivePermissions) &&
-      (m.title.toLowerCase().includes(query.toLowerCase()) ||
-        m.workspace.toLowerCase().includes(query.toLowerCase()) ||
-        m.description.toLowerCase().includes(query.toLowerCase()))
+      m.title.toLowerCase().includes(query.toLowerCase()) ||
+      m.workspace.toLowerCase().includes(query.toLowerCase()) ||
+      m.description.toLowerCase().includes(query.toLowerCase())
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -90,7 +100,7 @@ export function UniversalSearch({
         <ul className="max-h-72 overflow-auto p-2 space-y-1" role="listbox">
           {matches.length === 0 ? (
             <li className="px-3 py-6 text-center text-xs text-[var(--campus-muted)]">
-              No matching demonstration modules found.
+              {user ? "No matching modules found." : "No matching demonstration modules found."}
             </li>
           ) : (
             matches.map((item, idx) => (

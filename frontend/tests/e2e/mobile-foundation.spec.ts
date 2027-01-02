@@ -153,16 +153,21 @@ test("mobile shell enforces auth, renders institutional selector, navigates, and
 
   await expect(page.getByRole("navigation", { name: /Mobile Navigation/i })).toBeVisible();
   await expect(page.getByText("CampusOS Mobile")).toBeVisible();
+  await expect(page.getByText(/Demo Student Workspace/i)).toHaveCount(0);
+  await expect(page.getByLabel(/Select Demonstration Workspace/i)).toHaveCount(0);
 
   await page
     .getByLabel("Select Active Institution")
     .selectOption("mmmmmmmm-1111-1111-1111-111111111111");
   await expect(page.getByText(/Alpha University \(student\)/i)).toBeVisible();
 
-  // Navigate to Modules tab and open Academics module
+  // Navigate to Modules tab: student without academic.* permissions does not see Academics,
+  // while core identity/access modules remain accessible
   await page.getByRole("button", { name: /^Modules$/i }).click();
-  await page.getByRole("button", { name: /Academic Management/i }).click();
-  await expect(page.getByText(/Academic Management \(M3\)/i)).toBeVisible();
+  await expect(page.getByRole("button", { name: /Academic Management/i })).toHaveCount(0);
+  await page.getByRole("button", { name: /Institutions & Access Control/i }).click();
+  await expect(page.getByRole("tab", { name: /Institutions/i })).toBeVisible();
+  await page.getByRole("button", { name: /^Back$/i }).click();
 
   // Toggle theme on mobile
   await page.getByRole("button", { name: /Toggle Light or Dark Theme/i }).click();
@@ -173,6 +178,12 @@ test("mobile shell enforces auth, renders institutional selector, navigates, and
     .withTags(["wcag2a", "wcag2aa"])
     .analyze();
   expect(a11yResults.violations).toEqual([]);
+
+  // Direct route navigation to restricted /workspace/academics fails closed without demo banner
+  await page.goto("/workspace/academics");
+  await expect(page.getByText(/Academic Catalog Access Denied/i)).toBeVisible();
+  await expect(page.getByText(/Module Preview Data/i)).toHaveCount(0);
+  await page.goto("/");
 
   // Sign out on mobile
   await page.getByRole("button", { name: /^Sign Out$/i }).click();

@@ -295,23 +295,25 @@ describe("Institution-switch frontend state isolation (CAMPUSOS-023R2)", () => {
     await waitFor(() => {
       expect(screen.getByLabelText("Select Active Institution")).toBeInTheDocument();
     });
+    // Verify real authenticated user does NOT see demo layout switcher or "Demo Student Workspace"
+    expect(screen.queryByLabelText("Select Demonstration Workspace Layout")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Demo Student Workspace/i)).not.toBeInTheDocument();
+
     // Open Admissions via Application Launcher -> verify role-based navigation in Alpha
     fireEvent.click(screen.getByRole("button", { name: "Open Application Launcher" }));
     const alphaLauncher = within(screen.getByRole("dialog", { name: "Application Launcher" }));
+    expect(alphaLauncher.getByRole("button", { name: /Academic Management \(M3\)/i })).toBeInTheDocument();
     expect(alphaLauncher.getByRole("button", { name: /Admissions & Enrollment \(M1\)/i })).toBeInTheDocument();
     expect(alphaLauncher.queryByRole("button", { name: /Campus Facilities & Maintenance/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close Application Launcher" }));
 
-    // Set user-level preferences (dark theme via Control Centre + demonstration layout persona)
+    // Set user-level preferences (dark theme & reduced motion via Control Centre)
     fireEvent.click(screen.getByRole("button", { name: "Open Control Centre" }));
     fireEvent.click(screen.getByRole("button", { name: /Theme Appearance/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Reduced Motion/i }));
     expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(screen.getByRole("button", { name: /Reduced Motion/i })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Close Control Centre" }));
-
-    fireEvent.change(screen.getByLabelText("Select Demonstration Workspace Layout"), {
-      target: { value: "faculty" },
-    });
-    expect(screen.getByLabelText("Select Demonstration Workspace Layout")).toHaveValue("faculty");
 
     // Open Academic Management & enter an Alpha search filter
     fireEvent.click(screen.getByRole("button", { name: "Open Academic Management (M3)" }));
@@ -331,7 +333,7 @@ describe("Institution-switch frontend state isolation (CAMPUSOS-023R2)", () => {
     });
     expect(screen.queryByText("Alpha Academic Year 2026")).not.toBeInTheDocument();
 
-    // Complete context switch -> Beta data loads, search filter resets, role nav updates, theme/persona survive
+    // Complete context switch -> Beta data loads, search filter resets, role nav updates, preferences survive
     await act(async () => {
       selectContextDeferred.resolve(
         jsonResponse({ active_membership_id: MEM_B, tenant_id: TENANT_B })
@@ -348,12 +350,15 @@ describe("Institution-switch frontend state isolation (CAMPUSOS-023R2)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Application Launcher" }));
     const betaLauncher = within(screen.getByRole("dialog", { name: "Application Launcher" }));
     expect(betaLauncher.queryByRole("button", { name: /Admissions & Enrollment \(M1\)/i })).not.toBeInTheDocument();
+    expect(betaLauncher.getByRole("button", { name: /Academic Management \(M3\)/i })).toBeInTheDocument();
     expect(betaLauncher.getByRole("button", { name: /Campus Facilities & Maintenance/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close Application Launcher" }));
 
-    // User-level preferences remained intact
+    // User-level preferences remained intact across institution switch
     expect(document.documentElement.classList.contains("dark")).toBe(true);
-    expect(screen.getByLabelText("Select Demonstration Workspace Layout")).toHaveValue("faculty");
+    fireEvent.click(screen.getByRole("button", { name: "Open Control Centre" }));
+    expect(screen.getByRole("button", { name: /Reduced Motion/i })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Close Control Centre" }));
   });
 
   it("drops delayed responses from Institution A after switching directly in ExaminationsApp & ResearchApp", async () => {

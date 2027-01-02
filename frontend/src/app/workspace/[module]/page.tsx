@@ -2,8 +2,6 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { getModuleBySlug } from "@/apps/registry";
-import { AUTH_BOUNDARY_NOTICE } from "@/lib/demo-workspaces";
-import { DemoBoundaryBanner } from "@/components/ui/StatusStates";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { InstitutionScopedModuleHost } from "@/components/auth/InstitutionScopedModuleHost";
 import { AccountSecurityApp } from "@/apps/AccountSecurityApp";
@@ -33,8 +31,6 @@ export default async function ModuleRoutePage({
             Back to CampusOS Desktop Shell
           </Link>
 
-          <DemoBoundaryBanner message={AUTH_BOUNDARY_NOTICE.note} />
-
           <div className="p-6 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-4">
             <div>
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#6040C8] dark:text-[#A892F8]">
@@ -51,8 +47,8 @@ export default async function ModuleRoutePage({
             ) : (
               <InstitutionScopedModuleHost
                 moduleId={mod.id}
-                fallbackTitle="Module Route Reserved (Foundation Milestone)"
-                fallbackDescription="This standalone route validates Next.js App Router organization for future domain modules. Full workflows and backend authorization are scheduled for upcoming releases."
+                fallbackTitle="Module View Unavailable"
+                fallbackDescription="This workspace module route is registered, but no component view is currently configured."
               />
             )}
           </div>

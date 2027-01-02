@@ -425,6 +425,9 @@ test("unauthenticated redirect, login, multi-institution selection, RBAC UI, a11
   await expect(page).toHaveURL(/\/$/);
 
   await expect(page.getByRole("banner", { name: /CampusOS System Bar/i })).toBeVisible();
+  await expect(page.getByText(/Demo Student Workspace/i)).toHaveCount(0);
+  await expect(page.getByText(/Module Preview Data/i)).toHaveCount(0);
+  await expect(page.getByLabel("Select Demonstration Workspace Layout")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Current institutional context and role/i })).toContainText(
     /Select Institution/i
   );
@@ -451,22 +454,24 @@ test("unauthenticated redirect, login, multi-institution selection, RBAC UI, a11
   await page.getByRole("button", { name: /^Create Program$/i }).click();
   await expect(page.getByText("BTECH-CSE")).toBeVisible();
 
-  // 6. Switch to Beta University (student role) & verify AccessDeniedState in Members & Roles AND Academics
+  // 6. Switch to Beta University (student role) & verify AccessDeniedState AND hidden Academics nav
   await page
     .getByLabel("Select Active Institution")
     .selectOption("mmmmmmmm-2222-2222-2222-222222222222");
   await expect(page.getByRole("button", { name: /Current institutional context and role/i })).toContainText(
     /Beta University · student/i
   );
+  await expect(page.getByRole("button", { name: /Open Academic Management \(M3\)/i })).toHaveCount(0);
 
   await page.getByRole("button", { name: /Current institutional context and role/i }).click();
   await page.getByRole("tab", { name: /Members & Roles/i }).click();
   await expect(page.getByText(/Institutional Access Denied/i)).toBeVisible();
 
-  // 6. Keyboard Search Shortcut (Ctrl+K) & Theme Switch
+  // 7. Keyboard Search Shortcut (Ctrl+K) hides Academics for student & shows Attendance
   await page.keyboard.press("Control+k");
   const searchDialog = page.getByRole("dialog", { name: /Universal Search/i });
   await expect(searchDialog).toBeVisible();
+  await expect(searchDialog.getByText(/Academic Management \(M3\)/i)).toHaveCount(0);
   await page.getByLabel("Universal search query").fill("Attendance");
   await page.keyboard.press("Enter");
   await expect(searchDialog).toBeHidden();
@@ -476,13 +481,19 @@ test("unauthenticated redirect, login, multi-institution selection, RBAC UI, a11
   await expect(page.locator("html")).toHaveClass(/dark/);
   await page.keyboard.press("Escape");
 
-  // 7. Accessibility scan (axe-core) on authenticated DesktopShell
+  // 8. Direct navigation to /workspace/academics fails closed without misleading demo banner
+  await page.goto("/workspace/academics");
+  await expect(page.getByText(/Academic Catalog Access Denied/i)).toBeVisible();
+  await expect(page.getByText(/Module Preview Data/i)).toHaveCount(0);
+  await page.goto("/");
+
+  // 9. Accessibility scan (axe-core) on authenticated DesktopShell
   const a11yResults = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa"])
     .analyze();
   expect(a11yResults.violations).toEqual([]);
 
-  // 8. Sign Out revokes session via CSRF-protected endpoint and redirects to /login
+  // 10. Sign Out revokes session via CSRF-protected endpoint and redirects to /login
   await page.getByRole("button", { name: /^Sign Out$/i }).click();
   await expect(page).toHaveURL(/\/login$/);
 

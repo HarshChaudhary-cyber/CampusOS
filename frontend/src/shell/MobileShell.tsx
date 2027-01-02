@@ -6,9 +6,8 @@ import { ApiProbeState, AuthUserResponse, UserMembershipSummary } from "@/types/
 import { DemoPersonaConfig, DemoPersonaId, ModuleKey } from "@/types/desktop";
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import {
-  MODULE_REGISTRY,
   getModuleByKey,
-  isModuleVisibleForPermissions,
+  getVisibleModules,
 } from "@/apps/registry";
 import { useCampusTheme } from "@/components/ui/ThemeProvider";
 import { InstitutionScopedModuleHost } from "@/components/auth/InstitutionScopedModuleHost";
@@ -52,12 +51,7 @@ export function MobileShell({
   const [activeModule, setActiveModule] = useState<ModuleKey | null>(null);
   const [query, setQuery] = useState("");
 
-  const effectivePerms = user?.effective_permissions ?? [];
-  const visibleModules = MODULE_REGISTRY.filter(
-    (m) =>
-      m.demoVisibleTo.includes(persona.id) &&
-      isModuleVisibleForPermissions(m, effectivePerms)
-  );
+  const visibleModules = getVisibleModules({ user, persona });
 
   const selectedModDef = activeModule ? getModuleByKey(activeModule) : undefined;
 
@@ -87,24 +81,28 @@ export function MobileShell({
         )}
 
         <div className="flex items-center gap-2">
-          <label htmlFor="mobile-demo-persona" className="sr-only">
-            Select Demonstration Workspace
-          </label>
-          <select
-            id="mobile-demo-persona"
-            value={persona.id}
-            onChange={(e) => {
-              setActiveModule(null);
-              onSelectPersona(e.target.value as DemoPersonaId);
-            }}
-            className="bg-white/10 text-white text-[11px] rounded-lg px-2 py-1 border border-white/15"
-          >
-            {(Object.keys(DEMO_PERSONAS) as DemoPersonaId[]).map((pid) => (
-              <option key={pid} value={pid} className="bg-[#10182B]">
-                {DEMO_PERSONAS[pid].label}
-              </option>
-            ))}
-          </select>
+          {!user && (
+            <>
+              <label htmlFor="mobile-demo-persona" className="sr-only">
+                Select Demonstration Workspace
+              </label>
+              <select
+                id="mobile-demo-persona"
+                value={persona.id}
+                onChange={(e) => {
+                  setActiveModule(null);
+                  onSelectPersona(e.target.value as DemoPersonaId);
+                }}
+                className="bg-white/10 text-white text-[11px] rounded-lg px-2 py-1 border border-white/15"
+              >
+                {(Object.keys(DEMO_PERSONAS) as DemoPersonaId[]).map((pid) => (
+                  <option key={pid} value={pid} className="bg-[#10182B]">
+                    {DEMO_PERSONAS[pid].label}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
           <button
             type="button"
             onClick={toggleLightDark}
@@ -141,7 +139,13 @@ export function MobileShell({
         {activeModule === "overview" || (!activeModule && tab === "home") ? (
           <div className="space-y-3">
             <div className="p-4 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)] space-y-2">
-              <h1 className="text-sm font-bold">{persona.displayName}</h1>
+              <h1 className="text-sm font-bold">
+                {user
+                  ? user.tenant_name
+                    ? `${user.tenant_name} Workspace`
+                    : "CampusOS Institutional Workspace"
+                  : persona.displayName}
+              </h1>
               <p className="text-xs text-[var(--campus-muted)] mt-0.5">
                 {user
                   ? `Signed in as ${user.full_name} (${user.email}) · ${
@@ -198,12 +202,14 @@ export function MobileShell({
             <InstitutionScopedModuleHost
               moduleId={activeModule}
               fallbackTitle={selectedModDef?.title ?? activeModule}
-              fallbackDescription={`${selectedModDef?.description ?? ""} This module route is scaffolded for upcoming CampusOS implementation milestones.`}
+              fallbackDescription={`${selectedModDef?.description ?? ""} This module is not yet active in this workspace view.`}
             />
           </div>
         ) : tab === "modules" ? (
           <div className="space-y-2">
-            <h1 className="text-sm font-bold">Module Foundation Catalog</h1>
+            <h1 className="text-sm font-bold">
+              {user ? "Authorized Modules" : "Module Demonstration Catalog"}
+            </h1>
             {visibleModules.map((mod) => (
               <button
                 key={mod.id}
@@ -270,7 +276,7 @@ export function MobileShell({
                 setTab(item.id);
               }}
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
-                active ? "text-[#2864E8]" : "text-[var(--campus-muted)]"
+                active ? "text-[#1D4ED8] dark:text-[#60A5FA]" : "text-[var(--campus-muted)]"
               }`}
             >
               <Icon className="w-4 h-4" aria-hidden="true" />

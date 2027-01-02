@@ -2,12 +2,14 @@
 
 import React, { useState } from "react";
 import { Search, X } from "lucide-react";
+import { AuthUserResponse } from "@/types/api";
 import { DemoPersonaConfig, ModuleKey } from "@/types/desktop";
-import { MODULE_REGISTRY, isModuleVisibleForPermissions } from "@/apps/registry";
+import { getVisibleModules } from "@/apps/registry";
 import { ModuleIcon } from "@/shell/Dock";
 
 interface AppLauncherProps {
   open: boolean;
+  user?: AuthUserResponse | null;
   persona: DemoPersonaConfig;
   effectivePermissions?: string[];
   onClose: () => void;
@@ -16,20 +18,28 @@ interface AppLauncherProps {
 
 export function AppLauncher({
   open,
+  user = null,
   persona,
-  effectivePermissions = [],
+  effectivePermissions,
   onClose,
   onOpenModule,
 }: AppLauncherProps) {
   const [query, setQuery] = useState("");
   if (!open) return null;
 
-  const visibleModules = MODULE_REGISTRY.filter(
+  const effectiveUser =
+    user ??
+    (effectivePermissions !== undefined
+      ? ({
+          effective_permissions: effectivePermissions,
+          platform_permissions: [],
+        } as unknown as AuthUserResponse)
+      : null);
+
+  const visibleModules = getVisibleModules({ user: effectiveUser, persona }).filter(
     (m) =>
-      m.demoVisibleTo.includes(persona.id) &&
-      isModuleVisibleForPermissions(m, effectivePermissions) &&
-      (m.title.toLowerCase().includes(query.toLowerCase()) ||
-        m.category.toLowerCase().includes(query.toLowerCase()))
+      m.title.toLowerCase().includes(query.toLowerCase()) ||
+      m.category.toLowerCase().includes(query.toLowerCase())
   );
 
   return (
@@ -48,7 +58,9 @@ export function AppLauncher({
           <div>
             <h2 className="text-sm font-bold">CampusOS Application Launcher</h2>
             <p className="text-xs text-[var(--campus-muted)]">
-              Demonstration module catalog for {persona.label}
+              {user
+                ? `Authorized modules for ${user.tenant_name ?? "your CampusOS account"}`
+                : `Demonstration module catalog for ${persona.label}`}
             </p>
           </div>
           <button

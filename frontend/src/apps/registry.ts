@@ -1,4 +1,5 @@
-import { ModuleKey, ModuleManifest } from "@/types/desktop";
+import { AuthUserResponse } from "@/types/api";
+import { DemoPersonaConfig, ModuleKey, ModuleManifest } from "@/types/desktop";
 
 export const MODULE_REGISTRY: ModuleManifest[] = [
   {
@@ -78,6 +79,17 @@ export const MODULE_REGISTRY: ModuleManifest[] = [
       "Academic years, terms, degree programs, course catalog, curricula, course offerings, sections, student registration, and timetables.",
     implementedInFoundation: true,
     demoVisibleTo: ["student", "faculty", "admin"],
+    requiredPermissions: [
+      "academic.structure.view",
+      "academic.program.view",
+      "academic.course.view",
+      "academic.curriculum.view",
+      "academic.offering.view",
+      "academic.section.view",
+      "academic.registration.view",
+      "academic.timetable.view",
+      "academic.room.view",
+    ],
   },
   {
     id: "attendance",
@@ -262,6 +274,17 @@ export function getModuleBySlug(slug: string): ModuleManifest | undefined {
 }
 
 /**
+ * Combine active institutional and platform permissions evaluated for UI visibility.
+ * Backend endpoints still enforce authorization and row-level isolation authoritatively.
+ */
+export function getUserEffectivePermissions(user: AuthUserResponse | null): string[] {
+  if (!user) return [];
+  return Array.from(
+    new Set([...(user.effective_permissions ?? []), ...(user.platform_permissions ?? [])])
+  );
+}
+
+/**
  * Usability-only navigation visibility filter; backend enforces every permission independently.
  */
 export function isModuleVisibleForPermissions(
@@ -272,4 +295,25 @@ export function isModuleVisibleForPermissions(
     return true;
   }
   return mod.requiredPermissions.some((perm) => effectivePermissions.includes(perm));
+}
+
+/**
+ * Resolve visible modules using actual authenticated permissions when signed in,
+ * falling back to explicit demonstration persona configuration only when unauthenticated.
+ */
+export function getVisibleModules({
+  user,
+  persona,
+}: {
+  user: AuthUserResponse | null;
+  persona?: DemoPersonaConfig;
+}): ModuleManifest[] {
+  if (user) {
+    const perms = getUserEffectivePermissions(user);
+    return MODULE_REGISTRY.filter((mod) => isModuleVisibleForPermissions(mod, perms));
+  }
+  if (persona) {
+    return MODULE_REGISTRY.filter((mod) => mod.demoVisibleTo.includes(persona.id));
+  }
+  return MODULE_REGISTRY;
 }

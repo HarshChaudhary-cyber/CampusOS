@@ -189,22 +189,26 @@ export function SystemBar({
           </>
         )}
 
-        <label htmlFor="prod-persona-select" className="sr-only">
-          Select Demonstration Workspace Layout
-        </label>
-        <select
-          id="prod-persona-select"
-          value={persona.id}
-          onChange={(e) => onSelectPersona(e.target.value as DemoPersonaId)}
-          aria-label="Select Demonstration Workspace Layout"
-          className="bg-white/10 text-white text-xs rounded-lg px-2 py-1 border border-white/15 cursor-pointer"
-        >
-          {(Object.keys(DEMO_PERSONAS) as DemoPersonaId[]).map((pid) => (
-            <option key={pid} value={pid} className="bg-[#10182B]">
-              {DEMO_PERSONAS[pid].label}
-            </option>
-          ))}
-        </select>
+        {!user && (
+          <>
+            <label htmlFor="prod-persona-select" className="sr-only">
+              Select Demonstration Workspace Layout
+            </label>
+            <select
+              id="prod-persona-select"
+              value={persona.id}
+              onChange={(e) => onSelectPersona(e.target.value as DemoPersonaId)}
+              aria-label="Select Demonstration Workspace Layout"
+              className="bg-white/10 text-white text-xs rounded-lg px-2 py-1 border border-white/15 cursor-pointer"
+            >
+              {(Object.keys(DEMO_PERSONAS) as DemoPersonaId[]).map((pid) => (
+                <option key={pid} value={pid} className="bg-[#10182B]">
+                  {DEMO_PERSONAS[pid].label}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
 
         <button
           type="button"

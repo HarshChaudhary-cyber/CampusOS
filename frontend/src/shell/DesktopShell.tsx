@@ -13,7 +13,11 @@ import {
 } from "@/types/desktop";
 import { DEMO_PERSONAS } from "@/lib/demo-workspaces";
 import { probeBackendFoundation } from "@/lib/api-client";
-import { getModuleByKey, isModuleVisibleForPermissions } from "@/apps/registry";
+import {
+  getModuleByKey,
+  getUserEffectivePermissions,
+  getVisibleModules,
+} from "@/apps/registry";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { InstitutionScopedModuleHost } from "@/components/auth/InstitutionScopedModuleHost";
 import { SystemBar } from "@/shell/SystemBar";
@@ -224,7 +228,12 @@ export function DesktopShell() {
   }
 
   const workspaceWindows = windows.filter((w) => w.workspace === activeWorkspace);
-  const effectivePermissions = user?.effective_permissions ?? [];
+  const effectivePermissions = getUserEffectivePermissions(user);
+  const shortcutModules = user
+    ? getVisibleModules({ user, persona }).filter((m) => m.id !== "access" && m.id !== "account")
+    : persona.pinnedModules
+        .map((id) => getModuleByKey(id))
+        .filter((m): m is NonNullable<typeof m> => Boolean(m && m.demoVisibleTo.includes(persona.id)));
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--campus-canvas)] text-[var(--campus-text)]">
@@ -262,7 +271,13 @@ export function DesktopShell() {
           <div className="p-5 rounded-2xl border border-[var(--campus-border)] bg-[var(--campus-surface)]/90 backdrop-blur-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h1 className="text-base font-bold">{persona.displayName}</h1>
+                <h1 className="text-base font-bold">
+                  {user
+                    ? user.tenant_name
+                      ? `${user.tenant_name} Workspace`
+                      : "CampusOS Institutional Workspace"
+                    : persona.displayName}
+                </h1>
                 <p className="text-xs text-[var(--campus-muted)] mt-0.5">
                   {user
                     ? `Signed in as ${user.full_name} (${user.email}) · ${
@@ -295,22 +310,18 @@ export function DesktopShell() {
               </div>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              {persona.pinnedModules.map((modId) => {
-                const mod = getModuleByKey(modId);
-                if (!mod || !isModuleVisibleForPermissions(mod, effectivePermissions)) return null;
-                return (
-                  <button
-                    key={modId}
-                    type="button"
-                    onClick={() => openModule(modId)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
-                  >
-                    <ModuleIcon moduleId={modId} className="w-3.5 h-3.5 text-[#2864E8]" />
-                    <span>{mod.shortTitle}</span>
-                    <ArrowUpRight className="w-3 h-3 text-[var(--campus-muted)]" aria-hidden="true" />
-                  </button>
-                );
-              })}
+              {shortcutModules.map((mod) => (
+                <button
+                  key={mod.id}
+                  type="button"
+                  onClick={() => openModule(mod.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--campus-border)] bg-[var(--campus-canvas)] hover:border-[#2864E8] text-xs font-semibold cursor-pointer"
+                >
+                  <ModuleIcon moduleId={mod.id} className="w-3.5 h-3.5 text-[#2864E8]" />
+                  <span>{mod.shortTitle}</span>
+                  <ArrowUpRight className="w-3 h-3 text-[var(--campus-muted)]" aria-hidden="true" />
+                </button>
+              ))}
             </div>
           </div>
         </div>
@@ -354,6 +365,7 @@ export function DesktopShell() {
       </main>
 
       <Dock
+        user={user}
         persona={persona}
         effectivePermissions={effectivePermissions}
         windows={windows}
@@ -365,6 +377,7 @@ export function DesktopShell() {
 
       <AppLauncher
         open={launcherOpen}
+        user={user}
         persona={persona}
         effectivePermissions={effectivePermissions}
         onClose={() => setLauncherOpen(false)}
@@ -373,6 +386,7 @@ export function DesktopShell() {
 
       <UniversalSearch
         open={searchOpen}
+        user={user}
         persona={persona}
         effectivePermissions={effectivePermissions}
         onClose={() => setSearchOpen(false)}
@@ -388,7 +402,7 @@ export function DesktopShell() {
             {
               id: `win-reset-${Date.now()}`,
               moduleId: "overview",
-              title: persona.displayName,
+              title: user ? "CampusOS Workspace Overview" : persona.displayName,
               workspace: "General",
               minimized: false,
               snap: "none",
